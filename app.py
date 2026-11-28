@@ -33,7 +33,7 @@ import threading
 import httpx
 from fastapi import FastAPI, HTTPException, Depends, Header, WebSocket, WebSocketDisconnect, Request
 from fastapi.responses import PlainTextResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, StrictInt
 
 # ─── Config ────────────────────────────────────────────────────────────
 DB = os.environ.get("CLOUDAPI_DB", "/opt/cloudapi/cloud.db")
@@ -482,6 +482,7 @@ _migrate_nodes()
 def db():
     conn = sqlite3.connect(DB)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=8000")
     try:
         yield conn
         conn.commit()
@@ -1403,9 +1404,9 @@ async def _release_gpu(mapping_id: str):
         pass  # ya no existe; no bloquear
 
 class VMCreate(BaseModel):
-    cpu: int = 1
-    ram_gb: int = 2
-    disk_gb: int = 10
+    cpu: StrictInt = 1
+    ram_gb: StrictInt = 2
+    disk_gb: StrictInt = 10
     name: str = ""
     image: str = TEMPLATE
     gpu: bool = False          # VM con GPU passthrough (QEMU). LXC no lo soporta.
@@ -2221,11 +2222,33 @@ async def reconcile_deleted_vms() -> dict:
         active = {str(r[0]) for r in c.execute(
             "SELECT ref_id FROM resources WHERE kind='vm' AND status != 'deleted'")}
     flagged = {v for v in deleted if v not in active}
+    done = []
+    # 'deleting' huérfano: el DELETE marcó la fila y el bg task murió (p.ej.
+    # sqlite locked) -> la VM queda viva facturando y NADIE la reconcilia
+    # (hallazgo del mono 28/11: 12 filas atascadas). Se re-fuerza la
+    # destrucción y se cierra la fila a 'deleted'.
+    with db() as c:
+        deleting = [str(r[0]) for r in c.execute(
+            "SELECT ref_id FROM resources WHERE kind='vm' AND status='deleting'")]
+    for vmid in deleting:
+        try:
+            if await _pve_vm_exists(int(vmid)):
+                kind = await _pve_detect_kind(int(vmid), "lxc")
+                if kind != "ninguno":
+                    await _pve_ensure_gone(kind, int(vmid))
+                    done.append(f"swept-deleting:{kind}:{vmid}")
+            with db() as c:
+                updated = c.execute(
+                    "UPDATE resources SET status='deleted' WHERE kind='vm' AND ref_id=? AND status='deleting'",
+                    (vmid,)).rowcount
+            if updated and not any(x.endswith(f":{vmid}") for x in done):
+                done.append(f"swept-deleting:{vmid}")
+        except HTTPException:
+            done.append(f"swept-deleting:{vmid} (FALLO)")
     if not flagged:
-        return {"borradas": []}
+        return {"borradas": done}
     existing = await _pve_existing_in_range()
     orphans = sorted(v for v in flagged if v in existing)
-    done = []
     for vmid in orphans:
         kind = existing.get(vmid)
         try:
@@ -2364,17 +2387,20 @@ async def _pve_ensure_gone(kind: str, vmid: int) -> None:
 async def _next_vmid(kind: str = "lxc") -> int:
     """Buscar siguiente vmid libre en 6100+ (kind: 'lxc' o 'qemu').
 
-    Libre = sin NINGUNA fila en el ledger (viva o 'deleted') y no existe ese
-    vmid en PVE. El pool es rotativo: si reutilizáramos un vmid con filas
-    'deleted' viejas, la reconciliación de arranque lo confundiría con una
-    huérfana y lo destruiría (bug real: destruyó VMs vivas en 01/10 23:36).
+    Libre = sin fila VIVA en el ledger y sin ese vmid en PVE. El pool es
+    rotativo y RECICLA vmids 'deleted' (a ~150 creates/día de caos el rango
+    6100-6299 se agotaba en meses). La reconciliación de arranque corre
+    ANTES de servir (destruye huérfanas 'deleted'/'deleting' vivas en PVE) y
+    solo toca vmids sin fila viva, así que el reciclado no puede destruir una
+    VM activa (bug histórico 01/10 23:36: reconciliar a ciegas un vmid
+    reutilizado destruyó VMs vivas).
     Nota: se usa /config como chequeo de existencia porque
     GET /nodes/{node}/{kind}/{vmid} (sin /config) SIEMPRE devuelve 200
     con una lista de subdirs, incluso si la VM no existe.
     """
     with db() as c:
         used = [r["ref_id"] for r in c.execute(
-            "SELECT ref_id FROM resources WHERE kind='vm'")]
+            "SELECT ref_id FROM resources WHERE kind='vm' AND status != 'deleted'")]
     for i in range(6100, 6100+200):
         if str(i) in used:
             continue
@@ -2743,10 +2769,7 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
     # Multi-nodo (S1): el scheduler elige el backend; hoy siempre pve-1.
     node = await _pick_node(need_gpu=is_gpu)
     _capacity_check(node, body.cpu, body.ram_gb * 1024, body.disk_gb)
-    vmid = await _next_vmid(kind="qemu" if is_gpu else "lxc")
-    name = _sanitename(body.name, f"vm-{client['id']}-{vmid}")
-    ip = f"{VM_NET_PREFIX}.{vmid - VM_ID_BASE + 2}/24"
-    host_id = _gen_host_id()
+    vmid = host_id = name = ip = None
 
     # GPU: reservar AHORA (síncrono) para que el 409 se vea de inmediato.
     # Si no queda GPU libre, NO se inserta fila ni se consume vmid.
@@ -2760,12 +2783,32 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
         except HTTPException:
             raise  # 409: no queda GPU; sin fila fantasma
 
-    # Fila en provisioning (visible al instante en el front)
-    with db() as c:
-        c.execute("INSERT INTO resources (client_id, kind, ref_id, name, cpu, ram_mb, disk_gb, status, host_id, gpu_mapping, gpu_model, node_id) "
-                  "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                  (client["id"], "vm", str(vmid), name, body.cpu, body.ram_gb*1024, body.disk_gb,
-                   "provisioning", host_id, mapping_id, gpu_model, node["id"]))
+    # Fila en provisioning (visible al instante en el front). La reserva del
+    # vmid es ATOMICA: INSERT ... WHERE NOT EXISTS de fila viva con ese ref_id.
+    # Dos POST concurrentes que eligieron el mismo vmid (carrera real 28/11:
+    # ambos respondian 200 con el mismo vmid) -> el segundo no inserta y
+    # re-intenta con otro vmid.
+    for _attempt in range(3):
+        vmid = await _next_vmid(kind="qemu" if is_gpu else "lxc")
+        name = _sanitename(body.name, f"vm-{client['id']}-{vmid}")
+        ip = f"{VM_NET_PREFIX}.{vmid - VM_ID_BASE + 2}/24"
+        host_id = _gen_host_id()
+        with db() as c:
+            cur = c.execute(
+                "INSERT INTO resources (client_id, kind, ref_id, name, cpu, ram_mb, disk_gb, status, host_id, gpu_mapping, gpu_model, node_id) "
+                "SELECT ?,?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS ("
+                "  SELECT 1 FROM resources WHERE kind='vm' AND ref_id=? AND status != 'deleted')",
+                (client["id"], "vm", str(vmid), name, body.cpu, body.ram_gb*1024, body.disk_gb,
+                 "provisioning", host_id, mapping_id, gpu_model, node["id"], str(vmid)))
+        if cur.rowcount:
+            break
+        if mapping_id:
+            await _release_gpu(mapping_id)
+            mapping_id = None
+            gpu_model = None
+        await asyncio.sleep(0.3)
+    else:
+        raise HTTPException(409, "no se pudo reservar un vmid libre (concurrencia alta)")
     # El trabajo real corre en background (no bloquea al cliente)
     asyncio.create_task(_provision_vm_bg(client["id"], vmid, name, ip, host_id, is_gpu, mapping_id, body))
     return {"name": name, "cpu": body.cpu, "ram_gb": body.ram_gb,

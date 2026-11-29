@@ -2,7 +2,7 @@
 """E2E de la ticketera contra una DB de test aislada (uvicorn en :8099)."""
 import json, os, signal, subprocess, sys, tempfile, time, urllib.error, urllib.request
 
-APP = "/root/.hermes/cache/scratch/worktrees/bugs"
+APP = os.environ.get("TEST_APP_DIR") or os.path.dirname(os.path.abspath(__file__))
 PORT = 8099
 PKILL_PATTERN = "uvicorn app:app --port %d" % PORT
 

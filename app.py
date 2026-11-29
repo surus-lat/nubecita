@@ -234,10 +234,26 @@ async def credit_billing_loop():
     (no se pisa con el trabajo de integración de GPUs)."""
     import logging
     log = logging.getLogger("credits")
+    tick = 0
     while True:
         await asyncio.sleep(BILL_INTERVAL)
         try:
             now = time.time()
+            # FIX caos 29/11: sweep periodico de filas 'deleting' huérfanas
+            # (bg task muerto o limpieza fallida en PVE). Sin esto, la unica
+            # reconciliacion era el arranque / POST admin manual y una VM
+            # quedaba viva facturando con la fila cerrada.
+            tick += 1
+            if tick % 10 == 0:
+                with db() as c:
+                    n_deleting = c.execute("SELECT COUNT(*) FROM resources WHERE kind='vm' AND status='deleting'").fetchone()[0]
+                if n_deleting:
+                    try:
+                        rr = await reconcile_deleted_vms()
+                        if rr.get("borradas"):
+                            log.info(f"sweep deleting ({n_deleting}): {rr['borradas']}")
+                    except Exception as e:
+                        log.error(f"sweep deleting falló: {e}")
             with db() as c:
                 rows = c.execute("SELECT * FROM resources WHERE kind='vm' AND status='running'").fetchall()
             for r in rows:
@@ -1099,9 +1115,16 @@ def cf_del_ssh_host(host_id: str) -> None:
         raise HTTPException(502, f"CF del: {res.get('errors')}")
 
 @app.get("/internal/gw-user/{host_id}")
-def gw_user(host_id: str):
+def gw_user(host_id: str, request: Request):
     """Para el gateway SSH unico: host_id -> (vmid, ip, claves publicas del cliente).
-    Llamado localmente por sshkeycmd/sshgw-dispatch (solo desde 127.0.0.1)."""
+    Llamado localmente por sshkeycmd/sshgw-dispatch (solo desde 127.0.0.1).
+    FIX red team 29/11: el endpoint estaba expuesto al publico via tunnel y
+    filtraba IP interna + clave publica SSH + enumeraba host_ids vivos. Se
+    restringe a llamadas locales: todo request que entra por Cloudflare trae
+    cf-connecting-ip (el borde la pone siempre) y su peer no es loopback."""
+    peer = (request.client.host if request.client else "") or ""
+    if request.headers.get("cf-connecting-ip") or peer not in ("127.0.0.1", "::1", "localhost"):
+        raise HTTPException(403, "endpoint interno")
     with db() as c:
         r = c.execute("SELECT ref_id, client_id FROM resources WHERE kind='vm' AND host_id=? AND status!='deleted' LIMIT 1", (host_id,)).fetchone()
         if not r:
@@ -1936,13 +1959,18 @@ async def _admin_vm_action(vmid: int, action: str, client_id: str | None = None)
     # client_id: scoping de ownership — si se pasa, la VM debe ser de ese cliente
     with db() as c:
         if client_id is not None:
-            row = c.execute("SELECT gpu_mapping, node_id FROM resources WHERE client_id=? AND kind='vm' AND ref_id=? AND status!='deleted' LIMIT 1",
+            row = c.execute("SELECT gpu_mapping, node_id, status FROM resources WHERE client_id=? AND kind='vm' AND ref_id=? AND status!='deleted' LIMIT 1",
                             (client_id, str(vmid))).fetchone()
             if not row:
                 raise HTTPException(404, "VM no existe o no te pertenece")
         else:
-            row = c.execute("SELECT gpu_mapping, node_id FROM resources WHERE kind='vm' AND ref_id=? AND status!='deleted' LIMIT 1",
+            row = c.execute("SELECT gpu_mapping, node_id, status FROM resources WHERE kind='vm' AND ref_id=? AND status!='deleted' LIMIT 1",
                             (str(vmid),)).fetchone()
+    # FIX caos 29/11: stop/start sobre una fila 'deleting' (DELETE en pleno
+    # provisioning) resucitaba la VM: el UPDATE final la ponía 'running' y
+    # seguía facturando pese al delete. Gatear 409 y no pisar la fila.
+    if row and row["status"] == "deleting":
+        raise HTTPException(409, f"la VM {vmid} se está eliminando")
     if row:
         _require_pve_row(row, vmid)
     api = "qemu" if (row and row["gpu_mapping"]) else "lxc"
@@ -1973,7 +2001,8 @@ async def _admin_vm_action(vmid: int, action: str, client_id: str | None = None)
         except HTTPException:
             raise HTTPException(502, f"VM {vmid} desapareció de PVE durante la operación")
     with db() as c:
-        c.execute("UPDATE resources SET status=? WHERE kind='vm' AND ref_id=? AND status!='deleted' LIMIT 1",
+        # no resucitar filas que un DELETE concurrente dejó en 'deleting'/'deleted'
+        c.execute("UPDATE resources SET status=? WHERE kind='vm' AND ref_id=? AND status NOT IN ('deleted','deleting') LIMIT 1",
                   (want, str(vmid)))
     asyncio.create_task(_resource_event_broadcast("vm", str(vmid), want, res["client_id"] if res else None))
     return {"vmid": vmid, "status": cur}
@@ -2915,12 +2944,17 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
         if cur and cur["status"] == "deleting":
             # DELETE llegó en pleno provisioning: el bg task (dueño del ciclo)
             # destruye en PVE y libera recursos — sin carrera con delete_vm.
-            c.execute("UPDATE resources SET status='deleted', gpu_mapping=NULL WHERE client_id=? AND kind='vm' AND ref_id=?",
-                      (client_id, str(vmid)))
+            # FIX caos 29/11: si la destrucción en PVE falla, la fila QUEDA en
+            # 'deleting' (no 'deleted') para que el sweep la reintente; antes
+            # quedaba 'deleted' con la VM viva en PVE (huérfano invisible).
+            gone_ok = True
             try:
                 await _pve_ensure_gone("qemu" if is_gpu else "lxc", vmid)
             except Exception as e:
+                gone_ok = False
                 log.error(f"cleanup deleting vm {vmid} en PVE falló: {getattr(e, 'detail', e)}")
+            c.execute("UPDATE resources SET status=?, gpu_mapping=NULL WHERE client_id=? AND kind='vm' AND ref_id=?",
+                      ("deleted" if gone_ok else "deleting", client_id, str(vmid)))
             if is_gpu and mapping_id:
                 try:
                     await _release_gpu(mapping_id)

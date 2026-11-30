@@ -1,6 +1,6 @@
 # website/ — landing de nubecita
 
-Sitio estático servido por Cloudflare Pages (proyecto `nubecita-web`,
+Sitio estático servido por Cloudflare Pages (proyecto `nubecita-web`, dominio https://nubecita.lat;
 https://nubecita-web.pages.dev). Independiente del backend: no lo sirve `app.py`.
 
 - `public/` es lo que se publica tal cual (sin build).

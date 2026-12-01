@@ -604,7 +604,7 @@ def _usage(client_id: str) -> dict:
     with db() as c:
         rows = c.execute(
             "SELECT kind, SUM(cpu) cpu, SUM(ram_mb) ram, SUM(disk_gb) disk, COUNT(*) n "
-            "FROM resources WHERE client_id=? AND status='running' GROUP BY kind",
+            "FROM resources WHERE client_id=? AND status IN ('running','provisioning') GROUP BY kind",
             (client_id,)).fetchall()
     out = {"vm_cpu":0,"vm_ram":0,"vm_disk":0,"vms":0,"c_cpu":0,"c_ram":0,"c_disk":0,"containers":0}
     for r in rows:
@@ -1462,7 +1462,7 @@ def admin_auth(authorization: str = Header(default="")):
 
 WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
 
-@app.get("/", include_in_schema=False)
+@app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
 def index():
     from fastapi.responses import FileResponse
     return FileResponse(os.path.join(WEB_DIR, "index.html"))
@@ -2053,6 +2053,8 @@ async def admin_force_delete_resource(kind: str, ref_id: str):
     with db() as c:
         c.execute("UPDATE resources SET status='deleted' WHERE kind=? AND ref_id=? AND status!='deleted'",
                   (kind, ref_id))
+        if kind == "vm":
+            c.execute("DELETE FROM credit_billing WHERE ref_key=?", (f"vm:{ref_id}",))
     return {"kind": kind, "ref_id": ref_id, "status": "deleted"}
 
 def _nodes_admin_view() -> list:
@@ -2829,6 +2831,11 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
                 "  SELECT 1 FROM resources WHERE kind='vm' AND ref_id=? AND status != 'deleted')",
                 (client["id"], "vm", str(vmid), name, body.cpu, body.ram_gb*1024, body.disk_gb,
                  "provisioning", host_id, mapping_id, gpu_model, node["id"], str(vmid)))
+            if cur.rowcount:
+                # FIX red team 30/11: al reciclar un vmid quedaba la fila vieja de
+                # credit_billing (last_billed_at atrasado) y la primera factura del
+                # nino cobraba el catch-up piso (now-2h) retroactivo de mas.
+                c.execute("DELETE FROM credit_billing WHERE ref_key=?", (f"vm:{vmid}",))
         if cur.rowcount:
             break
         if mapping_id:
@@ -2966,6 +2973,31 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
             except Exception:
                 pass
             final_status = "deleted"
+        elif cur and cur["status"] == "deleted":
+            # FIX caos 01/12: DELETE concurrente que ya cerro la fila ('deleted')
+            # mientras este bg anadia la VM en PVE -> no resucitar: forzar la
+            # destruccion real y liberar la GPU (antes quedaba viva en PVE sin
+            # fila viva = huerfano).
+            gone_ok = True
+            try:
+                await _pve_ensure_gone("qemu" if is_gpu else "lxc", vmid)
+            except Exception as e:
+                gone_ok = False
+                log.error(f"cleanup deleted-while-provisioning vm {vmid} en PVE fallo: {getattr(e, 'detail', e)}")
+            if is_gpu and mapping_id:
+                try:
+                    await _release_gpu(mapping_id)
+                except Exception:
+                    pass
+            try:
+                sshgw_down(vmid, host_id)
+                cf_del_ssh_host(host_id)
+            except Exception:
+                pass
+            final_status = "deleted" if gone_ok else "deleting"
+            if not gone_ok:
+                c.execute("UPDATE resources SET status='deleting' WHERE client_id=? AND kind='vm' AND ref_id=? AND status='deleted'",
+                          (client_id, str(vmid)))
         elif ok:
             c.execute("UPDATE resources SET status=?, gpu_mapping=? WHERE client_id=? AND kind='vm' AND ref_id=? AND status='provisioning'",
                       ("running", mapping_id, client_id, str(vmid)))
@@ -3035,6 +3067,9 @@ async def delete_vm(vmid: int, client: dict = Depends(current_client)):
     with db() as c:
         c.execute("UPDATE resources SET status='deleted' WHERE client_id=? AND ref_id=? AND kind='vm'",
                   (client["id"], str(vmid)))
+        # FIX red team 30/11: el estado de billing vive fuera de resources; sin esto
+        # la fila sobrevive al borrado y contamina el proximo reciclado del vmid.
+        c.execute("DELETE FROM credit_billing WHERE ref_key=?", (f"vm:{vmid}",))
     return {"vmid": vmid, "status": "deleted"}
 
 # ─── Servicios de contenedores (ECS-like) ──────────────────────────────
@@ -3121,7 +3156,7 @@ async def create_service(body: ServiceCreate, client: dict = Depends(current_cli
 @app.get("/service")
 def list_services(client: dict = Depends(current_client)):
     with db() as c:
-        rows = c.execute("SELECT * FROM resources WHERE client_id=? AND kind='container'", (client["id"],)).fetchall()
+        rows = c.execute("SELECT * FROM resources WHERE client_id=? AND kind='container' AND status!='deleted'", (client["id"],)).fetchall()
     return [dict(r) for r in rows]
 
 @app.delete("/service/{job_id}")

@@ -3715,7 +3715,7 @@ def vmIp_of(vmid: int) -> str:
         r = c.execute("SELECT cl.subnet FROM resources r JOIN clients cl ON cl.id=r.client_id "
                       "WHERE r.kind='vm' AND r.ref_id=? AND r.status!='deleted' LIMIT 1",
                       (str(vmid),)).fetchone()
-    return f"10.20.1.{vmid - VM_ID_BASE + 2}"
+    return f"{VM_NET_PREFIX}.{vmid - VM_ID_BASE + 2}"
 
 # ─── Quota propia ──────────────────────────────────────────────────────
 @app.get("/quota")

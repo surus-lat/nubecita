@@ -38,6 +38,7 @@ from pydantic import BaseModel, StrictInt
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import scheduler  # placement de recursos (modulo puro, test_scheduler.py)
+import lifecycle  # máquina de estados del ciclo de vida (lifecycle.py)
 
 # ─── Config ────────────────────────────────────────────────────────────
 DB = os.environ.get("CLOUDAPI_DB", "/opt/cloudapi/cloud.db")
@@ -232,10 +233,62 @@ def _set_user_credits(username: str, amount: float) -> None:
     with db() as c:
         c.execute("UPDATE users SET credits=? WHERE username=?", (amount, username))
 
+
+def credit_drift(username: str = None) -> dict:
+    """Chequeo de consistencia: users.credits vs SUM(credit_events.delta).
+
+    Si hay diferencia (drift), los valores están desincronizados por un lost-update
+    pasado (A-1/A-2). NO se corrige automáticamente — devuelve el drift para auditoría.
+
+    Args:
+        username: Si se pasa, solo chequea ese usuario. Si None, chequea todos.
+
+    Returns:
+        dict con {username: {"credits": float, "events_sum": float, "drift": float}}
+        Solo incluye usuarios con drift != 0 (tolerancia de 0.0001 por redondeo).
+    """
+    with db() as c:
+        if username:
+            rows = c.execute("""
+                SELECT u.username, u.credits, COALESCE(SUM(e.delta), 0) as event_sum
+                FROM users u
+                LEFT JOIN credit_events e ON e.username = u.username
+                WHERE u.username = ? AND u.role = 'client'
+                GROUP BY u.username
+            """, (username,)).fetchall()
+        else:
+            rows = c.execute("""
+                SELECT u.username, u.credits, COALESCE(SUM(e.delta), 0) as event_sum
+                FROM users u
+                LEFT JOIN credit_events e ON e.username = u.username
+                WHERE u.role = 'client'
+                GROUP BY u.username
+            """).fetchall()
+    out = {}
+    for r in rows:
+        credits = float(r["credits"]) if r["credits"] is not None else 0.0
+        event_sum = float(r["event_sum"]) if r["event_sum"] is not None else 0.0
+        drift = credits - event_sum
+        if abs(drift) > 0.0001:  # tolerancia por redondeo float
+            out[r["username"]] = {
+                "credits": credits,
+                "events_sum": event_sum,
+                "drift": drift
+            }
+    return out
+
 async def credit_billing_loop():
     """Factura solo VMs running cada BILL_INTERVAL; si el saldo llega a 0, detiene la VM.
     El estado (ref_key, last_billed_at) vive en credit_billing, fuera de la tabla resources
-    (no se pisa con el trabajo de integración de GPUs)."""
+    (no se pisa con el trabajo de integración de GPUs).
+
+    Fixes aplicados:
+    - A-13: detecta kind real (qemu/lxc) antes de llamar al endpoint de stop
+    - A-14: stop físico ANTES de la transición; si falla, el ledger queda running
+    - A-1/A-2: débito atómico con UPDATE ... SET credits = MAX(credits - ?, 0)
+    - A-23: parsea created_at como UTC (no mktime local)
+    - A-15: reconcile running-vs-PVE (gone_from_backend tras 3 sweeps)
+    """
     import logging
     log = logging.getLogger("credits")
     tick = 0
@@ -244,9 +297,6 @@ async def credit_billing_loop():
         try:
             now = time.time()
             # FIX caos 29/11: sweep periodico de filas 'deleting' huérfanas
-            # (bg task muerto o limpieza fallida en PVE). Sin esto, la unica
-            # reconciliacion era el arranque / POST admin manual y una VM
-            # quedaba viva facturando con la fila cerrada.
             tick += 1
             if tick % 10 == 0:
                 with db() as c:
@@ -258,6 +308,12 @@ async def credit_billing_loop():
                             log.info(f"sweep deleting ({n_deleting}): {rr['borradas']}")
                     except Exception as e:
                         log.error(f"sweep deleting falló: {e}")
+            # A-15: reconcile running-vs-PVE (cada 10 ticks = ~10 minutos)
+            if tick % 10 == 0:
+                try:
+                    await _reconcile_running_vs_pve(log)
+                except Exception as e:
+                    log.error(f"reconcile running-vs-PVE falló: {e}")
             with db() as c:
                 rows = c.execute("SELECT * FROM resources WHERE kind='vm' AND status='running'").fetchall()
             for r in rows:
@@ -266,9 +322,9 @@ async def credit_billing_loop():
                     last = c.execute("SELECT last_billed_at FROM credit_billing WHERE ref_key=?", (ref_key,)).fetchone()
                 last_ts = last[0] if last else None
                 if last_ts is None:
-                    # primera factura: desde la creación (con piso de ahora - catchup)
+                    # A-23: primera factura desde la creación, parseando como UTC
                     try:
-                        created = time.mktime(time.strptime(r["created_at"], "%Y-%m-%d %H:%M:%S"))
+                        created = lifecycle.parse_utc_datetime(r["created_at"])
                     except Exception:
                         created = now - 1
                     last_ts = max(created, now - BILL_MAX_CATCHUP)
@@ -279,32 +335,85 @@ async def credit_billing_loop():
                 if cost <= 0:
                     continue
                 username = r["client_id"]
-                bal = _user_credits(username) - cost
-                stopped = None
+                # A-1/A-2: débito atómico — saldo nunca baja de 0
                 with db() as c:
+                    cur = c.execute(
+                        "UPDATE users SET credits = MAX(credits - ?, 0) WHERE username=? RETURNING credits",
+                        (cost, username))
+                    row = cur.fetchone()
+                    bal = row[0] if row else 0.0
+                    # Upsert del timestamp de billing
                     c.execute("INSERT INTO credit_billing (ref_key, last_billed_at) VALUES (?,?) "
                               "ON CONFLICT(ref_key) DO UPDATE SET last_billed_at=excluded.last_billed_at",
                               (ref_key, now))
-                if bal <= 0:
-                    bal = 0.0
-                    stopped = r["ref_id"]
-                    with db() as c:
-                        c.execute("UPDATE resources SET status='stopped' WHERE kind='vm' AND ref_id=? AND status='running'",
-                                  (r["ref_id"],))
-                    asyncio.create_task(_resource_event_broadcast("vm", r["ref_id"], "stopped", r["client_id"]))
-                _set_user_credits(username, bal)
-                with db() as c:
+                    # Registrar el evento de débito en la MISMA transacción
                     c.execute("INSERT INTO credit_events (username, delta, reason) VALUES (?,?,?)",
                               (username, -cost, f"billing vm:{r['ref_id']} {int(dt)}s"))
-                if stopped:
-                    log.warning(f"saldo agotado para {username}: deteniendo VM {stopped}")
+                # A-14: si saldo agotado, primero stop FÍSICO, después transición
+                if bal <= 0:
+                    vmid = int(r['ref_id'])
+                    # A-13: detectar kind real (qemu si tiene gpu_mapping, sino detectar)
+                    gmap = r["gpu_mapping"] if "gpu_mapping" in r.keys() else None
+                    api = "qemu" if gmap else await _pve_detect_kind(vmid, "lxc")
+                    if api == "ninguno":
+                        api = "lxc"  # fallback
+                    log.warning(f"saldo agotado para {username}: deteniendo VM {vmid} ({api})")
                     try:
-                        await pve_post(f"/nodes/{PVE_NODE}/lxc/{int(r['ref_id'])}/status/stop", {})
+                        # PRIMERO: stop físico en PVE
+                        await pve_post(f"/nodes/{PVE_NODE}/{api}/{vmid}/status/stop", {})
+                        # DESPUÉS: transición en el ledger (CAS: solo si sigue running)
+                        with db() as c:
+                            ok = lifecycle.transition(
+                                c, client_id=username, kind="vm", ref_id=str(vmid),
+                                event="billing_stop", expected="running")
+                        if ok:
+                            asyncio.create_task(_resource_event_broadcast("vm", str(vmid), "stopped", username))
                     except HTTPException as e:
-                        log.error(f"no se pudo detener VM {stopped}: {e}")
+                        # A-14: si el stop falla, el ledger queda running (se reintenta en el próximo tick)
+                        log.error(f"no se pudo detener VM {vmid}: {e}")
         except Exception as e:
             import traceback
             log.error(f"credit_billing_loop: {e}\n{traceback.format_exc()}")
+
+
+async def _reconcile_running_vs_pve(log):
+    """A-15: VMs running en el ledger que no existen en PVE.
+
+    Si una VM 'running' no existe en PVE en 3 sweeps consecutivos, se marca
+    'deleted' con status_reason='gone_from_backend'. Nunca destruye nada.
+    Si pve_get falla (backend caído), NO cuenta como ausencia.
+    """
+    with db() as c:
+        rows = c.execute("""SELECT client_id, ref_id, gone_sweep_count
+                           FROM resources WHERE kind='vm' AND status='running'""").fetchall()
+    if not rows:
+        return
+    # Obtener VMs existentes en PVE (si falla, salimos sin contar ausencias)
+    try:
+        existing = await _pve_existing_in_range()
+    except HTTPException:
+        log.warning("reconcile running-vs-PVE: backend caído, saltando sweep")
+        return
+    for r in rows:
+        vmid = r["ref_id"]
+        if str(vmid) in existing:
+            # VM existe en PVE: resetear contador
+            if r["gone_sweep_count"] > 0:
+                with db() as c:
+                    c.execute("UPDATE resources SET gone_sweep_count=0 WHERE kind='vm' AND ref_id=?", (vmid,))
+        else:
+            # VM no existe en PVE: incrementar contador
+            with db() as c:
+                c.execute("UPDATE resources SET gone_sweep_count=gone_sweep_count+1 WHERE kind='vm' AND ref_id=?", (vmid,))
+                # Si llegamos a 3, marcar como gone_from_backend
+                row = c.execute("SELECT gone_sweep_count FROM resources WHERE kind='vm' AND ref_id=?", (vmid,)).fetchone()
+                if row and row[0] >= 3:
+                    ok = lifecycle.transition(
+                        c, client_id=r["client_id"], kind="vm", ref_id=str(vmid),
+                        event="gone_from_backend", expected="running",
+                        extra_set={"status_reason": "gone_from_backend", "gone_sweep_count": 0})
+                    if ok:
+                        log.warning(f"VM {vmid} desapareció de PVE tras 3 sweeps: marcada deleted")
 
 # ─── DB ────────────────────────────────────────────────────────────────
 def _init_db():
@@ -342,6 +451,10 @@ def _init_db():
         conn.execute("ALTER TABLE resources ADD COLUMN gpu_mapping TEXT")
     if "gpu_model" not in cols:
         conn.execute("ALTER TABLE resources ADD COLUMN gpu_model TEXT")
+    if "status_reason" not in cols:
+        conn.execute("ALTER TABLE resources ADD COLUMN status_reason TEXT")
+    if "gone_sweep_count" not in cols:
+        conn.execute("ALTER TABLE resources ADD COLUMN gone_sweep_count INTEGER DEFAULT 0")
     conn.commit()
     conn.close()
 
@@ -1153,8 +1266,10 @@ def gw_user(host_id: str, request: Request):
     peer = (request.client.host if request.client else "") or ""
     if request.headers.get("cf-connecting-ip") or peer not in ("127.0.0.1", "::1", "localhost"):
         raise HTTPException(403, "endpoint interno")
+    # A-20: solo estados SSH_REACHABLE (excluye deleting y deleted)
+    ssh_states = ','.join(f"'{s}'" for s in sorted(lifecycle.SSH_REACHABLE))
     with db() as c:
-        r = c.execute("SELECT ref_id, client_id FROM resources WHERE kind='vm' AND host_id=? AND status!='deleted' LIMIT 1", (host_id,)).fetchone()
+        r = c.execute(f"SELECT ref_id, client_id FROM resources WHERE kind='vm' AND host_id=? AND status IN ({ssh_states}) LIMIT 1", (host_id,)).fetchone()
         if not r:
             raise HTTPException(404, "no vm")
         k = c.execute("SELECT ssh_key FROM users WHERE username=?", (r["client_id"],)).fetchone()
@@ -2019,20 +2134,34 @@ async def _admin_vm_action(vmid: int, action: str, client_id: str | None = None)
         raise HTTPException(402, "el cliente no tiene créditos; hacé un top-up antes de arrancar la VM")
     await pve_post(f"/nodes/{PVE_NODE}/{api}/{vmid}/status/{action}", {})
     want = {"start": "running", "stop": "stopped", "restart": "running"}[action]
+    timeout_reached = True
     for _ in range(24):
         await asyncio.sleep(5)
         try:
             st = await pve_get(f"/nodes/{PVE_NODE}/{api}/{vmid}/status/current")
             cur = (st.get("data") or {}).get("status")
             if cur == want:
+                timeout_reached = False
                 break
         except HTTPException:
             raise HTTPException(502, f"VM {vmid} desapareció de PVE durante la operación")
+    # A-10: escribir el estado OBSERVADO, no el querido; si timeout, no cambiar ledger
+    if timeout_reached:
+        # El polling agotó el tiempo: el ledger NO cambia, la respuesta indica el estado real
+        return {"vmid": vmid, "status": cur, "timeout": True, "note": "operación no confirmada en 120s"}
+    # Usar lifecycle para la transición CAS
     with db() as c:
-        # no resucitar filas que un DELETE concurrente dejó en 'deleting'/'deleted'
-        c.execute("UPDATE resources SET status=? WHERE kind='vm' AND ref_id=? AND status NOT IN ('deleted','deleting') LIMIT 1",
-                  (want, str(vmid)))
-    asyncio.create_task(_resource_event_broadcast("vm", str(vmid), want, res["client_id"] if res else None))
+        event = "start" if action == "start" else "stop"
+        expected = "stopped" if action == "start" else "running"
+        # Si es restart, es stop + start, simplificamos a solo actualizar si llegó a running
+        if action == "restart":
+            event, expected = "start", "stopped"
+        ok = lifecycle.transition_any_client(
+            c, kind="vm", ref_id=str(vmid), event=event, expected=expected)
+        if not ok:
+            # La transición no aplicó (fila en otro estado), pero el ledger no se corrompió
+            pass
+    asyncio.create_task(_resource_event_broadcast("vm", str(vmid), cur, res["client_id"] if res else None))
     return {"vmid": vmid, "status": cur}
 
 @app.post("/admin/vm/{vmid}/start", dependencies=[Depends(admin_auth)])
@@ -2079,8 +2208,9 @@ async def admin_force_delete_resource(kind: str, ref_id: str):
     except HTTPException:
         raise
     with db() as c:
-        c.execute("UPDATE resources SET status='deleted' WHERE kind=? AND ref_id=? AND status!='deleted'",
-                  (kind, ref_id))
+        # Usar lifecycle.transition_any_client con force_delete
+        lifecycle.transition_any_client(
+            c, kind=kind, ref_id=ref_id, event="force_delete")
         if kind == "vm":
             c.execute("DELETE FROM credit_billing WHERE ref_key=?", (f"vm:{ref_id}",))
     return {"kind": kind, "ref_id": ref_id, "status": "deleted"}
@@ -2297,9 +2427,8 @@ async def reconcile_deleted_vms() -> dict:
                     await _pve_ensure_gone(kind, int(vmid))
                     done.append(f"swept-deleting:{kind}:{vmid}")
             with db() as c:
-                updated = c.execute(
-                    "UPDATE resources SET status='deleted' WHERE kind='vm' AND ref_id=? AND status='deleting'",
-                    (vmid,)).rowcount
+                updated = lifecycle.transition_any_client(
+                    c, kind="vm", ref_id=vmid, event="delete_complete", expected="deleting")
             if updated and not any(x.endswith(f":{vmid}") for x in done):
                 done.append(f"swept-deleting:{vmid}")
         except HTTPException:
@@ -2457,9 +2586,11 @@ async def _next_vmid(kind: str = "lxc") -> int:
     GET /nodes/{node}/{kind}/{vmid} (sin /config) SIEMPRE devuelve 200
     con una lista de subdirs, incluso si la VM no existe.
     """
+    # Estados terminales que liberan el vmid (failed se trata igual que deleted)
+    terminal_states = ','.join(f"'{s}'" for s in sorted(lifecycle.TERMINAL))
     with db() as c:
         used = [r["ref_id"] for r in c.execute(
-            "SELECT ref_id FROM resources WHERE kind='vm' AND status != 'deleted'")]
+            f"SELECT ref_id FROM resources WHERE kind='vm' AND status NOT IN ({terminal_states})")]
     for i in range(6100, 6100+200):
         if str(i) in used:
             continue
@@ -2972,6 +3103,11 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
             pass
         if is_gpu and mapping_id:
             await _release_gpu(mapping_id)
+        # A-18: revertir sshgw_up y limpiar la clave si se creó
+        try:
+            sshgw_down(vmid, host_id)
+        except Exception:
+            pass
         final_status = "failed"
     with db() as c:
         cur = c.execute("SELECT status FROM resources WHERE client_id=? AND kind='vm' AND ref_id=?",
@@ -2988,8 +3124,11 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
             except Exception as e:
                 gone_ok = False
                 log.error(f"cleanup deleting vm {vmid} en PVE falló: {getattr(e, 'detail', e)}")
-            c.execute("UPDATE resources SET status=?, gpu_mapping=NULL WHERE client_id=? AND kind='vm' AND ref_id=?",
-                      ("deleted" if gone_ok else "deleting", client_id, str(vmid)))
+            if gone_ok:
+                lifecycle.transition(c, client_id=client_id, kind="vm", ref_id=str(vmid),
+                                     event="delete_complete", expected="deleting",
+                                     extra_set={"gpu_mapping": None})
+            # Si no gone_ok, la fila ya está en deleting, no hacemos nada (sweep lo reintenta)
             if is_gpu and mapping_id:
                 try:
                     await _release_gpu(mapping_id)
@@ -3024,22 +3163,26 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
                 pass
             final_status = "deleted" if gone_ok else "deleting"
             if not gone_ok:
-                c.execute("UPDATE resources SET status='deleting' WHERE client_id=? AND kind='vm' AND ref_id=? AND status='deleted'",
-                          (client_id, str(vmid)))
+                lifecycle.transition(c, client_id=client_id, kind="vm", ref_id=str(vmid),
+                                     event="cleanup_failed", expected="deleted")
         elif ok:
-            c.execute("UPDATE resources SET status=?, gpu_mapping=? WHERE client_id=? AND kind='vm' AND ref_id=? AND status='provisioning'",
-                      ("running", mapping_id, client_id, str(vmid)))
+            lifecycle.transition(c, client_id=client_id, kind="vm", ref_id=str(vmid),
+                                 event="provision_ok", expected="provisioning",
+                                 extra_set={"gpu_mapping": mapping_id})
         else:
-            # Si falló: marcar 'deleted' + liberar GPU (si era la fila que la tenía)
-            c.execute("UPDATE resources SET status='deleted', gpu_mapping=NULL WHERE client_id=? AND kind='vm' AND ref_id=? AND status='provisioning'",
-                      (client_id, str(vmid)))
+            # Si falló: marcar 'failed' + liberar GPU (A-9: persistir 'failed', no 'deleted')
+            lifecycle.transition(c, client_id=client_id, kind="vm", ref_id=str(vmid),
+                                 event="provision_fail", expected="provisioning",
+                                 extra_set={"gpu_mapping": None})
     asyncio.create_task(_resource_event_broadcast("vm", str(vmid), final_status, client_id))
     return {"vmid": vmid, "status": final_status, "ssh_url": ssh_url if ok else None}
 
 @app.get("/vm")
 def list_vms(client: dict = Depends(current_client)):
+    # Ocultar terminales (deleted, failed) y deleting
+    hidden = ','.join(f"'{s}'" for s in sorted(lifecycle.TERMINAL | {'deleting'}))
     with db() as c:
-        rows = c.execute("SELECT * FROM resources WHERE client_id=? AND kind='vm' AND status NOT IN ('deleted','deleting')", (client["id"],)).fetchall()
+        rows = c.execute(f"SELECT * FROM resources WHERE client_id=? AND kind='vm' AND status NOT IN ({hidden})", (client["id"],)).fetchall()
     out = []
     for r in rows:
         out.append(dict(r))
@@ -3074,8 +3217,9 @@ async def delete_vm(vmid: int, client: dict = Depends(current_client)):
     # terminar (dueño del ciclo de vida), sin carrera.
     if r["status"] == "provisioning":
         with db() as c:
-            c.execute("UPDATE resources SET status='deleting' WHERE client_id=? AND kind='vm' AND ref_id=?",
-                      (client["id"], str(vmid)))
+            # A-6: usar lifecycle con CAS para evitar carreras
+            lifecycle.transition(c, client_id=client["id"], kind="vm", ref_id=str(vmid),
+                                 event="delete_request", expected="provisioning")
         return {"vmid": vmid, "status": "deleting"}
     # El kind del ledger puede estar mal (gpu_mapping NULL tras remapeo manual):
     # _pve_ensure_gone detecta el kind real en PVE antes de tocar nada.
@@ -3093,10 +3237,19 @@ async def delete_vm(vmid: int, client: dict = Depends(current_client)):
     except Exception:
         pass
     with db() as c:
-        c.execute("UPDATE resources SET status='deleted' WHERE client_id=? AND ref_id=? AND kind='vm'",
-                  (client["id"], str(vmid)))
-        # FIX red team 30/11: el estado de billing vive fuera de resources; sin esto
-        # la fila sobrevive al borrado y contamina el proximo reciclado del vmid.
+        # A-7: usar lifecycle con CAS; delete_request desde running/stopped -> deleting -> deleted
+        # Como ya hicimos el destroy en PVE, usamos delete_complete directo si está en deleting
+        # o force_delete si está en otro estado
+        cur_row = c.execute("SELECT status FROM resources WHERE client_id=? AND ref_id=? AND kind='vm'",
+                            (client["id"], str(vmid))).fetchone()
+        if cur_row and cur_row["status"] == "deleting":
+            lifecycle.transition(c, client_id=client["id"], kind="vm", ref_id=str(vmid),
+                                 event="delete_complete", expected="deleting")
+        else:
+            # Forzar a deleted (ya destruimos en PVE)
+            lifecycle.transition(c, client_id=client["id"], kind="vm", ref_id=str(vmid),
+                                 event="force_delete")
+        # FIX red team 30/11: el estado de billing vive fuera de resources
         c.execute("DELETE FROM credit_billing WHERE ref_key=?", (f"vm:{vmid}",))
     return {"vmid": vmid, "status": "deleted"}
 
@@ -3374,17 +3527,25 @@ class CreditsTopUp(BaseModel):
 
 @app.post("/admin/users/{username}/credits", dependencies=[Depends(admin_auth)])
 def admin_topup_credits(username: str, body: CreditsTopUp):
-    """Top-up manual de créditos (admin). Suma al saldo actual."""
+    """Top-up manual de créditos (admin). Suma al saldo actual.
+
+    A-1/A-2: usa UPDATE atómico (credits = credits + ?) en una sola transacción
+    con el INSERT del evento.
+    """
     if body.amount <= 0:
         raise HTTPException(400, "amount debe ser > 0")
     with db() as c:
-        r = c.execute("SELECT role, credits FROM users WHERE username=?", (username,)).fetchone()
+        r = c.execute("SELECT role FROM users WHERE username=?", (username,)).fetchone()
         if not r:
             raise HTTPException(404, "usuario no existe")
         if r["role"] != "client":
             raise HTTPException(400, "solo clientes tienen créditos")
-        bal = (float(r["credits"]) if r["credits"] is not None else 0.0) + body.amount
-        c.execute("UPDATE users SET credits=? WHERE username=?", (bal, username))
+        # A-1/A-2: top-up atómico
+        cur = c.execute(
+            "UPDATE users SET credits = credits + ? WHERE username=? RETURNING credits",
+            (body.amount, username))
+        row = cur.fetchone()
+        bal = row[0] if row else 0.0
         c.execute("INSERT INTO credit_events (username, delta, reason) VALUES (?,?,?)",
                   (username, body.amount, f"topup {body.reason or 'admin'}"))
     return {"username": username, "credits": bal}

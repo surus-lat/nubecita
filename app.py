@@ -908,6 +908,9 @@ def _migrate_agent_tables():
         conn.execute("ALTER TABLE agent_inventory ADD COLUMN owner_reason TEXT NOT NULL DEFAULT ''")
     if "owner_active_since" not in inv_cols:
         conn.execute("ALTER TABLE agent_inventory ADD COLUMN owner_active_since TEXT")
+    # W6.1: contador de heartbeats inactivos consecutivos para antiflapping
+    if "inactive_heartbeat_count" not in inv_cols:
+        conn.execute("ALTER TABLE agent_inventory ADD COLUMN inactive_heartbeat_count INTEGER NOT NULL DEFAULT 0")
 
     conn.commit()
     conn.close()
@@ -3071,13 +3074,21 @@ async def _process_owner_active(node_id: str, log) -> None:
 
     log.info(f"nodo {node_id} owner_active: suspendiendo {len(vms)} VMs interrumpibles")
 
-    # Encolar comandos suspend para cada VM
+    # Encolar comandos suspend para cada VM (con dedup)
     for vm in vms:
         vmid = int(vm["ref_id"])
         client_id = vm["client_id"]
         try:
-            # Encolar comando suspend
+            # W6.1: Dedup - no encolar si ya hay un suspend pending/leased para este vmid
             with db() as c:
+                existing = c.execute(
+                    """SELECT 1 FROM agent_commands
+                       WHERE node_id=? AND op='suspend' AND state IN ('pending', 'leased')
+                       AND args_json LIKE ?""",
+                    (node_id, f'%"vmid": {vmid}%')
+                ).fetchone()
+                if existing:
+                    continue  # Ya hay un suspend activo
                 c.execute(
                     """INSERT INTO agent_commands (node_id, op, args_json, state, created_at)
                        VALUES (?, 'suspend', ?, 'pending', datetime('now'))""",
@@ -3116,12 +3127,21 @@ async def _process_owner_inactive(node_id: str, log) -> None:
 
     log.info(f"nodo {node_id} owner_inactive: resumiendo {len(vms)} VMs pausadas")
 
-    # Encolar comandos resume para cada VM
+    # Encolar comandos resume para cada VM (con dedup)
     for vm in vms:
         vmid = int(vm["ref_id"])
         client_id = vm["client_id"]
         try:
+            # W6.1: Dedup - no encolar si ya hay un resume pending/leased para este vmid
             with db() as c:
+                existing = c.execute(
+                    """SELECT 1 FROM agent_commands
+                       WHERE node_id=? AND op='resume' AND state IN ('pending', 'leased')
+                       AND args_json LIKE ?""",
+                    (node_id, f'%"vmid": {vmid}%')
+                ).fetchone()
+                if existing:
+                    continue  # Ya hay un resume activo
                 c.execute(
                     """INSERT INTO agent_commands (node_id, op, args_json, state, created_at)
                        VALUES (?, 'resume', ?, 'pending', datetime('now'))""",
@@ -3178,19 +3198,25 @@ async def agent_heartbeat(body: AgentHeartbeatBody, agent: dict = Depends(_agent
     # W6: Leer estado anterior de owner_active para detectar transición
     with db() as c:
         prev_row = c.execute(
-            "SELECT owner_active, owner_active_since FROM agent_inventory WHERE node_id=?",
+            "SELECT owner_active, owner_active_since, inactive_heartbeat_count FROM agent_inventory WHERE node_id=?",
             (node_id,)
         ).fetchone()
         prev_owner_active = bool(prev_row["owner_active"]) if prev_row else False
         prev_owner_since = prev_row["owner_active_since"] if prev_row else None
+        prev_inactive_count = int(prev_row["inactive_heartbeat_count"]) if prev_row else 0
 
-    # Calcular owner_active_since
+    # Calcular owner_active_since y inactive_heartbeat_count
     owner_active_since = None
+    inactive_count = 0  # Reset on any active heartbeat
     if body.owner_active:
         if prev_owner_active and prev_owner_since:
             owner_active_since = prev_owner_since  # mantener el timestamp original
         else:
             owner_active_since = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
+        inactive_count = 0  # Reset counter on active
+    else:
+        # Owner inactive: increment counter
+        inactive_count = prev_inactive_count + 1
 
     with db() as c:
         c.execute(
@@ -3201,7 +3227,8 @@ async def agent_heartbeat(body: AgentHeartbeatBody, agent: dict = Depends(_agent
                ssh_reach_json=?,
                owner_active=?,
                owner_reason=?,
-               owner_active_since=?
+               owner_active_since=?,
+               inactive_heartbeat_count=?
                WHERE node_id=?""",
             (json.dumps(valid_states),
              json.dumps({
@@ -3214,6 +3241,7 @@ async def agent_heartbeat(body: AgentHeartbeatBody, agent: dict = Depends(_agent
              1 if body.owner_active else 0,
              body.owner_reason or "",
              owner_active_since,
+             inactive_count,
              node_id)
         )
 
@@ -3224,8 +3252,8 @@ async def agent_heartbeat(body: AgentHeartbeatBody, agent: dict = Depends(_agent
     # Esto encola comandos suspend para VMs interrumpibles running
     if body.owner_active:
         await _process_owner_active(node_id, log)
-    elif prev_owner_active and not body.owner_active:
-        # Transición a owner_active=False: procesar resume después de N heartbeats
+    elif not body.owner_active and inactive_count >= OWNER_INACTIVE_THRESHOLD:
+        # W6.1: Solo procesar resume después de N heartbeats inactivos consecutivos
         await _process_owner_inactive(node_id, log)
 
     return {"ok": True}
@@ -3238,11 +3266,14 @@ async def agent_poll(agent: dict = Depends(_agent_auth)):
     - Devuelve comandos 'pending' o 'leased' con lease vencido.
     - El reparto es con lease y CAS.
     - Timeout configurable (default 25s).
+    - Timeout=0 hace UNA verificación inmediata (no bloquea).
     """
     node_id = agent["node_id"]
     deadline = time.time() + AGENT_POLL_TIMEOUT
+    first_iteration = True
 
-    while time.time() < deadline:
+    while first_iteration or time.time() < deadline:
+        first_iteration = False
         with db() as c:
             # CAS: tomar un comando pending o con lease vencido
             now = time.time()

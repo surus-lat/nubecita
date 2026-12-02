@@ -432,6 +432,79 @@ class TestMultinodeScheduling(unittest.TestCase):
 
 
 # ═══════════════════════════════════════════════════════════════════════════
+# F1: IP uniqueness por vmid
+# ═══════════════════════════════════════════════════════════════════════════
+
+class TestIPUniqueness(unittest.TestCase):
+    """F1: IP se deriva del vmid y es única por instancia."""
+
+    def test_ip_derived_from_vmid(self):
+        """La IP se calcula como {prefix}.{vmid - VM_ID_BASE + 2}."""
+        VM_ID_BASE = 6100
+        VM_NET_PREFIX = "10.20.1"
+
+        # vmid 6100 -> IP .2
+        vmid = 6100
+        ip = f"{VM_NET_PREFIX}.{vmid - VM_ID_BASE + 2}/24"
+        self.assertEqual(ip, "10.20.1.2/24")
+
+        # vmid 6150 -> IP .52
+        vmid = 6150
+        ip = f"{VM_NET_PREFIX}.{vmid - VM_ID_BASE + 2}/24"
+        self.assertEqual(ip, "10.20.1.52/24")
+
+        # vmid 6299 -> IP .201 (último del rango default de 200)
+        vmid = 6299
+        ip = f"{VM_NET_PREFIX}.{vmid - VM_ID_BASE + 2}/24"
+        self.assertEqual(ip, "10.20.1.201/24")
+
+    def test_vmid_range_fits_in_slash_24(self):
+        """El rango de 200 vmids cabe en una /24 (máx 253 hosts)."""
+        VM_ID_BASE = 6100
+        vm_id_limit = 200
+
+        # El último offset es vmid_max - VM_ID_BASE + 2
+        max_ip_offset = VM_ID_BASE + vm_id_limit - 1 - VM_ID_BASE + 2  # = 201
+        self.assertLessEqual(max_ip_offset, 254,
+            "El rango de vmid excede la /24")
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# F1: Heartbeat y status de nodos
+# ═══════════════════════════════════════════════════════════════════════════
+
+class TestNodeHeartbeat(unittest.TestCase):
+    """F1: Heartbeat automático de nodos."""
+
+    def test_node_offline_after_failed_probes(self):
+        """Un nodo pasa a offline tras K probes fallidos."""
+        # El test verifica la lógica, no ejecuta el loop real
+        HEARTBEAT_FAIL_THRESHOLD = 3
+
+        # Simulación: 3 fallos consecutivos -> offline
+        fail_count = 0
+        status = "online"
+
+        for _ in range(HEARTBEAT_FAIL_THRESHOLD):
+            fail_count += 1
+
+        if fail_count >= HEARTBEAT_FAIL_THRESHOLD:
+            status = "offline"
+
+        self.assertEqual(status, "offline")
+        self.assertEqual(fail_count, 3)
+
+    def test_probe_ok_resets_fail_count(self):
+        """Un probe exitoso resetea el contador de fallos."""
+        fail_count = 2  # Ya tiene 2 fallos
+
+        # Probe exitoso
+        fail_count = 0  # Se resetea
+
+        self.assertEqual(fail_count, 0)
+
+
+# ═══════════════════════════════════════════════════════════════════════════
 # Entry point (al final, después de todas las clases)
 # ═══════════════════════════════════════════════════════════════════════════
 

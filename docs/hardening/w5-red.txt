@@ -1,0 +1,38 @@
+sacar CAS del enroll: MATADO
+sacar chequeo nodo en ack: MATADO
+sacar fencing ack tardio: MATADO
+heartbeat NO escribe status: verificado por ratchet AST (baseline 0)
+exists_map(strict) ignora antiguedad: MATADO
+
+=== Tests pasando después del fix ===
+test_ack_idempotent (__main__.TestAgentAckSecurity.test_ack_idempotent)
+ok
+test_ack_of_other_node_command_forbidden (__main__.TestAgentAckSecurity.test_ack_of_other_node_command_forbidden)
+ok
+test_late_ack_rejected_fencing (__main__.TestAgentAckSecurity.test_late_ack_rejected_fencing)
+ok
+test_concurrent_enroll_exactly_one_succeeds (__main__.TestAgentConcurrentEnroll.test_concurrent_enroll_exactly_one_succeeds)
+ok
+test_agent_credential_cannot_access_admin_endpoints (__main__.TestAgentCredentialSecurity.test_agent_credential_cannot_access_admin_endpoints)
+ok
+test_agent_credential_cannot_access_vm_endpoints (__main__.TestAgentCredentialSecurity.test_agent_credential_cannot_access_vm_endpoints)
+ok
+test_driver_timeout_cancels_command (__main__.TestAgentDriverTimeout.test_driver_timeout_cancels_command)
+ok
+test_admin_creates_enroll_token (__main__.TestAgentEnrollment.test_admin_creates_enroll_token)
+ok
+test_agent_enrolls_with_valid_token (__main__.TestAgentEnrollment.test_agent_enrolls_with_valid_token)
+ok
+test_expired_token_rejected (__main__.TestAgentEnrollment.test_expired_token_rejected)
+ok
+test_invalid_token_rejected (__main__.TestAgentEnrollment.test_invalid_token_rejected)
+ok
+test_token_cannot_be_reused (__main__.TestAgentEnrollment.test_token_cannot_be_reused)
+ok
+test_heartbeat_ignores_foreign_vmids (__main__.TestAgentHeartbeatAndCommands.test_heartbeat_ignores_foreign_vmids)
+ok
+test_heartbeat_updates_last_seen (__main__.TestAgentHeartbeatAndCommands.test_heartbeat_updates_last_seen)
+ok
+test_agent_offline_vms_untouched (__main__.TestAgentNodeOffline.test_agent_offline_vms_untouched)
+ok
+Ran 15 tests in 5.157s

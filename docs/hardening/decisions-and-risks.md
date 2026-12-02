@@ -474,3 +474,115 @@ pre-check de fence SOBREVIVE — esperado: es una optimizacion (evita side effec
 Abierto (documentado, no bloqueante): el modelo TLA+ cubre la escritura del job/recurso, no los side effects en el backend de un
 zombie cancelado a mitad; la mitigacion es el ensure_gone strict del siguiente intento + reconcile de huerfanos. Renew sin estados
 nuevos es esperado (idempotente con lease valido).
+
+
+## W4: Multinodo dedicado F1 + huecos de estado restantes
+
+**Fecha:** 2026-12-02
+**Branch:** feat/scheduler
+
+### Resumen
+
+W4 cierra los huecos de estado del mapa A que quedaban abiertos e implementa
+la funcionalidad F1 de multinodo dedicado.
+
+### Qué se cambió
+
+#### 1. A-19: WS broadcast filtrado por client_id
+
+**Antes:** `_resource_event_broadcast` enviaba a TODOS los clientes conectados,
+exponiendo client_id y vmids ajenos.
+
+**Después:** Cada cliente solo recibe eventos de sus propios recursos. Los
+admins reciben todo. Test: `test_w4.py::TestWSBroadcastPrivacy`.
+
+#### 2. A-12: last_used_at throttling (60s)
+
+**Antes:** Cada request API actualizaba `last_used_at` (write por request).
+
+**Después:** Solo actualiza si pasaron más de 60 segundos. Reduce contención
+SQLite en hot path de auth.
+
+#### 3. A-21: create_service INSERT antes de Nomad submit
+
+**Antes:** Se hacía POST a Nomad y después INSERT. Si el INSERT fallaba, el
+job quedaba corriendo sin fila en el ledger. No había UNIQUE sobre ref_id.
+
+**Después:**
+- Migración agrega índice único `ux_resources_service_live` sobre (client_id, kind, ref_id).
+- INSERT con BEGIN IMMEDIATE primero, POST a Nomad después.
+- Si Nomad falla, se marca el servicio como 'deleted' con status_reason.
+- Duplicado del mismo nombre da 409.
+
+#### 4. A-4/A-5: Cuota y crédito atómicos en create_vm
+
+**Antes:** `_check_vm_quota` hacía el check en una transacción separada del
+INSERT → dos requests concurrentes podían superar max_vms.
+
+**Después:** BEGIN IMMEDIATE + count de VMs vivas + check de crédito + INSERT,
+todo en la misma transacción. Test: `test_w4.py::TestQuotaAtomic`.
+
+#### 5. F1: Multinodo dedicado
+
+- **Alta de nodos:** POST /admin/nodes con probe automático. Si el probe falla,
+  el nodo queda 'offline' con el motivo en 'health'. El token NO se guarda en
+  la DB (solo token_ref como referencia a variable de entorno).
+
+- **Heartbeat:** Loop `node_heartbeat_loop` que hace probe() de cada nodo
+  online/drain cada N ticks (default 60s). Si falla K veces seguidas (default 3),
+  el nodo pasa a 'offline'. NUNCA se tocan las VMs del nodo.
+
+- **Drain:** status='drain' hace que el scheduler no elija el nodo, pero las VMs
+  existentes siguen operando normalmente.
+
+- **Red por nodo:** Columnas `net_bridge`, `net_gw`, `net_prefix` por nodo (default
+  a las constantes globales BRIDGE/CLOUD_GW/VM_NET_PREFIX). La IP se sigue
+  derivando del vmid (único por instancia).
+
+### Decisiones de diseño
+
+#### 1. No hay reserva contable de crédito
+
+**Decisión:** El chequeo de crédito verifica que el saldo cubra el costo de 1
+hora de la nueva VM, pero no reserva nada.
+
+**Justificación:** Simplicidad. El billing corre cada minuto y detiene VMs con
+saldo 0. El check atómico previene crear N VMs con saldo para 1 (el segundo
+create ve la cuota consumida por el primero).
+
+#### 2. Token de nodo como referencia, no valor
+
+**Decisión:** `token_ref` es el nombre de una variable de entorno (ej:
+`PVE_TOKEN__pve2`), no el token mismo.
+
+**Justificación:** No guardar secretos en la DB. El admin debe setear la
+variable de entorno en el proceso antes de que el driver la use.
+
+#### 3. Heartbeat NO toca VMs
+
+**Decisión:** Cuando un nodo pasa a 'offline' por heartbeat, sus VMs quedan
+intactas (no se migran, no se paran).
+
+**Justificación:** El nodo puede estar caído para nubecita pero las VMs siguen
+corriendo. Migración/parada es decisión manual del admin.
+
+### Tests
+
+Ver `test_w4.py`:
+- WS broadcast privacy (cliente vs admin)
+- last_used_at throttling
+- Servicio duplicado → 409
+- Cuota concurrente respeta max_vms
+- Scheduler distribuye entre nodos
+- Nodo en drain no es seleccionado
+- Nodos llenos → 409
+- GPU solo va a nodo con GPU libre
+
+Evidencia de rojo en `docs/hardening/w4-red.txt`.
+
+### Qué queda abierto
+
+| Hallazgo | Estado | Notas |
+|----------|--------|-------|
+| A-22 | ABIERTO | Cloudflare tunnel read-modify-write — bajo riesgo actual |
+| Test e2e multinodo | PENDIENTE | Falta test real con 2 FakeDrivers en app.py |

@@ -12,20 +12,27 @@ Consecuencias de diseño:
 - No-interrumpible -> solo nodos dedicados. Interrumpible -> también compartidos y federados.
 
 ## F0 — Fundaciones invisibles (2–3 sem). Sin cambio de UX, todo en el repo actual
-- S0.1 scheduler.py (PR 1, ARRANCADO):
+**Estado: hecho en rama (no deployado)**
+
+- S0.1 scheduler.py: ✅ HECHO
   - reemplaza _pick_node;
   - hard filters: online, no drain, kind implementado, capacidad, GPU si se pide;
   - score: dedicado > compartido, propio > federado, menor ocupación;
   - caps/labels por nodo; tests puros.
   - Corrige need_gpu ignorado.
-- S0.2 fix billing: el loop frena todo como lxc aunque sea qemu (app.py ~298).
-- S0.3 drivers/: interfaz NodeDriver formal + PVEProvider completo (move-only, sin reescribir).
-- S0.4 cola durable de provisioning: cierra el hueco de filas provisioning huérfanas si muere el proceso.
+- S0.2 fix billing: ✅ HECHO — el loop detecta kind real (qemu/lxc) antes del stop (W1 A-13).
+- S0.3 drivers/: ✅ HECHO — interfaz NodeDriver formal + ProxmoxDriver + FakeDriver (W2).
+- S0.4 cola durable de provisioning: ✅ HECHO — tabla jobs con leases CAS, reconcile de huérfanos (W3).
 
 ## F1 — Multi-nodo dedicado real (3–4 sem)
-- 2º nodo (Harvester e2e según runbook, o 2º PVE) elegido automáticamente por el scheduler.
-- IPAM por cliente (clients.subnet hoy sin uso).
-- Gate: crear 20 VMs sin indicar nodo -> se reparten por capacidad; drain de un nodo -> las nuevas van al otro.
+**Estado: hecho en rama (no deployado)**
+
+- Alta de nodos por admin: ✅ POST /admin/nodes con probe automático (W4).
+- Heartbeat automático: ✅ loop que hace probe() de cada nodo, offline tras K fallos (W4).
+- Drain: ✅ status='drain' excluye el nodo del scheduler sin tocar VMs existentes (W4).
+- Red por nodo: ✅ columnas net_bridge, net_gw, net_prefix por nodo (W4).
+- Cuota/crédito atómicos: ✅ BEGIN IMMEDIATE + check en la misma transacción (W4 A-4/A-5).
+- Gate: scheduler reparte 20 VMs entre nodos; drain redirige; nodos llenos dan 409.
 
 ## F2 — Cualquier máquina dedicada se suma con un comando (6–8 sem)
 - nubecita-agent (kind=agent): enroll token de un uso, solo saliente 443, heartbeat, pull de trabajo.

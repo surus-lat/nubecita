@@ -855,10 +855,6 @@ class TestCreateVMCharacterization(unittest.TestCase):
         self.assertEqual(set(response_example.keys()), expected_fields)
 
 
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
-
-
 class TestCreateVMUsesJobQueue(unittest.TestCase):
     """create_vm debe usar la cola de jobs en lugar de asyncio.create_task."""
 
@@ -1067,3 +1063,7 @@ class TestWorkerProcessesJobs(unittest.TestCase):
         self.assertEqual(job_row["state"], "done")
 
         conn.close()
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

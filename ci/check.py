@@ -182,6 +182,89 @@ def check_lean(wt, failures, skipped):
         skipped.append("Lean lake: formal/lean/lakefile.lean no existe")
 
 
+def check_unittest_main_placement(wt, failures):
+    """H5: unittest.main() debe estar al FINAL del archivo.
+
+    Para cada test_*.py con unittest.main(), verifica:
+    1. No hay 'class Test*' ni 'def test_*' de nivel módulo después del if __name__
+    2. El número de tests reportado por unittest >= cantidad de 'def test_' del archivo.
+    """
+    import ast
+
+    for fn in sorted(os.listdir(wt)):
+        if not fn.startswith("test_") or not fn.endswith(".py"):
+            continue
+        path = os.path.join(wt, fn)
+        try:
+            with open(path, encoding="utf-8") as f:
+                content = f.read()
+        except Exception:
+            continue
+
+        # Buscar unittest.main() en el archivo
+        if "unittest.main(" not in content:
+            continue
+
+        # Parse AST para verificar posición
+        try:
+            tree = ast.parse(content)
+        except SyntaxError:
+            continue
+
+        # Encontrar la línea del if __name__ == "__main__"
+        main_line = None
+        for node in ast.walk(tree):
+            if isinstance(node, ast.If):
+                # Buscar if __name__ == "__main__"
+                if isinstance(node.test, ast.Compare):
+                    left = node.test.left
+                    if isinstance(left, ast.Name) and left.id == "__name__":
+                        for stmt in node.body:
+                            if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+                                func = stmt.value.func
+                                if isinstance(func, ast.Attribute) and func.attr == "main":
+                                    main_line = node.lineno
+                                    break
+
+        if main_line is None:
+            continue
+
+        # Buscar clases Test* o def test_* después de main_line
+        after_main = []
+        for node in tree.body:
+            if node.lineno > main_line:
+                if isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
+                    after_main.append(f"class {node.name} (line {node.lineno})")
+                elif isinstance(node, ast.FunctionDef) and node.name.startswith("test_"):
+                    after_main.append(f"def {node.name} (line {node.lineno})")
+
+        if after_main:
+            failures.append(
+                f"{fn}: unittest.main() en línea {main_line} pero hay tests DESPUÉS: {', '.join(after_main[:3])}"
+            )
+            continue
+
+        # Contar def test_ en el archivo
+        test_count = len([
+            n for n in ast.walk(tree)
+            if isinstance(n, ast.FunctionDef) and n.name.startswith("test_")
+        ])
+
+        # Correr el test y verificar que corre >= test_count tests
+        python = get_python()
+        r = subprocess.run([python, path], capture_output=True, text=True, cwd=wt, timeout=120)
+        output = r.stdout + r.stderr
+        # Buscar "Ran N tests"
+        import re as re_mod
+        m = re_mod.search(r"Ran (\d+) tests?", output)
+        if m:
+            ran = int(m.group(1))
+            if ran < test_count:
+                failures.append(
+                    f"{fn}: tiene {test_count} def test_* pero solo corrieron {ran} (unittest.main mal ubicado?)"
+                )
+
+
 def main():
     wt = sys.argv[1] if len(sys.argv) > 1 else "."
     failures = []
@@ -287,6 +370,12 @@ def main():
     # 12) TLA+ (W3)
     print("\n12. TLA+ (JobLease):")
     check_tla(wt, failures, skipped)
+
+    # 13) unittest.main() placement (H5)
+    print("\n13. unittest.main() placement (H5):")
+    check_unittest_main_placement(wt, failures)
+    if not any("unittest.main" in f for f in failures):
+        print("  OK: unittest.main() al final de todos los test_*.py")
 
     # Resultado final
     print("\n" + "=" * 40)

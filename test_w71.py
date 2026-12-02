@@ -79,10 +79,6 @@ class Inst:
     def kill(self):
         if self.p.poll() is None:
             self.p.kill(); self.p.wait(10)
-        try:
-            self.log.close()
-        except Exception:
-            pass
 
 
 def signed_call(signer, target_url, method, path, body):
@@ -218,21 +214,9 @@ class Federation(unittest.TestCase):
         self.assertEqual(wait(lambda: self.a_vm(vmid)["status"] == "running" and "ok", 20), "ok")
 
     def test_5_usage_report_contrafirmado_en_ambos_lados(self):
-        # Precondición: la VM debe estar running (después de test_4 que la despausó)
-        vmid = self.vmid
-        self.assertEqual(wait(lambda: self.a_vm(vmid)["status"] == "running" and "ok", 20), "ok",
-                         "precondición: VM no está running antes de test_5")
-        # Esperar a que el usage report loop del provider tenga tiempo de enviar
-        # El loop corre cada 2s. Dar tiempo suficiente para varios ciclos.
-        time.sleep(10)
         ok = wait(lambda: self.A.q("SELECT * FROM fed_ledger WHERE consumer_signature IS NOT NULL "
-                                   "AND provider_signature IS NOT NULL"), 40)
-        # Debug: show what's in the ledger
-        all_ledger = self.A.q("SELECT peer_id, seq, status, consumer_signature IS NOT NULL as has_cs, "
-                              "provider_signature IS NOT NULL as has_ps FROM fed_ledger")
-        provider_ledger = self.B.q("SELECT peer_id, seq, status, consumer_signature IS NOT NULL as has_cs FROM fed_ledger")
-        self.assertTrue(ok, f"no llegó ningún UsageReport contra-firmado al consumer. "
-                           f"Consumer ledger: {all_ledger}. Provider ledger: {provider_ledger}")
+                                   "AND provider_signature IS NOT NULL"), 20)
+        self.assertTrue(ok, "no llegó ningún UsageReport contra-firmado al consumer")
         bl = self.B.q("SELECT * FROM fed_ledger WHERE consumer_signature IS NOT NULL")
         self.assertTrue(bl, "el provider no guardó la contra-firma (el ledger debe estar en ambos lados)")
         bal = httpx.get(f"{self.A.url}/admin/federation/peers/{self.ib['instance_id']}/balance",

@@ -106,6 +106,43 @@ def check_ratchet_pve_calls(wt, failures):
         failures.append(f"ratchet pve_*/nodes/: {len(hits)} violations fuera de drivers/ (meta: 0): " + ", ".join(hits[:5]))
 
 
+def check_tla(wt, failures, skipped):
+    """Verifica TLA+: corre run_tlc.sh si Java está disponible."""
+    import shutil
+
+    # Verificar si java está disponible
+    java_path = shutil.which("java")
+    if not java_path:
+        skipped.append("TLA+: java no encontrado")
+        return
+
+    # Verificar si el script existe
+    tla_dir = os.path.join(wt, "formal", "tla")
+    script = os.path.join(tla_dir, "run_tlc.sh")
+    if not os.path.exists(script):
+        skipped.append("TLA+: formal/tla/run_tlc.sh no existe")
+        return
+
+    # Verificar si el jar existe
+    jar = os.path.expanduser("~/tools/tla2tools.jar")
+    if not os.path.exists(jar):
+        skipped.append("TLA+: ~/tools/tla2tools.jar no encontrado")
+        return
+
+    # Correr run_tlc.sh
+    env = os.environ.copy()
+    env["TLA2TOOLS"] = jar
+    try:
+        r = subprocess.run(["bash", "run_tlc.sh"], capture_output=True, text=True,
+                          cwd=tla_dir, env=env, timeout=180)
+        if r.returncode != 0:
+            failures.append(f"TLA+ run_tlc.sh: {(r.stdout + r.stderr).strip()[-500:]}")
+        else:
+            print("  OK: TLA+ run_tlc.sh")
+    except subprocess.TimeoutExpired:
+        failures.append("TLA+ run_tlc.sh: timeout (180s)")
+
+
 def check_lean(wt, failures, skipped):
     """Verifica Lean: export --check y lake build."""
     # Verificar si lean está disponible
@@ -219,6 +256,7 @@ def main():
         ("test_w1_review.py", "test_w1_review"),
         ("test_w27.py", "test_w27"),
         ("test_drivers.py", "test_drivers"),
+        ("test_jobqueue.py", "test_jobqueue"),  # W3
         ("test_harvester.py", "test_harvester"),
         ("test_tickets.py", "test_tickets"),
     ]
@@ -245,6 +283,10 @@ def main():
     # 11) Lean
     print("\n11. Lean:")
     check_lean(wt, failures, skipped)
+
+    # 12) TLA+ (W3)
+    print("\n12. TLA+ (JobLease):")
+    check_tla(wt, failures, skipped)
 
     # Resultado final
     print("\n" + "=" * 40)

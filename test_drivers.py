@@ -399,5 +399,190 @@ class TestFreeGPUsCache(unittest.TestCase):
         self.assertEqual(result.node["id"], "n1")
 
 
+# ═══════════════════════════════════════════════════════════════════════════
+# W2.5: Test multi-nodo (2 nodos fake, operaciones van al driver correcto)
+# ═══════════════════════════════════════════════════════════════════════════
+
+class TestMultiNodeRouting(unittest.TestCase):
+    """Operaciones sobre recursos van al driver del nodo correcto (W2.5)."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="multinode_test_")
+        self.db_path = os.path.join(self.tmp, "test.db")
+        os.environ["CLOUDAPI_DB"] = self.db_path
+        self._init_db()
+        # Limpiar cache de drivers
+        from drivers.registry import clear_cache
+        clear_cache()
+        # Crear dos FakeDrivers
+        from drivers.fake import FakeDriver
+        self.drv1 = FakeDriver({"id": "pve-1", "kind": "fake"})
+        self.drv2 = FakeDriver({"id": "pve-2", "kind": "fake"})
+        # Agregar una VM en drv2
+        self.drv2.add_vm(6100, "lxc", status="running")
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+        os.environ.pop("CLOUDAPI_DB", None)
+        from drivers.registry import clear_cache
+        clear_cache()
+
+    def _init_db(self):
+        import sqlite3
+        conn = sqlite3.connect(self.db_path)
+        conn.executescript("""
+            CREATE TABLE users (
+                username TEXT PRIMARY KEY, role TEXT NOT NULL CHECK(role IN ('admin','client')),
+                password_hash TEXT, token_hash TEXT,
+                cpu_quota INTEGER NOT NULL DEFAULT 4, ram_quota_mb INTEGER NOT NULL DEFAULT 8192,
+                disk_quota_gb INTEGER NOT NULL DEFAULT 40, max_vms INTEGER NOT NULL DEFAULT 2,
+                max_containers INTEGER NOT NULL DEFAULT 3, ssh_key TEXT DEFAULT '',
+                ssh_private_key TEXT DEFAULT '', subnet INTEGER,
+                credits REAL NOT NULL DEFAULT 100, created_at TEXT DEFAULT (datetime('now'))
+            );
+            CREATE TABLE nodes (
+                id TEXT PRIMARY KEY, kind TEXT DEFAULT 'fake', endpoint TEXT DEFAULT '',
+                token_ref TEXT DEFAULT '', capacity_cpu INTEGER, capacity_ram_mb INTEGER,
+                capacity_disk_gb INTEGER, gpus INTEGER DEFAULT 0, status TEXT DEFAULT 'online',
+                labels_json TEXT DEFAULT '{}'
+            );
+            CREATE TABLE resources (
+                id INTEGER PRIMARY KEY, client_id TEXT, kind TEXT, ref_id TEXT,
+                name TEXT, cpu INTEGER, ram_mb INTEGER, disk_gb INTEGER, status TEXT,
+                node_id TEXT, host_id TEXT, gpu_mapping TEXT, gpu_model TEXT,
+                status_reason TEXT, gone_sweep_count INTEGER DEFAULT 0
+            );
+            CREATE TABLE credit_rates (rate_key TEXT PRIMARY KEY, value REAL);
+            CREATE TABLE credit_billing (ref_key TEXT PRIMARY KEY, last_billed_at REAL);
+            INSERT INTO credit_rates VALUES ('cpu', 0.1), ('ram_gb', 0.01), ('disk_gb', 0.001), ('gpu', 9.5);
+            INSERT INTO users (username, role, credits) VALUES ('test', 'client', 100);
+            INSERT INTO nodes (id, kind, status) VALUES ('pve-1', 'fake', 'online');
+            INSERT INTO nodes (id, kind, status) VALUES ('pve-2', 'fake', 'online');
+            -- VM en pve-2
+            INSERT INTO resources (client_id, kind, ref_id, name, cpu, ram_mb, disk_gb, status, node_id)
+                VALUES ('test', 'vm', '6100', 'test-vm', 1, 1024, 10, 'running', 'pve-2');
+        """)
+        conn.commit()
+        conn.close()
+
+    def _driver_for_node(self, node_id):
+        """Mock de _driver_for_node que devuelve nuestros drivers fake."""
+        if node_id == "pve-1":
+            return self.drv1
+        elif node_id == "pve-2":
+            return self.drv2
+        raise ValueError(f"nodo desconocido: {node_id}")
+
+    def test_start_routes_to_correct_node(self):
+        """start de una VM con node_id='pve-2' va al driver de pve-2."""
+        # Importar app y patchear _driver_for_node
+        import importlib
+        import app
+        importlib.reload(app)
+
+        orig_drv = app._driver_for_node
+        orig_req = app._require_pve_row
+        app._driver_for_node = self._driver_for_node
+        app._require_pve_row = lambda *a, **k: None  # Permitir todos los nodos
+        try:
+            self.drv1.calls.clear()
+            self.drv2.calls.clear()
+
+            result = asyncio.run(app._admin_vm_action(6100, "start"))
+
+            # Las llamadas deben ir a drv2, no a drv1
+            self.assertEqual(len(self.drv1.calls), 0, "pve-1 no debe recibir llamadas")
+            # drv2 debe tener al menos status y start
+            call_names = [c[0] for c in self.drv2.calls]
+            self.assertIn("status", call_names, "pve-2 debe recibir status")
+        finally:
+            app._driver_for_node = orig_drv
+            app._require_pve_row = orig_req
+
+    def test_stop_routes_to_correct_node(self):
+        """stop de una VM con node_id='pve-2' va al driver de pve-2."""
+        import importlib
+        import app
+        importlib.reload(app)
+
+        orig_drv = app._driver_for_node
+        orig_req = app._require_pve_row
+        app._driver_for_node = self._driver_for_node
+        app._require_pve_row = lambda *a, **k: None
+        try:
+            self.drv1.calls.clear()
+            self.drv2.calls.clear()
+
+            result = asyncio.run(app._admin_vm_action(6100, "stop"))
+
+            self.assertEqual(len(self.drv1.calls), 0, "pve-1 no debe recibir llamadas")
+            call_names = [c[0] for c in self.drv2.calls]
+            self.assertIn("status", call_names)
+        finally:
+            app._driver_for_node = orig_drv
+            app._require_pve_row = orig_req
+
+    def test_reconcile_node_down_does_not_affect_other_nodes(self):
+        """Un nodo caído en reconcile NO marca ausentes las VMs de otros nodos (F-2)."""
+        import importlib
+        import app
+        importlib.reload(app)
+
+        # drv1 está caído (raises), drv2 funciona
+        from drivers.base import DriverError
+
+        class DownDriver:
+            node_id = "pve-1"
+            kind = "fake"
+            async def exists_map(self, strict=False):
+                raise DriverError(502, "backend down")
+
+        drv_down = DownDriver()
+
+        def _driver_mixed(node_id):
+            if node_id == "pve-1":
+                return drv_down
+            return self.drv2
+
+        orig = app._driver_for_node
+        app._driver_for_node = _driver_mixed
+
+        # Agregar una VM en pve-1 al ledger
+        import sqlite3
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("""INSERT INTO resources (client_id, kind, ref_id, name, cpu, ram_mb, disk_gb, status, node_id)
+            VALUES ('test', 'vm', '6101', 'vm-pve1', 1, 1024, 10, 'running', 'pve-1')""")
+        conn.commit()
+        conn.close()
+
+        class Log:
+            def __init__(self): self.w = []
+            def warning(self, m): self.w.append(m)
+            error = info = warning
+
+        try:
+            # Correr 4 sweeps (suficiente para marcar gone si el nodo estuviera sano)
+            for _ in range(4):
+                asyncio.run(app._reconcile_running_vs_pve(Log()))
+
+            # La VM de pve-1 debe seguir running (no marcada deleted porque pve-1 está caído)
+            conn = sqlite3.connect(self.db_path)
+            conn.row_factory = sqlite3.Row
+            row = conn.execute("SELECT status FROM resources WHERE ref_id='6101'").fetchone()
+            conn.close()
+            self.assertEqual(row["status"], "running", "VM de nodo caído no debe marcarse deleted")
+
+            # La VM de pve-2 también sigue running (está en el backend)
+            row2 = None
+            conn = sqlite3.connect(self.db_path)
+            conn.row_factory = sqlite3.Row
+            row2 = conn.execute("SELECT status FROM resources WHERE ref_id='6100'").fetchone()
+            conn.close()
+            self.assertEqual(row2["status"], "running", "VM de nodo sano debe seguir running")
+        finally:
+            app._driver_for_node = orig
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

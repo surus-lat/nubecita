@@ -1,6 +1,7 @@
 #!/bin/bash
 # Mutantes W7: cada mutación debe ser MATADA por los tests
 set -e
+set +e  # cada mutante reporta; no cortar en el primero
 
 cd "$(dirname "$0")/.."
 PYTHON=/tmp/nubevenv/bin/python
@@ -24,18 +25,20 @@ mutant() {
     echo -n "$name: "
     
     # Apply mutation
+    cp "$file" "$file.mutbak"
     sed -i "s|$orig|$mut|g" "$file"
+    if cmp -s "$file" "$file.mutbak"; then echo "NO-APLICADO (BAD)"; rm -f "$file.mutbak"; return 1; fi
     
     # Run tests
     if run_test "$name"; then
         echo "SOBREVIVE (BAD)"
         # Revert
-        sed -i "s|$mut|$orig|g" "$file"
+        mv "$file.mutbak" "$file"
         return 1
     else
         echo "MATADO"
         # Revert
-        sed -i "s|$mut|$orig|g" "$file"
+        mv "$file.mutbak" "$file"
         return 0
     fi
 }
@@ -108,18 +111,20 @@ mutant_w71() {
     echo -n "$name: "
 
     # Apply mutation
+    cp "$file" "$file.mutbak"
     sed -i "s|$orig|$mut|g" "$file"
+    if cmp -s "$file" "$file.mutbak"; then echo "NO-APLICADO (BAD)"; rm -f "$file.mutbak"; return 1; fi
 
     # Run tests
     if run_test_w71 "$name"; then
         echo "SOBREVIVE (BAD)"
         # Revert
-        sed -i "s|$mut|$orig|g" "$file"
+        mv "$file.mutbak" "$file"
         return 1
     else
         echo "MATADO"
         # Revert
-        sed -i "s|$mut|$orig|g" "$file"
+        mv "$file.mutbak" "$file"
         return 0
     fi
 }
@@ -190,18 +195,20 @@ mutant_w72() {
     echo -n "$name: "
 
     # Apply mutation
+    cp "$file" "$file.mutbak"
     sed -i "s|$orig|$mut|g" "$file"
+    if cmp -s "$file" "$file.mutbak"; then echo "NO-APLICADO (BAD)"; rm -f "$file.mutbak"; return 1; fi
 
     # Run tests
     if run_test_w72 "$name"; then
         echo "SOBREVIVE (BAD)"
         # Revert
-        sed -i "s|$mut|$orig|g" "$file"
+        mv "$file.mutbak" "$file"
         return 1
     else
         echo "MATADO"
         # Revert
-        sed -i "s|$mut|$orig|g" "$file"
+        mv "$file.mutbak" "$file"
         return 0
     fi
 }

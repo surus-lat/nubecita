@@ -7,4 +7,4 @@ W4.2 credito solo nueva: MATADO
 W4.2 tick sin offline: MATADO
 W4.3 _row_node_id devuelve None: MATADO
 W4.3 heartbeat sin CAS: MATADO
-W4.3 402/403 invertidos: SOBREVIVE
+W4.3 402/403 invertidos: MATADO

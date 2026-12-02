@@ -338,6 +338,7 @@ def main():
         ("test_billing.py", "test_billing"),
         ("test_w1_review.py", "test_w1_review"),
         ("test_w27.py", "test_w27"),
+        ("test_w32.py", "test_w32"),
         ("test_drivers.py", "test_drivers"),
         ("test_jobqueue.py", "test_jobqueue"),  # W3
         ("test_harvester.py", "test_harvester"),

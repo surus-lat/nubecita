@@ -2743,9 +2743,14 @@ async def _provision_vm_from_job(job: dict, payload: dict, owner: str = None):
         gpu_model = payload.get("gpu_model", "")
 
     # H1: callback para verificar si podemos escribir
-    def can_commit() -> bool:
+    def can_commit(conn=None) -> bool:
+        # W3.2: con conn, el fence corre en la MISMA transaccion que la escritura
+        # final (sin ventana check-then-act); sin conn es un pre-chequeo barato
+        # para no hacer side effects de mas.
         if owner is None:
             return True  # Path legacy sin job
+        if conn is not None:
+            return jobqueue.fence(conn, job_id=job_id, owner=owner)
         with db() as c:
             return jobqueue.fence(c, job_id=job_id, owner=owner)
 
@@ -3390,6 +3395,14 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
         return {"vmid": vmid, "status": "aborted", "ssh_url": None}
 
     with db() as c:
+        if can_commit is not None:
+            # W3.2: fence dentro de la transaccion de escritura. BEGIN IMMEDIATE
+            # toma el lock de escritura antes de leer el lease: un takeover no
+            # puede colarse entre el chequeo y el UPDATE.
+            c.execute("BEGIN IMMEDIATE") if not c.in_transaction else None
+            if not can_commit(c):
+                log.warning(f"H1 fence (en transaccion): VM {vmid} no se escribe, lease perdido")
+                return {"vmid": vmid, "status": "aborted", "ssh_url": None}
         cur = c.execute("SELECT status FROM resources WHERE client_id=? AND kind='vm' AND ref_id=?",
                         (client_id, str(vmid))).fetchone()
         if cur and cur["status"] == "deleting":

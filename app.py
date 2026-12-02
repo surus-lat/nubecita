@@ -4506,9 +4506,8 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
         else:
             # W5.1: dispatch por capacidad del driver
             drv = _driver_for_node(node["id"])
-            drv_kind = getattr(drv, "kind", "")
 
-            if drv_kind == "federated":
+            if getattr(drv, "kind", "") == "federated":
                 # W7.1: provisioning en nodo federado — crea delegación al par
                 keys = [k for k in (client.get("ssh_key") or "").splitlines() if k.strip()]
                 # Generar delegation_id único
@@ -4598,7 +4597,7 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
                         )
                     raise HTTPException(e.status_code, e.detail)
 
-            elif drv_kind == "agent":
+            elif getattr(drv, "kind", "") == "agent":
                 # W5.1: provisioning para nodos agent — usa create_vm del driver
                 # W5.2: el runtime lee ssh_keys (lista): clave del cliente + clave de salto
                 # del gateway SSH (sin la de salto, gwssh no puede entrar a la VM).

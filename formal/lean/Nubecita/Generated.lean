@@ -28,6 +28,7 @@ inductive Event where
   | force_delete
   | gone_from_backend
   | cleanup_failed
+  | peer_lost
   deriving DecidableEq, Repr
 
 -- Tabla de transiciones: (evento, estado_origen) -> estado_destino
@@ -46,6 +47,10 @@ def transitions : List (Event × Status × Status) := [
   (Event.force_delete, Status.running, Status.deleted),
   (Event.force_delete, Status.stopped, Status.deleted),
   (Event.gone_from_backend, Status.running, Status.deleted),
+  (Event.peer_lost, Status.paused, Status.failed),
+  (Event.peer_lost, Status.provisioning, Status.failed),
+  (Event.peer_lost, Status.running, Status.failed),
+  (Event.peer_lost, Status.stopped, Status.failed),
   (Event.provision_fail, Status.provisioning, Status.failed),
   (Event.provision_ok, Status.provisioning, Status.running),
   (Event.resume, Status.paused, Status.running),

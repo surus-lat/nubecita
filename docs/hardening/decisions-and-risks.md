@@ -938,3 +938,20 @@ El camino del cliente hacia un nodo agent NO funcionaba:
 - vmIp_of tenia una query muerta a clients.subnet que en DBs sin esa columna tira OperationalError y rompia
   gw_user entero. Eliminada (el resultado nunca se usaba).
 - NO verificado en real: SSH end-to-end usuario -> gateway -> agente -> VM (no hay KVM ni host agente real).
+
+## W5.3 — cierre de la cold review W5 (veredicto revisor: aprobado con observaciones)
+
+- F1/F3 (review): el rechazo de loopback no tenia test, y ssh_reach.host se guardaba sin validar (el revisor lo
+  dio por "no explotable" por las comillas en gwssh). Riesgo real mas alla de la inyeccion: un agente hostil
+  podia apuntar el gateway SSH (que corre con la clave de salto, como root) a cualquier host interno
+  (169.254.169.254, la red de VMs PVE, loopback del gateway). Fix: _valid_ssh_reach_entry valida al guardar
+  y al leer (IP literal, sin loopback/link-local/multicast/unspecified/reservada, fuera de VM_NET_PREFIX/24,
+  puerto int 1..65535, solo vmids propios). gwssh valida host/puerto y usa "--" antes del destino.
+  test_w53.py (22 rojos contra 81d5946), 7/7 mutantes MATADO (scripts/mutants_w53.sh).
+- Efecto colateral detectado: el agente sin DNS resolvible cae a 0.0.0.0 y ahora el server lo rechaza (correcto);
+  test_w51 usa advertise_host (equivale a --advertise-host).
+- F2 (rate limit en /agent/enroll): no se implementa; token de 256 bits. Queda como pendiente operativo.
+- F4: limites de confianza documentados para el admin en docs/sumar-maquina.md.
+- TLA+ AgentCommands: lo corre ci/check.py (el revisor no lo ejecuto, CI si).
+- NO verificado en real: KVM, SSH completo usuario->gateway->agente->VM, Windows, Mac, NAT reverse.
+  Deteccion de "ack ok sin crear": depende del reconcile contra el inventario del agente; no verificado e2e.

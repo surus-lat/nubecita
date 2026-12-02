@@ -78,3 +78,18 @@ Los usuarios pueden crear VMs sin saber en qué nodo corren.
 - El agente se comunica SOLO hacia afuera (no necesita puertos abiertos)
 - Si la máquina desaparece, sus VMs quedan intactas (no se migran ni se borran)
 - El token de enrolamiento es de un solo uso
+
+## Qué confiás al sumar una máquina
+
+Sumar una máquina es confiar en su dueño. Concretamente:
+
+- **Ve todo lo que corre ahí.** Las VMs de los usuarios corren en su hardware: quien administra esa máquina puede leer sus discos y su memoria. No sumes máquinas de alguien en quien no confiarías los datos de tus usuarios.
+- **Puede mentir sobre su capacidad.** Si declara más CPU o RAM de la que tiene, va a recibir más VMs y van a andar lentas. Revisá la capacidad que muestra el panel de admin después de sumarla.
+- **Puede decir que creó una VM sin crearla.** El usuario la vería "lista" y no podría entrar. Si una máquina hace esto, sacala de servicio (drain) y borrala.
+
+Lo que **no** puede hacer, aunque sea hostil (está probado):
+
+- Usar su credencial para entrar como usuario o admin de nubecita.
+- Ver, tocar ni confirmar órdenes de otras máquinas.
+- Marcar como propias VMs de otras máquinas.
+- Desviar el SSH de los usuarios hacia otros equipos de la red interna (el servidor solo acepta una IP pública o de LAN válida, nunca la red interna de VMs ni el propio servidor).

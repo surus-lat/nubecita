@@ -1065,6 +1065,109 @@ class TestWorkerProcessesJobs(unittest.TestCase):
         conn.close()
 
 
+class TestH1ZombieFence(unittest.TestCase):
+    """H1: El zombie (owner que perdió el lease) NO escribe el estado final."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="h1_test_")
+        self.db_path = os.path.join(self.tmp, "test.db")
+        self.conn = sqlite3.connect(self.db_path)
+        self.conn.row_factory = sqlite3.Row
+        import jobqueue
+        jobqueue.migrate(self.conn)
+        self.conn.commit()
+
+    def tearDown(self):
+        self.conn.close()
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_fence_returns_true_for_valid_owner(self):
+        """fence() devuelve True si el owner aún tiene el lease."""
+        import jobqueue
+
+        job_id = jobqueue.enqueue(
+            self.conn,
+            kind="provision_vm",
+            resource_ref="6100",
+            client_id="test",
+            node_id="pve-1",
+            payload={}
+        )
+        self.conn.commit()
+
+        # Owner A reclama el job
+        now = time.time()
+        job = jobqueue.claim(self.conn, owner="A", now=now, lease_s=60)
+        self.conn.commit()
+
+        # fence debe devolver True para A
+        self.assertTrue(jobqueue.fence(self.conn, job_id=job["id"], owner="A"))
+
+    def test_fence_returns_false_after_lease_lost(self):
+        """fence() devuelve False si otro owner tomó el job."""
+        import jobqueue
+
+        job_id = jobqueue.enqueue(
+            self.conn,
+            kind="provision_vm",
+            resource_ref="6100",
+            client_id="test",
+            node_id="pve-1",
+            payload={}
+        )
+        self.conn.commit()
+
+        # Owner A reclama con lease corto
+        now = time.time()
+        jobqueue.claim(self.conn, owner="A", now=now, lease_s=1)
+        self.conn.commit()
+
+        # Pasar el tiempo y que B tome el job
+        future = now + 2
+        jobqueue.claim(self.conn, owner="B", now=future, lease_s=60)
+        self.conn.commit()
+
+        # fence debe devolver False para A (ya no tiene el lease)
+        self.assertFalse(jobqueue.fence(self.conn, job_id=job_id, owner="A"))
+
+        # fence debe devolver True para B
+        self.assertTrue(jobqueue.fence(self.conn, job_id=job_id, owner="B"))
+
+    def test_zombie_cannot_finish(self):
+        """Owner que perdió el lease NO puede finish()."""
+        import jobqueue
+
+        jobqueue.enqueue(
+            self.conn,
+            kind="provision_vm",
+            resource_ref="6100",
+            client_id="test",
+            node_id="pve-1",
+            payload={}
+        )
+        self.conn.commit()
+
+        # A reclama con lease corto
+        now = time.time()
+        job = jobqueue.claim(self.conn, owner="A", now=now, lease_s=1)
+        self.conn.commit()
+
+        # Pasa el tiempo, B toma el job
+        future = now + 2
+        jobqueue.claim(self.conn, owner="B", now=future, lease_s=60)
+        self.conn.commit()
+
+        # A intenta finish -> debe fallar
+        ok = jobqueue.finish(self.conn, job_id=job["id"], owner="A", state="done")
+        self.assertFalse(ok)
+
+        # El job sigue en running con B
+        row = self.conn.execute("SELECT state, lease_owner FROM jobs WHERE id=?", (job["id"],)).fetchone()
+        self.assertEqual(row["state"], "running")
+        self.assertEqual(row["lease_owner"], "B")
+
+
 class TestH2StrictExistsMap(unittest.TestCase):
     """H2: exists_map con strict=True falla si el backend está caído."""
 

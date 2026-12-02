@@ -245,3 +245,26 @@ def count_active(conn, *, kind: str = None) -> int:
             "SELECT COUNT(*) FROM jobs WHERE state NOT IN ('done', 'failed')"
         )
     return cur.fetchone()[0]
+
+
+def fence(conn, *, job_id: int, owner: str) -> bool:
+    """H1: Verifica que el owner aún tiene el lease del job.
+
+    Usado como guard antes de escribir el estado final del recurso.
+    Si el owner perdió el lease, NO se debe escribir.
+
+    Args:
+        conn: Conexión SQLite
+        job_id: ID del job
+        owner: Identificador del worker
+
+    Returns:
+        True si el owner aún tiene el lease (puede escribir),
+        False si perdió el lease (otro owner lo tomó o expiró).
+    """
+    cur = conn.execute(
+        """SELECT 1 FROM jobs
+           WHERE id = ? AND lease_owner = ? AND state = 'running'""",
+        (job_id, owner)
+    )
+    return cur.fetchone() is not None

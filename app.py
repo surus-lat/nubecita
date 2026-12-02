@@ -2588,15 +2588,22 @@ async def _provision_worker_loop():
 
             log.info(f"procesando job {job['id']} (vmid={job['resource_ref']}, attempt={job['attempts']})")
 
-            # Crear task para renovar el lease mientras se ejecuta
-            renew_task = asyncio.create_task(_renew_lease_loop(job["id"], owner, lease_s, renew_interval))
+            # H1: Crear task para el provisioning (así la renovación puede cancelarla)
+            payload = job["payload"]
+            provision_task = asyncio.create_task(
+                _provision_vm_from_job(job, payload, owner=owner)  # H1: pasar owner para fence
+            )
+
+            # Crear task para renovar el lease, pasando la provision_task para cancelarla si se pierde el lease
+            renew_task = asyncio.create_task(
+                _renew_lease_loop(job["id"], owner, lease_s, renew_interval, provision_task)
+            )
 
             try:
-                # Ejecutar el provisioning
-                payload = job["payload"]
-                await _provision_vm_from_job(job, payload)
+                # Esperar a que termine el provisioning
+                await provision_task
 
-                # Marcar como done
+                # H1: Marcar como done CON FENCE - verificar que aún tenemos el lease
                 with db() as c:
                     ok = jobqueue.finish(c, job_id=job["id"], owner=owner, state="done")
                 if not ok:
@@ -2604,10 +2611,16 @@ async def _provision_worker_loop():
                 else:
                     log.info(f"job {job['id']} completado")
 
+            except asyncio.CancelledError:
+                # H1: La provision_task fue cancelada (perdimos el lease)
+                log.warning(f"job {job['id']} provisioning cancelado (lease perdido)")
+                # NO escribir nada - otro owner tomará el job
+
             except Exception as e:
-                # Marcar como failed solo si todavía tenemos el lease
+                # Marcar como failed solo si todavía tenemos el lease (H1: fence)
                 log.error(f"job {job['id']} falló: {e}")
                 with db() as c:
+                    # H1: finish ya verifica el owner (CAS)
                     jobqueue.finish(c, job_id=job["id"], owner=owner, state="failed", error=str(e)[:500])
 
             finally:
@@ -2622,8 +2635,13 @@ async def _provision_worker_loop():
             await asyncio.sleep(5)
 
 
-async def _renew_lease_loop(job_id: int, owner: str, lease_s: float, interval: float):
-    """Renueva el lease periódicamente mientras se ejecuta un job."""
+async def _renew_lease_loop(job_id: int, owner: str, lease_s: float, interval: float,
+                           provision_task: asyncio.Task = None):
+    """Renueva el lease periódicamente mientras se ejecuta un job.
+
+    H1: si se pierde el lease, cancela la task de provisioning (provision_task).
+    Esto evita que el zombie siga escribiendo después de perder el lease.
+    """
     import logging
     log = logging.getLogger("cloudapi.provision_worker")
     while True:
@@ -2632,8 +2650,10 @@ async def _renew_lease_loop(job_id: int, owner: str, lease_s: float, interval: f
         with db() as c:
             ok = jobqueue.renew(c, job_id=job_id, owner=owner, now=now, lease_s=lease_s)
         if not ok:
-            # Perdimos el lease: abortar es más seguro que seguir
-            log.warning(f"job {job_id} perdió el lease, abortando")
+            # H1: Perdimos el lease - cancelar la task de provisioning ANTES de abortar
+            log.warning(f"job {job_id} perdió el lease, cancelando provisioning")
+            if provision_task is not None and not provision_task.done():
+                provision_task.cancel()
             raise asyncio.CancelledError()
 
 
@@ -2681,17 +2701,21 @@ async def _handle_failed_job(job: dict, log):
         )
 
 
-async def _provision_vm_from_job(job: dict, payload: dict):
+async def _provision_vm_from_job(job: dict, payload: dict, owner: str = None):
     """Ejecuta el provisioning de una VM desde un job de la cola.
 
     **Idempotencia ante reintento:** Si el vmid ya existe en el backend (porque
     un intento anterior lo creó parcialmente), lo destruimos y recreamos.
     Decisión W3: recrear es más seguro que adoptar, porque una VM a medio crear
     no es confiable (puede tener config incompleta, networking roto, etc.).
+
+    H1: Recibe owner para fence. Si se pasa, antes de la escritura final
+    se verifica que aún tenemos el lease.
     """
     vmid = int(job["resource_ref"])
     client_id = job["client_id"]
     node_id = job["node_id"]
+    job_id = job["id"]
     name = payload["name"]
     ip = payload["ip"]
     host_id = payload["host_id"]
@@ -2718,8 +2742,16 @@ async def _provision_vm_from_job(job: dict, payload: dict):
         image = payload.get("image", "local:vztmpl/debian.tar.xz")
         gpu_model = payload.get("gpu_model", "")
 
+    # H1: callback para verificar si podemos escribir
+    def can_commit() -> bool:
+        if owner is None:
+            return True  # Path legacy sin job
+        with db() as c:
+            return jobqueue.fence(c, job_id=job_id, owner=owner)
+
     # Llamar a _provision_vm_bg que ya tiene toda la lógica
-    await _provision_vm_bg(client_id, vmid, name, ip, host_id, is_gpu, mapping_id, BodyProxy(), {"id": node_id})
+    await _provision_vm_bg(client_id, vmid, name, ip, host_id, is_gpu, mapping_id, BodyProxy(),
+                          {"id": node_id}, can_commit=can_commit)
 
 
 async def _reconcile_orphan_provisioning(log):
@@ -3231,9 +3263,14 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
 
 async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
                            host_id: str, is_gpu: bool, mapping_id: str, body: VMCreate,
-                           node: dict = None):
+                           node: dict = None, can_commit: callable = None):
     """Trabajo real de la creación (background). Actualiza status en el ledger:
-    'provisioning' → 'running' | 'failed'. W2.5: recibe el nodo."""
+    'provisioning' → 'running' | 'failed'. W2.5: recibe el nodo.
+
+    H1: can_commit es un callback opcional que verifica si el caller aún tiene
+    permiso para escribir (por ej. si aún tiene el lease). Si can_commit()
+    devuelve False, NO se escribe el estado final.
+    """
     import logging
     log = logging.getLogger("cloudapi.provision")
     # re-leer ssh_key del usuario (podría cambiar entre el POST y el bg task)
@@ -3345,6 +3382,13 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
         except Exception:
             pass
         final_status = "failed"
+
+    # H1: Verificar que aún podemos escribir (fence) antes de la escritura final
+    if can_commit is not None and not can_commit():
+        log.warning(f"H1 fence: no se escribe estado final de VM {vmid} (perdimos el lease)")
+        # NO escribimos nada - otro owner tomará el job
+        return {"vmid": vmid, "status": "aborted", "ssh_url": None}
+
     with db() as c:
         cur = c.execute("SELECT status FROM resources WHERE client_id=? AND kind='vm' AND ref_id=?",
                         (client_id, str(vmid))).fetchone()

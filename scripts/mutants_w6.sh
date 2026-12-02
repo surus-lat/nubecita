@@ -59,5 +59,58 @@ mut "sin descuento interrumpible" "app.py" \
         discount = CREDIT_RATES.get("interruptible_discount", 0.5)
         return base * discount'
 
+# ═══════════════════════════════════════════════════════════════════════════
+# W6.1 Mutants — deben ser matados por test_w61.py
+# ═══════════════════════════════════════════════════════════════════════════
+
+mut61() { # nombre, file, old, new
+  local name="$1" file="$2" old="$3" new="$4"
+  D=$(mktemp -d); cp -r . $D/ 2>/dev/null
+  ( cd $D && python3 - "$old" "$new" "$file" <<'PYEOF'
+import sys
+old, new, fn = sys.argv[1], sys.argv[2], sys.argv[3]
+s=open(fn).read()
+count=s.count(old)
+if count!=1:
+    print(f"count={count} for: {old[:80]}...", file=sys.stderr)
+    sys.exit(1)
+open(fn,"w").write(s.replace(old,new))
+PYEOF
+  ) 2>&1
+  if [ $? -ne 0 ]; then
+    echo "$name: ERROR (pattern not found)" | tee -a $OUT
+    rm -rf $D
+    return
+  fi
+  ( cd $D && $PY test_w61.py >/dev/null 2>&1 ) && r=SOBREVIVE || r=MATADO
+  echo "$name: $r" | tee -a $OUT
+  rm -rf $D
+}
+
+# 1. Heartbeat del agente sin owner_active
+mut61 "heartbeat sin owner_active" "agent/nubecita_agent.py" \
+    '"owner_active": owner_active,' \
+    '# mutant: sin owner_active'
+
+# 2. Sin dedup de suspend
+mut61 "sin dedup de suspend" "app.py" \
+    '# W6.1: Dedup - no encolar si ya hay un suspend pending/leased para este vmid' \
+    '# mutant: sin dedup'
+
+# 3. Resume en el primer heartbeat inactivo (sin threshold)
+mut61 "resume sin threshold" "app.py" \
+    'elif not body.owner_active and inactive_count >= OWNER_INACTIVE_THRESHOLD:' \
+    'elif not body.owner_active:  # mutant: sin threshold'
+
+# 4. Sin reintento de resume
+mut61 "sin reintento de resume" "app.py" \
+    '# W6.1: Dedup - no encolar si ya hay un resume pending/leased para este vmid' \
+    '# mutant: skip resume retry'
+
+# 5. QemuRuntime.suspend sin QMP (retorna vacío)
+mut61 "suspend sin QMP" "agent/nubecita_agent.py" \
+    'result = self._qmp(vmid, "stop")' \
+    'result = {}  # mutant: sin QMP'
+
 echo "--- Resumen ---"
 cat $OUT

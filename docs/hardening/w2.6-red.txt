@@ -1,0 +1,14 @@
+# W2.6 — Evidencia de Tests Rojos
+
+## F2-3: Restaurar fuerza de aserción F-3
+
+La aserción original aceptaba stop O destroy. La nueva requiere AMBOS.
+Mutación: eliminar la llamada a drv.destroy() del rollback.
+
+Resultado con la mutación (destroy eliminado):
+OK   F-3 GPU liberada al no llegar a running
+OK   F-3 VM detenida via driver (stop)
+FAIL F-3 VM destruida via driver (destroy)
+OK   F-3 sshgw revertido
+OK   F-3 ledger failed
+1 FAIL

@@ -172,8 +172,12 @@ finally:
     for n, f in saved.items():
         setattr(app, n, f)
 check("F-3 GPU liberada al no llegar a running", ("release", "gpu-a") in calls)
-# W2.5: el rollback llama stop y destroy
-check("F-3 VM detenida y destruida via driver", any(c[0] in ("stop", "destroy") and c[1] == 777 for c in calls))
+# W2.5/W2.6: el rollback llama stop Y destroy (ambos obligatorios, no solo uno u otro)
+# F2-3: separar aserciones para stop (opcional, puede fallar) y destroy (obligatorio)
+has_stop = any(c[0] == "stop" and c[1] == 777 for c in calls)
+has_destroy = any(c[0] == "destroy" and c[1] == 777 for c in calls)
+check("F-3 VM detenida via driver (stop)", has_stop)
+check("F-3 VM destruida via driver (destroy)", has_destroy)
 check("F-3 sshgw revertido", ("sshgw_down",) in calls)
 check("F-3 ledger failed", status("777") == "failed")
 

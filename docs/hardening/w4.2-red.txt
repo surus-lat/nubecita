@@ -1,0 +1,42 @@
+/tmp/nubevenv/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+  from starlette.testclient import TestClient as TestClient  # noqa
+test_offline_sin_tocar_vms_y_vuelve (__main__.Heartbeat.test_offline_sin_tocar_vms_y_vuelve) ... FAIL
+test_20_vms_se_reparten_sin_superar_capacidad (__main__.MultiNodeE2E.test_20_vms_se_reparten_sin_superar_capacidad) ... ok
+test_drain_no_recibe (__main__.MultiNodeE2E.test_drain_no_recibe) ... ok
+test_gpu_se_reserva_en_el_nodo_elegido (__main__.MultiNodeE2E.test_gpu_se_reserva_en_el_nodo_elegido) ... FAIL
+test_llenos_409 (__main__.MultiNodeE2E.test_llenos_409) ... ok
+test_respuesta_no_expone_nodo (__main__.MultiNodeE2E.test_respuesta_no_expone_nodo) ... ok
+test_rafaga_credito_alcanza_para_una (__main__.QuotaCreditBurst.test_rafaga_credito_alcanza_para_una) ... FAIL
+test_rafaga_max_vms (__main__.QuotaCreditBurst.test_rafaga_max_vms) ... ok
+
+======================================================================
+FAIL: test_offline_sin_tocar_vms_y_vuelve (__main__.Heartbeat.test_offline_sin_tocar_vms_y_vuelve)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/home/agent/nubecita-wt-scheduler/test_w42.py", line 138, in test_offline_sin_tocar_vms_y_vuelve
+    self.assertIsNotNone(tick, "falta _heartbeat_tick() testeable (la logica vive en un while True con sleep)")
+AssertionError: unexpectedly None : falta _heartbeat_tick() testeable (la logica vive en un while True con sleep)
+
+======================================================================
+FAIL: test_gpu_se_reserva_en_el_nodo_elegido (__main__.MultiNodeE2E.test_gpu_se_reserva_en_el_nodo_elegido)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/home/agent/nubecita-wt-scheduler/test_w42.py", line 99, in test_gpu_se_reserva_en_el_nodo_elegido
+    self.assertEqual(set(self.per_node()), {"pve-2"})
+AssertionError: Items in the first set but not the second:
+'pve-1'
+Items in the second set but not the first:
+'pve-2'
+
+======================================================================
+FAIL: test_rafaga_credito_alcanza_para_una (__main__.QuotaCreditBurst.test_rafaga_credito_alcanza_para_una)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/home/agent/nubecita-wt-scheduler/test_w42.py", line 125, in test_rafaga_credito_alcanza_para_una
+    self.assertEqual(codes.count(200), 1, f"saldo para 1 VM-hora: se crearon {codes.count(200)} ({codes})")
+AssertionError: 5 != 1 : saldo para 1 VM-hora: se crearon 5 ([200, 200, 200, 200, 200])
+
+----------------------------------------------------------------------
+Ran 8 tests in 1.361s
+
+FAILED (failures=3)

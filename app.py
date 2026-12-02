@@ -2946,7 +2946,12 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
             await _release_gpu(mapping_id)
         final_status = "failed"
     with db() as c:
-        cur = c.execute("SELECT status FROM resources WHERE client_id=? AND kind='vm' AND ref_id=?",
+        # FIX caos 02/12: con vmids reciclados hay N filas 'deleted' viejas del
+        # mismo ref_id; sin filtro de fila viva el fetchone() devolvia una de esas
+        # y el bg destrua la VM recien creada (regresion de cff14cd).
+        cur = c.execute("SELECT status FROM resources WHERE client_id=? AND kind='vm' AND ref_id=?"
+                        " AND status IN ('provisioning','running','deleting')"
+                        " ORDER BY rowid DESC LIMIT 1",
                         (client_id, str(vmid))).fetchone()
         if cur and cur["status"] == "deleting":
             # DELETE llegó en pleno provisioning: el bg task (dueño del ciclo)
@@ -2960,7 +2965,8 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
             except Exception as e:
                 gone_ok = False
                 log.error(f"cleanup deleting vm {vmid} en PVE falló: {getattr(e, 'detail', e)}")
-            c.execute("UPDATE resources SET status=?, gpu_mapping=NULL WHERE client_id=? AND kind='vm' AND ref_id=?",
+            c.execute("UPDATE resources SET status=?, gpu_mapping=NULL WHERE client_id=? AND kind='vm' AND ref_id=?"
+                      " AND status='deleting'",
                       ("deleted" if gone_ok else "deleting", client_id, str(vmid)))
             if is_gpu and mapping_id:
                 try:
@@ -3046,7 +3052,8 @@ async def delete_vm(vmid: int, client: dict = Depends(current_client)):
     # terminar (dueño del ciclo de vida), sin carrera.
     if r["status"] == "provisioning":
         with db() as c:
-            c.execute("UPDATE resources SET status='deleting' WHERE client_id=? AND kind='vm' AND ref_id=?",
+            c.execute("UPDATE resources SET status='deleting' WHERE client_id=? AND kind='vm' AND ref_id=?"
+                      " AND status NOT IN ('deleted','deleting')",
                       (client["id"], str(vmid)))
         return {"vmid": vmid, "status": "deleting"}
     # El kind del ledger puede estar mal (gpu_mapping NULL tras remapeo manual):
@@ -3065,7 +3072,8 @@ async def delete_vm(vmid: int, client: dict = Depends(current_client)):
     except Exception:
         pass
     with db() as c:
-        c.execute("UPDATE resources SET status='deleted' WHERE client_id=? AND ref_id=? AND kind='vm'",
+        c.execute("UPDATE resources SET status='deleted' WHERE client_id=? AND ref_id=? AND kind='vm'"
+                  " AND status NOT IN ('deleted','deleting')",
                   (client["id"], str(vmid)))
         # FIX red team 30/11: el estado de billing vive fuera de resources; sin esto
         # la fila sobrevive al borrado y contamina el proximo reciclado del vmid.

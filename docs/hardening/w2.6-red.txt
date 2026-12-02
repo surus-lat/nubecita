@@ -12,3 +12,25 @@ FAIL F-3 VM destruida via driver (destroy)
 OK   F-3 sshgw revertido
 OK   F-3 ledger failed
 1 FAIL
+
+
+## F2-4: Ratchet PVE sin bypass
+
+Antes: regex FASTAPI_ROUTE_PAT excluía strings por patrón.
+Ahora: exclusión por AST (solo decoradores @app.<método>).
+
+Test con código que tiene:
+- @app.get("/admin/nodes/{node_id}/...")  → NO debe contar (decorador)
+- httpx.get(f".../nodes/{node}/...")       → DEBE contar (bypass)
+
+Hits encontrados: [(14, 'path:/nodes/{')]
+Líneas con hits: [14]
+Detecta algún hit: True
+Falso positivo @app.get: False
+Falso positivo @app.post: False
+OK: ratchet F2-4 funciona correctamente
+
+Verificación de que el regex viejo HUBIERA permitido el bypass:
+(el patrón /admin/nodes/{node_id coincide con el bypass)
+Bypass string: '/admin/nodes/{node_id}/qemu/1/status/stop'
+Regex viejo lo excluiría: True (malo: permitiría bypass)

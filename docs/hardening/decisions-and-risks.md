@@ -325,3 +325,138 @@ Encontrado en la verificacion propia (no lo vio ni el builder ni el revisor):
 - W1 agrego failed a TERMINAL pero 10 lectores de VMs seguian con status!=deleted (failed contaba como viva: bloqueaba el reuso del vmid en el INSERT de create_vm, admin actions devolvian 409/502 en vez de 404, gateway/consola la resolvian) y 2 sweeps buscaban solo deleted. Migrados a NOT IN (deleted,failed) / IN (...). 
 - OCCUPIES_NODE ya no incluye failed (cambio deliberado de test_lifecycle: el rollback destruye la VM, no ocupa capacidad).
 Rojo real de estos 3 en ~/nubecita-hardening/w27-red.txt del sandbox (4 FAIL + 1 ERROR antes, 5 OK despues).
+
+
+## W3: Cola durable de provisioning (sobrevive a la muerte del proceso)
+
+**Fecha:** 2026-12-02
+**Branch:** feat/scheduler
+
+### Problema (A-8, CONFIRMED)
+
+`create_vm` hacía `asyncio.create_task(_provision_vm_bg(...))`. Si el proceso
+moría (deploy, OOM) con la fila en `provisioning`:
+- nadie la reconciliaba;
+- la cuota del cliente quedaba trabada;
+- la GPU quedaba reservada;
+- la VM podía quedar viva en el backend sin facturar.
+
+### Solución
+
+#### 1. Tabla `jobs` (migración idempotente)
+
+Nueva tabla con columnas:
+- `id`, `kind` ('provision_vm'), `resource_ref` (vmid), `client_id`, `node_id`
+- `payload` (JSON del VMCreate + ip + host_id + mapping_id)
+- `state` ('queued','running','done','failed')
+- `attempts`, `lease_owner`, `lease_until` (epoch REAL), `last_error`
+- `created_at`, `updated_at`
+
+Índice único parcial `UNIQUE(kind, resource_ref)` para estados no terminales.
+
+#### 2. `jobqueue.py` (módulo chico, sin FastAPI)
+
+- `enqueue()`: en la MISMA transacción que el INSERT de la fila `provisioning`
+- `claim()`: CAS atómico (un solo UPDATE) que toma un job `queued`, o uno
+  `running` con lease vencido (dueño muerto). Incrementa `attempts`.
+- `renew()`: CAS sobre `lease_owner` y `state='running'`
+- `finish()`: CAS sobre owner. Un dueño que perdió el lease NO puede escribir.
+- `MAX_ATTEMPTS = 3`. Al superarlo, el job pasa a `failed` y se hace rollback.
+
+#### 3. Worker en el proceso
+
+Loop de fondo en startup:
+1. `claim()` → ejecutar `_provision_vm_bg` con el payload → `finish()`
+2. Owner = `hostname:pid:uuid` por proceso
+3. Renueva el lease cada `lease_s/3` con una task paralela
+4. Si `renew()` devuelve False, cancela la ejecución (abortar es más seguro)
+
+#### 4. Decisión de idempotencia ante reintento
+
+**Decisión:** Si en el reintento el vmid ya existe en el backend (porque el
+intento anterior lo creó parcialmente), lo destruimos y recreamos.
+
+**Justificación:** Recrear es más seguro que adoptar, porque una VM a medio
+crear no es confiable:
+- Puede tener config incompleta (CPU, RAM, disco mal configurados)
+- El networking puede estar roto (IP no asignada, bridge incorrecto)
+- Las claves SSH pueden no estar inyectadas
+- El mapping de GPU puede estar mal
+
+Una VM adoptada a ciegas podría:
+- Dar acceso al cliente equivocado (si el mapping SSH no está)
+- Funcionar mal y generar tickets de soporte
+- Consumir GPU sin que el ledger lo sepa
+
+Destruir y recrear garantiza consistencia completa.
+
+#### 5. Reconcile de huérfanos (filas previas a la cola)
+
+Al boot y cada N ticks, toda fila `provisioning` sin job no terminal asociado
+y con `created_at` > 15 min:
+- transición a `failed` con `status_reason='orphan_provisioning'`
+- rollback: ensure_gone strict (si el backend falla, NO marca failed y
+  reintenta después), release_gpu si hay `gpu_mapping`, sshgw_down
+
+Nunca toca filas con job vivo.
+
+#### 6. Qué pasa en deploy con filas `provisioning` en vuelo
+
+El reconcile de huérfanos espera 15 minutos antes de marcarlas. Esto da tiempo
+para que:
+1. El nuevo proceso levante y el worker reclame el job con lease vencido
+2. El provisioning se complete normalmente
+
+Si después de 15 minutos la fila sigue en `provisioning` sin job activo, es
+porque:
+- El job se creó pre-W3 (antes de la migración) → se marca `failed`
+- El job desapareció por corrupción → se marca `failed`
+
+En ambos casos, el rollback destruye la VM y libera recursos.
+
+### Formal: TLA+ del claim/lease/finish
+
+Especificaciones en `formal/tla/`:
+- `JobLease.tla` + `JobLease.cfg` (Fixed): pasa sin violaciones
+- `JobLease_Buggy_NoCAS.cfg`: claim sin CAS → viola AtMostOneExecutor
+- `JobLease_Buggy_NoOwnerCheck.cfg`: finish sin chequear owner → viola OnlyHolderWrites
+
+Invariantes verificados:
+- A lo sumo un owner vivo ejecuta un job
+- Solo el holder actual escribe el resultado
+- Un job `done` no vuelve a correr
+
+El stall (proceso vivo con heartbeat congelado) está modelado como acción
+explícita. El fix aborta cuando `renew()` devuelve False.
+
+### Riesgos de deploy
+
+1. **Migraciones idempotentes:** La tabla `jobs` se crea con `IF NOT EXISTS`.
+   El índice único parcial también. No rompe el boot.
+
+2. **Filas `provisioning` existentes:** El reconcile de huérfanos las maneja
+   después de 15 minutos. Mientras tanto, el worker no las toca porque no
+   tienen job asociado.
+
+3. **Worker único:** El worker corre en el mismo proceso que la API. Si hay
+   múltiples instancias (scale-out), cada una tiene su worker. Los leases CAS
+   garantizan que solo una procesa cada job.
+
+4. **Pérdida de jobs:** Si el INSERT del job falla pero el INSERT del recurso
+   se committea... no puede pasar: están en la MISMA transacción. Si una
+   falla, el rollback deshace ambas.
+
+### Tests
+
+Ver `test_jobqueue.py`:
+- Encolado atómico con la fila
+- Dos owners compiten por claim: uno gana
+- Lease vencido tomado por otro owner
+- Crash simulado con recovery
+- MAX_ATTEMPTS agotado → recurso `failed`, GPU liberada
+- Huérfano sin job > 15 min → `failed` + rollback
+- Huérfano con backend caído: no cambia nada
+- Fila `provisioning` con job vivo: no se toca
+- create_vm response igual que antes
+
+Evidencia de rojo en `docs/hardening/w3-red.txt`.

@@ -383,14 +383,19 @@ async function cachedApi(path,ttl=15000,opts){
 }
 function cacheBust(prefix){for(const k of _cache.keys())if(k.startsWith(prefix))_cache.delete(k);}
 /* ═══ UI Kit Cloud — Web Components (light DOM: el CSS global .pill/.bar sigue aplicando) ═══ */
-const NC_STAT=["running","stopped","deleted","absent","provisioning","deleting"];
+const NC_STAT=["running","stopped","deleted","absent","provisioning","deleting","paused"];
+// W6.1: mapping de status a texto para la UI
+const STAT_TEXT={
+  "paused":"Pausada: la máquina donde corre la está usando su dueño; vuelve sola"
+};
 customElements.define("nc-pill",class extends HTMLElement{
   static get observedAttributes(){return ["status"];}
   connectedCallback(){this._draw();}
   attributeChangedCallback(){this._draw();}
   _draw(){const st=this.getAttribute("status")||"";
     const k=NC_STAT.includes(st)?st:"other";
-    this.innerHTML=`<span class="pill ${k}">${esc(st||"unknown")}</span>`;}
+    const txt=STAT_TEXT[st]||st||"unknown";
+    this.innerHTML=`<span class="pill ${k}" title="${esc(txt)}">${esc(st||"unknown")}</span>`;}
 });
 customElements.define("nc-quota-bar",class extends HTMLElement{
   static get observedAttributes(){return ["used","quota"];}
@@ -1011,7 +1016,7 @@ async function openCreate(kind){
       <div class="fld" style="margin-top:14px">
         <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
           <input type="checkbox" id="cInterruptible" style="width:auto">
-          <span>Interrumpible (descuento 50%, puede pausarse si el dueño del nodo lo usa)</span>
+          <span>Interrumpible (más barato: se puede pausar si el dueño de la máquina la necesita)</span>
         </label>
       </div>`
       :`

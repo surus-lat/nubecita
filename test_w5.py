@@ -291,6 +291,34 @@ class TestAgentHeartbeatAndCommands(unittest.TestCase):
         inv = json.loads(row["inventory_json"] or "{}")
         self.assertNotIn("6100", inv, "El heartbeat no debería guardar vmids ajenos")
 
+    def test_heartbeat_does_not_write_resources_status(self):
+        """El heartbeat NUNCA escribe resources.status directamente."""
+        # Crear una VM del nodo agent con status=stopped
+        with self.app.db() as c:
+            c.execute("""INSERT INTO resources (client_id, kind, ref_id, cpu, ram_mb, disk_gb,
+                        status, node_id)
+                        VALUES ('testclient', 'vm', '6102', 1, 1024, 10, 'stopped', ?)""",
+                     (self.node_id,))
+
+        # El agente reporta que la VM está running (diferente al ledger)
+        r = self.client.post("/agent/heartbeat",
+                            headers=self.agent_headers,
+                            json={
+                                "cpu_free": 6,
+                                "ram_free_mb": 12000,
+                                "disk_free_gb": 400,
+                                "vm_states": {"6102": "running"},  # reporta running, ledger tiene stopped
+                                "ssh_reach": {}
+                            })
+        self.assertEqual(r.status_code, 200)
+
+        # Verificar que resources.status NO fue cambiado por el heartbeat
+        with self.app.db() as c:
+            row = c.execute("SELECT status FROM resources WHERE ref_id='6102'").fetchone()
+        self.assertEqual(row["status"], "stopped",
+                        "El heartbeat NO debe escribir resources.status (ratchet F-4). "
+                        "El status solo cambia via lifecycle.transition")
+
 
 class TestAgentAckSecurity(unittest.TestCase):
     """Tests de seguridad del ack de comandos."""
@@ -634,6 +662,130 @@ class TestAgentE2EWithRealAgent(unittest.TestCase):
 
         # Verificar que el scheduler puede elegir el nodo agent
         # (el test completo requeriría que el worker de provisioning procese el job)
+
+
+class TestAgentCommandSecrets(unittest.TestCase):
+    """W5.1 Bug3: Verificar que los comandos NO contienen secretos."""
+
+    def setUp(self):
+        import importlib
+        import app
+        importlib.reload(app)
+        self.app = app
+        from fastapi.testclient import TestClient
+        self.client = TestClient(app.app)
+        self.admin_headers = {"Authorization": "Bearer admin-test-token"}
+
+        # Setup un usuario cliente con ssh_key
+        with app.db() as c:
+            c.execute("DELETE FROM resources WHERE kind='vm'")
+            c.execute("DELETE FROM jobs")
+            c.execute("""INSERT OR REPLACE INTO users (username, role, credits, cpu_quota,
+                        ram_quota_mb, disk_quota_gb, max_vms, ssh_key)
+                        VALUES ('secrets-test', 'client', 10000, 100, 102400, 1000, 100,
+                                'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI... user@test')""")
+            c.execute("""INSERT OR REPLACE INTO user_tokens (username, token_hash)
+                        VALUES ('secrets-test', ?)""", (_hash("secrets-token"),))
+            # pve-1 lleno para que vaya al agente
+            c.execute("""UPDATE nodes SET capacity_cpu=0, capacity_ram_mb=0 WHERE id='pve-1'""")
+
+        self.user_headers = {"Authorization": "Bearer secrets-token"}
+
+    def test_poll_args_no_admin_token(self):
+        """El poll NO devuelve el ADMIN_TOKEN."""
+        # 1. Crear y enrolar el agente
+        r = self.client.post("/admin/agent-tokens", headers=self.admin_headers)
+        token = r.json()["token"]
+        r = self.client.post("/agent/enroll", json={
+            "token": token, "hostname": "secrets-agent", "cpu": 8, "ram_mb": 16384,
+            "disk_gb": 500
+        })
+        agent_data = r.json()
+        agent_headers = {"Authorization": f"Bearer {agent_data['credential']}"}
+
+        # 2. Heartbeat
+        self.client.post("/agent/heartbeat", headers=agent_headers, json={
+            "cpu_free": 8, "ram_free_mb": 16384, "disk_free_gb": 500,
+            "vm_states": {}, "ssh_reach": {"default": {"host": "10.0.0.1", "port": 22}}
+        })
+
+        # 3. Encolar un comando create_vm como si viniera del provisioning
+        with self.app.db() as c:
+            c.execute(
+                """INSERT INTO agent_commands (node_id, op, args_json, state)
+                   VALUES (?, 'create_vm', ?, 'pending')""",
+                (agent_data["node_id"], json.dumps({
+                    "vmid": 6300,
+                    "name": "test-vm",
+                    "cpu": 1,
+                    "ram_mb": 1024,
+                    "disk_gb": 10,
+                    "ssh_key": "ssh-ed25519 AAAAC3... user-public-key",
+                    "image": "ubuntu-24.04",
+                    "ip": "10.20.1.102/24"
+                }))
+            )
+
+        # 4. El agente hace poll
+        r = self.client.post("/agent/poll", headers=agent_headers)
+        self.assertEqual(r.status_code, 200)
+        cmd = r.json()
+
+        self.assertIsNotNone(cmd.get("command_id"))
+        args = cmd.get("args", {})
+
+        # Verificar que NO contiene secretos
+        args_str = json.dumps(args).lower()
+        self.assertNotIn("admin-test-token", args_str, "args no debe contener ADMIN_TOKEN")
+        self.assertNotIn("admin_token", args_str, "args no debe contener admin_token")
+        self.assertNotIn(agent_data["credential"].lower(), args_str,
+                        "args no debe contener la credencial del agente")
+
+        # Verificar que SÍ contiene la ssh_key pública del cliente (esto es correcto)
+        self.assertIn("ssh_key", args, "args debe contener ssh_key del cliente")
+
+    def test_poll_args_only_own_vm_data(self):
+        """El poll solo contiene datos de la VM del cliente, no de otros clientes."""
+        # Setup: crear otro usuario con otra ssh_key
+        with self.app.db() as c:
+            c.execute("""INSERT OR REPLACE INTO users (username, role, credits, ssh_key)
+                        VALUES ('other-user', 'client', 10000,
+                                'ssh-ed25519 OTHER_KEY other@test')""")
+
+        # 1. Crear agente
+        r = self.client.post("/admin/agent-tokens", headers=self.admin_headers)
+        token = r.json()["token"]
+        r = self.client.post("/agent/enroll", json={
+            "token": token, "hostname": "isolation-agent", "cpu": 8, "ram_mb": 16384
+        })
+        agent_data = r.json()
+        agent_headers = {"Authorization": f"Bearer {agent_data['credential']}"}
+
+        # 2. Heartbeat
+        self.client.post("/agent/heartbeat", headers=agent_headers, json={
+            "cpu_free": 8, "ram_free_mb": 16384, "disk_free_gb": 500,
+            "vm_states": {}, "ssh_reach": {"default": {"host": "10.0.0.1", "port": 22}}
+        })
+
+        # 3. Encolar comando
+        with self.app.db() as c:
+            c.execute(
+                """INSERT INTO agent_commands (node_id, op, args_json, state)
+                   VALUES (?, 'create_vm', ?, 'pending')""",
+                (agent_data["node_id"], json.dumps({
+                    "vmid": 6301,
+                    "ssh_key": "ssh-ed25519 MY_KEY user@test"
+                }))
+            )
+
+        # 4. Poll
+        r = self.client.post("/agent/poll", headers=agent_headers)
+        args = r.json().get("args", {})
+        args_str = json.dumps(args)
+
+        # NO debe contener la key del otro usuario
+        self.assertNotIn("OTHER_KEY", args_str,
+                        "args no debe contener ssh_key de OTRO cliente")
 
 
 if __name__ == "__main__":

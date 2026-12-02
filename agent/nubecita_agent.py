@@ -362,18 +362,62 @@ def _http_request(method: str, url: str, headers: dict = None, body: dict = None
 class Agent:
     """Agente nubecita que se comunica con el servidor."""
 
-    def __init__(self, server: str, node_id: str, credential: str, runtime: Runtime):
+    def __init__(self, server: str, node_id: str, credential: str, runtime: Runtime,
+                 advertise_host: str = None):
         self.server = server.rstrip("/")
         self.node_id = node_id
         self.credential = credential
         self.runtime = runtime
         self._running = False
+        self._advertise_host = advertise_host  # W5.1: IP de salida advertida
 
     def _headers(self) -> dict:
         return {"Authorization": f"Bearer {self.credential}"}
 
     def _url(self, path: str) -> str:
         return f"{self.server}{path}"
+
+    def _detect_outbound_ip(self) -> str:
+        """W5.1: Detecta la IP de salida real usando el truco del socket UDP.
+
+        Conecta un socket UDP al server_host (sin enviar nada); getsockname()
+        devuelve la IP local que el kernel eligió para esa ruta. No requiere
+        que el destino esté reachable.
+        """
+        import socket
+        import urllib.parse
+        try:
+            # Parsear el host del servidor
+            parsed = urllib.parse.urlparse(self.server)
+            server_host = parsed.hostname or "8.8.8.8"
+            server_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+
+            # Crear socket UDP (no envía nada, solo determina la ruta)
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                s.connect((server_host, server_port))
+                ip = s.getsockname()[0]
+            finally:
+                s.close()
+            return ip
+        except Exception:
+            return "0.0.0.0"  # Fallback si falla
+
+    def _get_ssh_reach(self) -> dict:
+        """W5.1: Genera ssh_reach con la IP de salida real.
+
+        El host es la IP de salida (detectada o --advertise-host).
+        El puerto por VM viene del runtime (ssh_port_for_vm).
+        """
+        # Determinar host
+        if self._advertise_host:
+            host = self._advertise_host
+        else:
+            host = self._detect_outbound_ip()
+
+        # El default es puerto 22 del nodo; los puertos por VM los calcula el runtime
+        # El runtime puede tener un método ssh_port_for_vm(vmid) -> port
+        return {"default": {"host": host, "port": 22}}
 
     def heartbeat(self) -> dict:
         """Envía heartbeat al servidor."""
@@ -386,7 +430,7 @@ class Agent:
             "disk_free_gb": cap.get("disk_free_gb", 0),
             "gpus": cap.get("gpus", []),
             "vm_states": inv,
-            "ssh_reach": {"mode": "direct", "host": "127.0.0.1", "port": 22}
+            "ssh_reach": self._get_ssh_reach()
         }
 
         return _http_request("POST", self._url("/agent/heartbeat"),
@@ -568,7 +612,10 @@ def cmd_run(args):
         print(f"Unknown runtime: {runtime_name}", file=sys.stderr)
         sys.exit(1)
 
-    agent = Agent(server, node_id, credential, runtime)
+    # W5.1: --advertise-host o variable de entorno
+    advertise_host = getattr(args, "advertise_host", None) or os.environ.get("NUBECITA_ADVERTISE_HOST")
+
+    agent = Agent(server, node_id, credential, runtime, advertise_host=advertise_host)
 
     try:
         agent.run()
@@ -591,6 +638,8 @@ def main():
     p_run = subparsers.add_parser("run", help="Ejecutar el agente")
     p_run.add_argument("--server", help="URL del servidor (override de config)")
     p_run.add_argument("--runtime", choices=["fake", "qemu"], help="Runtime a usar")
+    p_run.add_argument("--advertise-host", dest="advertise_host",
+                       help="IP de salida a advertir para SSH (default: autodetectar)")
 
     args = parser.parse_args()
 

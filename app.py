@@ -1061,15 +1061,35 @@ def _row_node_id(row) -> str:
         return "pve-1"
 
 
-def _require_pve_row(row, vmid) -> None:
-    """Las rutas de ciclo de vida escritas contra PVE solo aplican a filas del
-    backend PVE. Una fila de otro backend NUNCA se toca acá (se gestionaría en
-    el backend equivocado). Los backends no-PVE se habilitan tras su e2e
-    (runbook docs/harvester-onboarding.md)."""
+def _require_supported_node(row, vmid) -> None:
+    """W5.1: Verifica que el nodo de la fila soporta operaciones de ciclo de vida.
+
+    Soportados: pve-1 (Proxmox), nodos tipo 'agent' (W5).
+    No soportados: harvester (IMPLEMENTED=False), otros.
+    """
     nid = _row_node_id(row)
-    if nid != "pve-1":
-        raise HTTPException(501, f"la VM {vmid} vive en el backend {nid}; su gestión "
-                                 "por API se habilita tras la integración e2e de ese nodo")
+    if nid == "pve-1":
+        return  # Proxmox siempre soportado
+
+    # Leer el kind del nodo para determinar si está soportado
+    with db() as c:
+        node_row = c.execute("SELECT kind FROM nodes WHERE id=?", (nid,)).fetchone()
+    if not node_row:
+        raise HTTPException(501, f"la VM {vmid} vive en el backend {nid} (no existe en nodes)")
+
+    node_kind = node_row["kind"]
+    # W5.1: nodos agent están soportados
+    if node_kind == "agent":
+        return
+
+    # Otros backends (harvester, etc.) no soportados hasta su e2e
+    raise HTTPException(501, f"la VM {vmid} vive en el backend {nid}; su gestión "
+                             "por API se habilita tras la integración e2e de ese nodo")
+
+
+def _require_pve_row(row, vmid) -> None:
+    """DEPRECATED: usar _require_supported_node(). Mantiene compat."""
+    return _require_supported_node(row, vmid)
 
 
 # ─── Providers de backend (multi-nodo, S1) ────────────────────────────
@@ -3999,59 +4019,78 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
             except HTTPException:
                 pass
         else:
-            # W2.5: usar driver para crear LXC
+            # W5.1: dispatch por capacidad del driver
             drv = _driver_for_node(node["id"])
-            data = {
-                "ostemplate": body.image, "vmid": vmid, "hostname": name[:15],
-                "cores": body.cpu, "memory": body.ram_gb * 1024, "swap": 512,
-                "rootfs": f"local-lvm:{body.disk_gb}",
-                "net0": f"name=eth0,bridge={BRIDGE},ip={ip},gw={CLOUD_GW}",
-                "unprivileged": "1", "onboot": "1",
-            }
-            try:
-                await drv.create_lxc(data)
-            except drivers.DriverError as e:
-                raise HTTPException(e.status_code, e.detail)
-            try:
-                await drv.start(vmid, "lxc")
-            except drivers.DriverError:
-                pass
-            observed = "running"
-            for _ in range(18):
-                await asyncio.sleep(5)
+            if getattr(drv, "kind", "") == "agent":
+                # W5.1: provisioning para nodos agent — usa create_vm del driver
+                spec = {
+                    "vmid": vmid,
+                    "name": name,
+                    "cpu": body.cpu,
+                    "ram_mb": body.ram_gb * 1024,
+                    "disk_gb": body.disk_gb,
+                    "ssh_key": client["ssh_key"] or "",
+                    "image": body.image,
+                    "ip": ip,
+                }
                 try:
-                    st = await drv.status(vmid, "lxc")
-                    cur = st or {}
-                    if cur.get("status") == "running":
-                        break
-                    observed = cur.get("status", observed)
+                    result = await drv.create_vm(spec)
+                    observed = result.get("status", "running")
+                except drivers.DriverError as e:
+                    raise HTTPException(e.status_code, e.detail)
+            else:
+                # W2.5: path Proxmox — usa create_lxc (byte-idéntico al código pre-W5.1)
+                data = {
+                    "ostemplate": body.image, "vmid": vmid, "hostname": name[:15],
+                    "cores": body.cpu, "memory": body.ram_gb * 1024, "swap": 512,
+                    "rootfs": f"local-lvm:{body.disk_gb}",
+                    "net0": f"name=eth0,bridge={BRIDGE},ip={ip},gw={CLOUD_GW}",
+                    "unprivileged": "1", "onboot": "1",
+                }
+                try:
+                    await drv.create_lxc(data)
+                except drivers.DriverError as e:
+                    raise HTTPException(e.status_code, e.detail)
+                try:
+                    await drv.start(vmid, "lxc")
                 except drivers.DriverError:
                     pass
-            if client["ssh_key"]:
+                observed = "running"
+                for _ in range(18):
+                    await asyncio.sleep(5)
+                    try:
+                        st = await drv.status(vmid, "lxc")
+                        cur = st or {}
+                        if cur.get("status") == "running":
+                            break
+                        observed = cur.get("status", observed)
+                    except drivers.DriverError:
+                        pass
+                if client["ssh_key"]:
+                    try:
+                        await inject_ssh(vmid, client["ssh_key"])
+                    except HTTPException:
+                        pass
+                # tmpfs: systemd monta /dev/shm (50%), /run (20%), /run/user/0 (10%)
+                # leyendo /proc/meminfo ANTES de que lxcfs sirva el valor del
+                # container → salen sized contra la RAM del HOST (63G en una VM
+                # de 2GB). Es solo techo visual (el cgroup memory.max corta la
+                # RAM al limite asignado) pero queda feo y confunde. Se inyecta
+                # tmpfs-limits.service (remonta /dev/shm a 50% de la RAM del
+                # container en cada boot) via el worker del host, igual que la
+                # key SSH (requiere el container corriendo). /run y /run/lock
+                # los monta PVE desde el host y no se pueden remontar desde el
+                # LXC unprivileged (write-protected).
                 try:
-                    await inject_ssh(vmid, client["ssh_key"])
+                    await inject_tmpfs_service(vmid)
+                except HTTPException:
+                    pass  # defensivo: sin esto solo /dev/shm queda host-sized
+                try:
+                    await sshgw_up(vmid, host_id, extra_keys=client["ssh_key"] or "")
+                    cf_set_ssh_host(host_id, sshgw_port(vmid))
+                    ssh_url = f"ssh {host_id}@{SSH_DOMAIN}"
                 except HTTPException:
                     pass
-            # tmpfs: systemd monta /dev/shm (50%), /run (20%), /run/user/0 (10%)
-            # leyendo /proc/meminfo ANTES de que lxcfs sirva el valor del
-            # container → salen sized contra la RAM del HOST (63G en una VM
-            # de 2GB). Es solo techo visual (el cgroup memory.max corta la
-            # RAM al limite asignado) pero queda feo y confunde. Se inyecta
-            # tmpfs-limits.service (remonta /dev/shm a 50% de la RAM del
-            # container en cada boot) via el worker del host, igual que la
-            # key SSH (requiere el container corriendo). /run y /run/lock
-            # los monta PVE desde el host y no se pueden remontar desde el
-            # LXC unprivileged (write-protected).
-            try:
-                await inject_tmpfs_service(vmid)
-            except HTTPException:
-                pass  # defensivo: sin esto solo /dev/shm queda host-sized
-            try:
-                await sshgw_up(vmid, host_id, extra_keys=client["ssh_key"] or "")
-                cf_set_ssh_host(host_id, sshgw_port(vmid))
-                ssh_url = f"ssh {host_id}@{SSH_DOMAIN}"
-            except HTTPException:
-                pass
         ok = (observed == "running")
         if not ok:
             # F-3: mismo rollback que una excepción (stop+delete en PVE, release
@@ -4213,15 +4252,19 @@ async def delete_vm(vmid: int, client: dict = Depends(current_client)):
             lifecycle.transition(c, client_id=client["id"], kind="vm", ref_id=str(vmid),
                                  event="delete_request", expected="provisioning")
         return {"vmid": vmid, "status": "deleting"}
-    # El kind del ledger puede estar mal (gpu_mapping NULL tras remapeo manual):
-    # _pve_ensure_gone detecta el kind real en PVE antes de tocar nada.
-    # destruir en PVE (detiene + destruye + verifica que desapareció).
-    # Si falla, NUNCA se marca 'deleted' en el ledger (evita huérfanos).
-    await _pve_ensure_gone(api, vmid)
+
+    # W5.1: usar el driver del nodo para destruir la VM
+    node_id = _row_node_id(r)
+    drv = _driver_for_node(node_id)
+    try:
+        await drv.ensure_gone(vmid, api)
+    except drivers.DriverError as e:
+        raise HTTPException(e.status_code, e.detail)
+
     # liberar la GPU si era una VM con GPU (borrar el mapping PCI)
     if is_qemu:
         # W4.2: usar el node_id del recurso
-        await _release_gpu(gmap, node_id=_row_node_id(r))
+        await _release_gpu(gmap, node_id=node_id)
     # bajar el gateway ssh de esta VM y borrar su hostname público
     try:
         sshgw_down(vmid, host_id)
@@ -4231,7 +4274,7 @@ async def delete_vm(vmid: int, client: dict = Depends(current_client)):
         pass
     with db() as c:
         # A-7: usar lifecycle con CAS; delete_request desde running/stopped -> deleting -> deleted
-        # Como ya hicimos el destroy en PVE, usamos delete_complete directo si está en deleting
+        # Como ya hicimos el destroy en el backend, usamos delete_complete directo si está en deleting
         # o force_delete si está en otro estado
         cur_row = c.execute("SELECT status FROM resources WHERE client_id=? AND ref_id=? AND kind='vm'",
                             (client["id"], str(vmid))).fetchone()
@@ -4239,7 +4282,7 @@ async def delete_vm(vmid: int, client: dict = Depends(current_client)):
             lifecycle.transition(c, client_id=client["id"], kind="vm", ref_id=str(vmid),
                                  event="delete_complete", expected="deleting")
         else:
-            # Forzar a deleted (ya destruimos en PVE)
+            # Forzar a deleted (ya destruimos en el backend)
             lifecycle.transition(c, client_id=client["id"], kind="vm", ref_id=str(vmid),
                                  event="force_delete")
         # FIX red team 30/11: el estado de billing vive fuera de resources
@@ -4918,6 +4961,53 @@ def vmIp_of(vmid: int) -> str:
                       "WHERE r.kind='vm' AND r.ref_id=? AND r.status NOT IN ('deleted','failed') LIMIT 1",
                       (str(vmid),)).fetchone()
     return f"{VM_NET_PREFIX}.{vmid - VM_ID_BASE + 2}"
+
+
+def _ssh_target_for_vm(vmid: int) -> dict | None:
+    """W5.1: Destino SSH para una VM (host, port).
+
+    - Nodos agent: lee ssh_reach del último heartbeat (agent_inventory.ssh_reach_json)
+      y el puerto por VM que el agente asigna.
+    - Nodos PVE: IP derivada del vmid (10.20.1.{vmid-6098}), puerto 22.
+
+    El gateway SSH (sshgw-dispatch) usa esto para resolver el destino.
+    Returns: {"host": str, "port": int} o None si no se puede determinar.
+    """
+    with db() as c:
+        r = c.execute("""SELECT r.ref_id, r.node_id, n.kind
+                        FROM resources r
+                        JOIN nodes n ON n.id = r.node_id
+                        WHERE r.kind='vm' AND r.ref_id=? AND r.status NOT IN ('deleted','failed')
+                        LIMIT 1""", (str(vmid),)).fetchone()
+    if not r:
+        return None
+
+    node_id = r["node_id"]
+    node_kind = r["kind"]
+
+    if node_kind == "agent":
+        # Leer ssh_reach del heartbeat del agente
+        with db() as c:
+            inv = c.execute("SELECT ssh_reach_json FROM agent_inventory WHERE node_id=?",
+                           (node_id,)).fetchone()
+        if not inv or not inv["ssh_reach_json"]:
+            return None
+        ssh_reach = json.loads(inv["ssh_reach_json"] or "{}")
+        # ssh_reach tiene formato: {"default": {"host": ip, "port": p}, vmid: {"host": ip, "port": p}}
+        # o formato viejo: {"mode": "direct", "host": ip, "port": p}
+        # Primero buscar override por vmid, si no, usar default/legacy
+        vm_reach = ssh_reach.get(str(vmid)) or ssh_reach.get("default") or ssh_reach
+        host = vm_reach.get("host")
+        port = vm_reach.get("port", 22)
+        # Rechazo explícito de loopback: el agente debe reportar su IP real
+        if not host or host in ("127.0.0.1", "localhost", "::1", ""):
+            return None
+        return {"host": host, "port": int(port)}
+    else:
+        # PVE: IP derivada del vmid, puerto 22
+        ip = vmIp_of(vmid)
+        return {"host": ip, "port": 22}
+
 
 # ─── Quota propia ──────────────────────────────────────────────────────
 @app.get("/quota")

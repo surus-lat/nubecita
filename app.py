@@ -40,6 +40,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import scheduler  # placement de recursos (modulo puro, test_scheduler.py)
 import lifecycle  # máquina de estados del ciclo de vida (lifecycle.py)
 import drivers    # abstracción de backends (W2)
+import jobqueue   # cola durable de provisioning (W3)
 
 # ─── Config ────────────────────────────────────────────────────────────
 DB = os.environ.get("CLOUDAPI_DB", "/opt/cloudapi/cloud.db")
@@ -278,6 +279,26 @@ def credit_drift(username: str = None) -> dict:
             }
     return out
 
+# ─── W3: Worker de provisioning ───────────────────────────────────────
+# Event para despertar al worker cuando hay jobs nuevos
+_provision_worker_event: asyncio.Event | None = None
+_provision_worker_owner: str | None = None
+
+def _get_worker_owner() -> str:
+    """Genera un identificador único para este proceso (hostname:pid:uuid)."""
+    global _provision_worker_owner
+    if _provision_worker_owner is None:
+        import socket
+        _provision_worker_owner = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
+    return _provision_worker_owner
+
+def _wake_provision_worker() -> None:
+    """Despierta al worker de provisioning si está dormido."""
+    global _provision_worker_event
+    if _provision_worker_event is not None:
+        _provision_worker_event.set()
+
+
 async def credit_billing_loop():
     """Factura solo VMs running cada BILL_INTERVAL; si el saldo llega a 0, detiene la VM.
     El estado (ref_key, last_billed_at) vive en credit_billing, fuera de la tabla resources
@@ -315,6 +336,12 @@ async def credit_billing_loop():
                     await _reconcile_running_vs_pve(log)
                 except Exception as e:
                     log.error(f"reconcile running-vs-PVE falló: {e}")
+            # W3: reconcile de huérfanos de provisioning (cada 10 ticks)
+            if tick % 10 == 0:
+                try:
+                    await _reconcile_orphan_provisioning(log)
+                except Exception as e:
+                    log.error(f"reconcile orphan provisioning falló: {e}")
             with db() as c:
                 rows = c.execute("SELECT * FROM resources WHERE kind='vm' AND status='running'").fetchall()
             for r in rows:
@@ -671,6 +698,18 @@ def _migrate_unique_vmid():
 
 
 _migrate_unique_vmid()
+
+
+def _migrate_jobs():
+    """W3: Tabla `jobs` para cola durable de provisioning."""
+    import jobqueue
+    conn = sqlite3.connect(DB)
+    jobqueue.migrate(conn)
+    conn.commit()
+    conn.close()
+
+
+_migrate_jobs()
 
 
 @contextmanager
@@ -2502,18 +2541,272 @@ async def reconcile_deleted_vms() -> dict:
             done.append(f"{kind}:{vmid} (FALLO)")
     return {"borradas": done}
 
+async def _provision_worker_loop():
+    """W3: Worker que procesa jobs de la cola de provisioning.
+
+    Loop:
+    1. claim() de un job
+    2. Ejecutar _provision_vm_bg con el payload
+    3. finish() con done/failed
+    4. Si no hay jobs, dormir hasta que _wake_provision_worker() lo despierte
+
+    El owner es hostname:pid:uuid del proceso. Si el lease vence, otro worker
+    puede tomar el job (ver jobqueue.claim).
+    """
+    import logging
+    global _provision_worker_event
+
+    log = logging.getLogger("cloudapi.provision_worker")
+    owner = _get_worker_owner()
+    lease_s = 120.0  # 2 minutos de lease
+    renew_interval = lease_s / 3  # Renovar cada ~40s
+
+    _provision_worker_event = asyncio.Event()
+
+    log.info(f"provision_worker iniciado (owner={owner})")
+
+    while True:
+        try:
+            # Intentar reclamar un job
+            now = time.time()
+            with db() as c:
+                job = jobqueue.claim(c, owner=owner, now=now, lease_s=lease_s)
+
+            if not job:
+                # No hay jobs: esperar a que nos despierten o timeout
+                try:
+                    await asyncio.wait_for(_provision_worker_event.wait(), timeout=30)
+                    _provision_worker_event.clear()
+                except asyncio.TimeoutError:
+                    pass
+                continue
+
+            # Si el job ya está failed (MAX_ATTEMPTS excedido), hacer rollback
+            if job["state"] == "failed":
+                await _handle_failed_job(job, log)
+                continue
+
+            log.info(f"procesando job {job['id']} (vmid={job['resource_ref']}, attempt={job['attempts']})")
+
+            # Crear task para renovar el lease mientras se ejecuta
+            renew_task = asyncio.create_task(_renew_lease_loop(job["id"], owner, lease_s, renew_interval))
+
+            try:
+                # Ejecutar el provisioning
+                payload = job["payload"]
+                await _provision_vm_from_job(job, payload)
+
+                # Marcar como done
+                with db() as c:
+                    ok = jobqueue.finish(c, job_id=job["id"], owner=owner, state="done")
+                if not ok:
+                    log.warning(f"job {job['id']} finish failed (perdimos el lease)")
+                else:
+                    log.info(f"job {job['id']} completado")
+
+            except Exception as e:
+                # Marcar como failed solo si todavía tenemos el lease
+                log.error(f"job {job['id']} falló: {e}")
+                with db() as c:
+                    jobqueue.finish(c, job_id=job["id"], owner=owner, state="failed", error=str(e)[:500])
+
+            finally:
+                renew_task.cancel()
+                try:
+                    await renew_task
+                except asyncio.CancelledError:
+                    pass
+
+        except Exception as e:
+            log.error(f"provision_worker error: {e}")
+            await asyncio.sleep(5)
+
+
+async def _renew_lease_loop(job_id: int, owner: str, lease_s: float, interval: float):
+    """Renueva el lease periódicamente mientras se ejecuta un job."""
+    import logging
+    log = logging.getLogger("cloudapi.provision_worker")
+    while True:
+        await asyncio.sleep(interval)
+        now = time.time()
+        with db() as c:
+            ok = jobqueue.renew(c, job_id=job_id, owner=owner, now=now, lease_s=lease_s)
+        if not ok:
+            # Perdimos el lease: abortar es más seguro que seguir
+            log.warning(f"job {job_id} perdió el lease, abortando")
+            raise asyncio.CancelledError()
+
+
+async def _handle_failed_job(job: dict, log):
+    """Maneja un job que superó MAX_ATTEMPTS: rollback completo."""
+    vmid = int(job["resource_ref"])
+    client_id = job["client_id"]
+    node_id = job["node_id"]
+    payload = job["payload"]
+    mapping_id = payload.get("mapping_id")
+    is_gpu = payload.get("is_gpu", False)
+    host_id = payload.get("host_id", "")
+
+    log.warning(f"job {job['id']} (vmid={vmid}) excedió MAX_ATTEMPTS, haciendo rollback")
+
+    # Rollback: ensure_gone + release_gpu + sshgw_down
+    try:
+        drv = _driver_for_node(node_id)
+        await drv.ensure_gone(vmid, "qemu" if is_gpu else "lxc")
+    except Exception as e:
+        log.error(f"ensure_gone vmid={vmid} falló: {e}")
+
+    if is_gpu and mapping_id:
+        try:
+            await _release_gpu(mapping_id)
+        except Exception as e:
+            log.error(f"release_gpu {mapping_id} falló: {e}")
+
+    if host_id:
+        try:
+            sshgw_down(vmid, host_id)
+        except Exception as e:
+            log.error(f"sshgw_down vmid={vmid} falló: {e}")
+
+    # Marcar el recurso como failed
+    with db() as c:
+        lifecycle.transition(
+            c,
+            client_id=client_id,
+            kind="vm",
+            ref_id=str(vmid),
+            event="provision_fail",
+            expected="provisioning",
+            extra_set={"gpu_mapping": None, "status_reason": f"max_attempts ({jobqueue.MAX_ATTEMPTS})"}
+        )
+
+
+async def _provision_vm_from_job(job: dict, payload: dict):
+    """Ejecuta el provisioning de una VM desde un job de la cola.
+
+    **Idempotencia ante reintento:** Si el vmid ya existe en el backend (porque
+    un intento anterior lo creó parcialmente), lo destruimos y recreamos.
+    Decisión W3: recrear es más seguro que adoptar, porque una VM a medio crear
+    no es confiable (puede tener config incompleta, networking roto, etc.).
+    """
+    vmid = int(job["resource_ref"])
+    client_id = job["client_id"]
+    node_id = job["node_id"]
+    name = payload["name"]
+    ip = payload["ip"]
+    host_id = payload["host_id"]
+    is_gpu = payload.get("is_gpu", False)
+    mapping_id = payload.get("mapping_id")
+
+    drv = _driver_for_node(node_id)
+
+    # Idempotencia: si el vmid ya existe, destruirlo primero
+    existing = await drv.exists_map()
+    if str(vmid) in existing:
+        import logging
+        log = logging.getLogger("cloudapi.provision")
+        log.warning(f"reintento: vmid {vmid} ya existe en backend, destruyendo")
+        try:
+            await drv.ensure_gone(vmid, existing[str(vmid)])
+        except Exception:
+            pass
+
+    # Ahora ejecutar el provisioning real
+    class BodyProxy:
+        cpu = payload["cpu"]
+        ram_gb = payload["ram_gb"]
+        disk_gb = payload["disk_gb"]
+        image = payload.get("image", "local:vztmpl/debian.tar.xz")
+        gpu_model = payload.get("gpu_model", "")
+
+    # Llamar a _provision_vm_bg que ya tiene toda la lógica
+    await _provision_vm_bg(client_id, vmid, name, ip, host_id, is_gpu, mapping_id, BodyProxy(), {"id": node_id})
+
+
+async def _reconcile_orphan_provisioning(log):
+    """W3: Reconcile de filas 'provisioning' sin job activo y >15 min.
+
+    Estas filas son huérfanas (el proceso murió antes de W3, o el job
+    se perdió). Las marcamos como failed y hacemos rollback.
+
+    NO tocamos filas que tienen un job vivo asociado.
+    """
+    with db() as c:
+        orphans = c.execute("""
+            SELECT r.client_id, r.ref_id, r.gpu_mapping, r.host_id, r.node_id
+            FROM resources r
+            WHERE r.kind='vm' AND r.status='provisioning'
+            AND r.created_at < datetime('now', '-15 minutes')
+            AND NOT EXISTS (
+                SELECT 1 FROM jobs j
+                WHERE j.kind='provision_vm' AND j.resource_ref=r.ref_id
+                AND j.state NOT IN ('done', 'failed')
+            )
+        """).fetchall()
+
+    for r in orphans:
+        vmid = int(r["ref_id"])
+        client_id = r["client_id"]
+        node_id = r["node_id"] or "pve-1"
+        gpu_mapping = r["gpu_mapping"]
+        host_id = r["host_id"] or ""
+
+        log.warning(f"huérfano vmid={vmid}: provisioning sin job activo >15min, haciendo rollback")
+
+        # Rollback con strict=False: si el backend falla, NO marcamos failed
+        # (reintentaremos en el próximo sweep)
+        try:
+            drv = _driver_for_node(node_id)
+            await drv.ensure_gone(vmid)
+        except (drivers.DriverError, Exception) as e:
+            log.error(f"ensure_gone vmid={vmid} falló (backend caído?), saltando: {e}")
+            continue  # NO marcar failed, reintentar después
+
+        if gpu_mapping:
+            try:
+                await _release_gpu(gpu_mapping)
+            except Exception as e:
+                log.error(f"release_gpu {gpu_mapping} falló: {e}")
+
+        if host_id:
+            try:
+                sshgw_down(vmid, host_id)
+            except Exception as e:
+                log.error(f"sshgw_down vmid={vmid} falló: {e}")
+
+        # Marcar como failed
+        with db() as c:
+            lifecycle.transition_any_client(
+                c,
+                kind="vm",
+                ref_id=str(vmid),
+                event="provision_fail",
+                expected="provisioning",
+                extra_set={"gpu_mapping": None, "status_reason": "orphan_provisioning"}
+            )
+
+
 @app.on_event("startup")
 async def _startup_reconcile():
     # Al arrancar: reconciliar huérfanos (deleted en ledger, vivos en PVE).
     # Corre en background para no demorar el boot.
     async def _bg():
+        import logging
+        log = logging.getLogger("cloudapi.startup")
         try:
             r = await reconcile_deleted_vms()
             if r["borradas"]:
                 print(f"[startup] reconciliación: destruidas {r['borradas']}")
         except Exception as e:
             print(f"[startup] reconciliación falló: {e}")
+        # W3: Reconcile de huérfanos de provisioning (filas previas a la cola)
+        try:
+            await _reconcile_orphan_provisioning(log)
+        except Exception as e:
+            log.error(f"reconcile orphan provisioning falló: {e}")
     asyncio.get_event_loop().create_task(_bg())
+    # W3: Iniciar el worker de provisioning
+    asyncio.get_event_loop().create_task(_provision_worker_loop())
 
 @app.post("/admin/vms/reconcile", dependencies=[Depends(admin_auth)])
 async def admin_reconcile_vms():
@@ -2898,6 +3191,28 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
                 # credit_billing (last_billed_at atrasado) y la primera factura del
                 # nino cobraba el catch-up piso (now-2h) retroactivo de mas.
                 c.execute("DELETE FROM credit_billing WHERE ref_key=?", (f"vm:{vmid}",))
+                # W3: enqueue del job en la MISMA transacción que el INSERT.
+                # Si una falla, no queda ninguna de las dos.
+                jobqueue.enqueue(
+                    c,
+                    kind="provision_vm",
+                    resource_ref=str(vmid),
+                    client_id=client["id"],
+                    node_id=node["id"],
+                    payload={
+                        "vmid": vmid,
+                        "name": name,
+                        "ip": ip,
+                        "host_id": host_id,
+                        "is_gpu": is_gpu,
+                        "mapping_id": mapping_id,
+                        "cpu": body.cpu,
+                        "ram_gb": body.ram_gb,
+                        "disk_gb": body.disk_gb,
+                        "image": body.image,
+                        "gpu_model": body.gpu_model or "",
+                    }
+                )
         if cur.rowcount:
             break
         if mapping_id:
@@ -2907,8 +3222,8 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
         await asyncio.sleep(0.3)
     else:
         raise HTTPException(409, "no se pudo reservar un vmid libre (concurrencia alta)")
-    # El trabajo real corre en background (no bloquea al cliente)
-    asyncio.create_task(_provision_vm_bg(client["id"], vmid, name, ip, host_id, is_gpu, mapping_id, body, node))
+    # W3: despertar al worker en lugar de asyncio.create_task
+    _wake_provision_worker()
     return {"name": name, "cpu": body.cpu, "ram_gb": body.ram_gb,
             "disk_gb": body.disk_gb, "ip": ip.split("/")[0], "status": "provisioning",
             "host_id": host_id, "ssh_url": None, "gpu": is_gpu,

@@ -844,6 +844,58 @@ def _migrate_jobs():
 _migrate_jobs()
 
 
+def _migrate_agent_tables():
+    """W5: Tablas para agentes (enroll tokens, credentials, commands, inventory)."""
+    conn = sqlite3.connect(DB)
+
+    # Tokens de enrolamiento (un solo uso, TTL 1h por defecto)
+    conn.execute("""CREATE TABLE IF NOT EXISTS agent_enroll_tokens (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        token_hash TEXT NOT NULL UNIQUE,
+        created_at TEXT DEFAULT (datetime('now')),
+        expires_at TEXT NOT NULL,
+        used_at TEXT,
+        used_by_node TEXT
+    )""")
+
+    # Credenciales de agentes (el secreto largo; solo el hash en DB)
+    conn.execute("""CREATE TABLE IF NOT EXISTS agent_credentials (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        node_id TEXT NOT NULL UNIQUE,
+        credential_hash TEXT NOT NULL,
+        created_at TEXT DEFAULT (datetime('now'))
+    )""")
+
+    # Cola de comandos para agentes (create_vm, start, stop, delete, etc.)
+    conn.execute("""CREATE TABLE IF NOT EXISTS agent_commands (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        node_id TEXT NOT NULL,
+        op TEXT NOT NULL,
+        args_json TEXT NOT NULL DEFAULT '{}',
+        state TEXT NOT NULL DEFAULT 'pending',
+        lease_until REAL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        result_json TEXT,
+        created_at TEXT DEFAULT (datetime('now')),
+        updated_at TEXT
+    )""")
+
+    # Inventario reportado por heartbeat del agente
+    conn.execute("""CREATE TABLE IF NOT EXISTS agent_inventory (
+        node_id TEXT PRIMARY KEY,
+        last_seen TEXT,
+        inventory_json TEXT NOT NULL DEFAULT '{}',
+        free_capacity_json TEXT NOT NULL DEFAULT '{}',
+        ssh_reach_json TEXT NOT NULL DEFAULT '{}'
+    )""")
+
+    conn.commit()
+    conn.close()
+
+
+_migrate_agent_tables()
+
+
 @contextmanager
 def db():
     conn = sqlite3.connect(DB)
@@ -2739,6 +2791,314 @@ def admin_system():
         _SYSTEM_CACHE["ts"] = time.time()
         _SYSTEM_CACHE["data"] = out
     return out
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# W5: Endpoints de agente — enrolamiento, heartbeat, poll, ack
+# ═══════════════════════════════════════════════════════════════════════════
+
+# TTL por defecto para tokens de enrolamiento (1 hora)
+AGENT_ENROLL_TOKEN_TTL = int(os.environ.get("AGENT_ENROLL_TOKEN_TTL", "3600"))
+# Timeout de long-poll para /agent/poll (segundos)
+AGENT_POLL_TIMEOUT = int(os.environ.get("AGENT_POLL_TIMEOUT", "25"))
+
+
+class AgentTokenCreate(BaseModel):
+    ttl_seconds: int = AGENT_ENROLL_TOKEN_TTL
+
+
+@app.post("/admin/agent-tokens", dependencies=[Depends(admin_auth)])
+def admin_create_agent_token(body: AgentTokenCreate = None):
+    """Genera un token de enrolamiento de un solo uso para un agente.
+
+    El token tiene TTL (default 1h). En la DB se guarda solo el hash.
+    El token NO aparece en logs ni en respuestas posteriores.
+    """
+    body = body or AgentTokenCreate()
+    ttl = body.ttl_seconds if body else AGENT_ENROLL_TOKEN_TTL
+    token = secrets.token_urlsafe(32)
+    token_hash = _hash(token)
+    expires_at = time.time() + ttl
+
+    with db() as c:
+        c.execute(
+            """INSERT INTO agent_enroll_tokens (token_hash, expires_at)
+               VALUES (?, datetime(?, 'unixepoch'))""",
+            (token_hash, expires_at)
+        )
+
+    return {"token": token, "expires_in_seconds": ttl}
+
+
+class AgentEnrollBody(BaseModel):
+    token: str
+    hostname: str
+    os: str = "linux"
+    arch: str = "x86_64"
+    cpu: int = 1
+    ram_mb: int = 1024
+    disk_gb: int = 10
+    gpus: list = []
+    runtime: str = "fake"  # kvm | hyperv | lima | fake
+    agent_version: str = "1.0"
+
+
+@app.post("/agent/enroll")
+def agent_enroll(body: AgentEnrollBody):
+    """Enrola un agente con un token de un solo uso.
+
+    - CAS: solo un enroll concurrente con el mismo token tiene éxito.
+    - Crea un nodo kind='agent' con labels class=dedicated, origin=local.
+    - Devuelve node_id y una credencial larga (en DB solo el hash).
+    - El token NUNCA aparece en logs ni en respuestas.
+    """
+    token_hash = _hash(body.token)
+
+    with db() as c:
+        # CAS: consumir el token solo si no fue usado y no expiró
+        result = c.execute(
+            """UPDATE agent_enroll_tokens
+               SET used_at=datetime('now'), used_by_node=?
+               WHERE token_hash=? AND used_at IS NULL AND expires_at > datetime('now')""",
+            (body.hostname, token_hash)
+        )
+        if result.rowcount == 0:
+            # Token inválido, ya usado, o expirado
+            raise HTTPException(401, "token inválido, ya usado o expirado")
+
+    # Generar node_id único basado en hostname
+    node_id = f"agent-{body.hostname.lower().replace('.', '-')[:20]}-{secrets.token_hex(4)}"
+
+    # Generar credencial del agente (secreto largo)
+    credential = secrets.token_urlsafe(48)
+    credential_hash = _hash(credential)
+
+    # Labels para el scheduler: dedicated + local
+    labels = {"class": "dedicated", "origin": "local"}
+
+    with db() as c:
+        # Crear el nodo
+        c.execute(
+            """INSERT INTO nodes (id, kind, endpoint, capacity_cpu, capacity_ram_mb,
+                                  capacity_disk_gb, gpus, status, labels_json, health)
+               VALUES (?, 'agent', '', ?, ?, ?, ?, 'online', ?, 'enrolled')""",
+            (node_id, body.cpu, body.ram_mb, body.disk_gb, len(body.gpus),
+             json.dumps(labels))
+        )
+
+        # Guardar la credencial (solo el hash)
+        c.execute(
+            """INSERT INTO agent_credentials (node_id, credential_hash)
+               VALUES (?, ?)""",
+            (node_id, credential_hash)
+        )
+
+        # Inicializar el inventario vacío
+        c.execute(
+            """INSERT INTO agent_inventory (node_id, last_seen, inventory_json, free_capacity_json, ssh_reach_json)
+               VALUES (?, datetime('now'), '{}', ?, '{}')""",
+            (node_id, json.dumps({
+                "cpu_free": body.cpu,
+                "ram_free_mb": body.ram_mb,
+                "disk_free_gb": body.disk_gb,
+                "gpus": body.gpus
+            }))
+        )
+
+    return {"node_id": node_id, "credential": credential}
+
+
+def _agent_auth(authorization: str = Header(default="")) -> dict:
+    """Valida la credencial de un agente y devuelve info del nodo.
+
+    La credencial está acotada a SU nodo: no sirve para ningún endpoint
+    de cliente ni de admin.
+    """
+    if not authorization.startswith("Bearer "):
+        raise HTTPException(401, "missing Bearer token")
+    credential = authorization[7:]
+    credential_hash = _hash(credential)
+
+    with db() as c:
+        row = c.execute(
+            """SELECT node_id FROM agent_credentials WHERE credential_hash=?""",
+            (credential_hash,)
+        ).fetchone()
+
+    if not row:
+        raise HTTPException(401, "invalid agent credential")
+
+    return {"node_id": row["node_id"]}
+
+
+class AgentHeartbeatBody(BaseModel):
+    # Capacidad libre actual
+    cpu_free: int = 0
+    ram_free_mb: int = 0
+    disk_free_gb: int = 0
+    gpus: list = []
+    # Inventario de VMs observado: {vmid: "running"|"stopped"|"absent"}
+    vm_states: dict = {}
+    # SSH reach info (W5): {"mode": "direct", "host": ip, "port": p}
+    ssh_reach: dict = {}
+
+
+@app.post("/agent/heartbeat")
+def agent_heartbeat(body: AgentHeartbeatBody, agent: dict = Depends(_agent_auth)):
+    """Heartbeat del agente: actualiza last_seen e inventario.
+
+    - El inventario observado se guarda en agent_inventory.
+    - El heartbeat NUNCA escribe resources.status directamente.
+    - Un vmid reportado que no es del nodo se ignora y se loggea.
+    """
+    node_id = agent["node_id"]
+    import logging
+    log = logging.getLogger("agent")
+
+    # Validar que los vmids reportados pertenecen a este nodo
+    with db() as c:
+        my_vmids = {str(r[0]) for r in c.execute(
+            "SELECT ref_id FROM resources WHERE kind='vm' AND node_id=? AND status NOT IN ('deleted','failed')",
+            (node_id,)
+        )}
+
+    # Filtrar vmids ajenos (loggear pero no guardar)
+    valid_states = {}
+    for vmid_str, state in body.vm_states.items():
+        if vmid_str in my_vmids:
+            valid_states[vmid_str] = state
+        else:
+            log.warning(f"agente {node_id} reportó vmid {vmid_str} que no le pertenece; ignorado")
+
+    with db() as c:
+        c.execute(
+            """UPDATE agent_inventory SET
+               last_seen=datetime('now'),
+               inventory_json=?,
+               free_capacity_json=?,
+               ssh_reach_json=?
+               WHERE node_id=?""",
+            (json.dumps(valid_states),
+             json.dumps({
+                 "cpu_free": body.cpu_free,
+                 "ram_free_mb": body.ram_free_mb,
+                 "disk_free_gb": body.disk_free_gb,
+                 "gpus": body.gpus
+             }),
+             json.dumps(body.ssh_reach),
+             node_id)
+        )
+
+        # Actualizar last_seen del nodo también
+        c.execute("UPDATE nodes SET last_seen=datetime('now') WHERE id=?", (node_id,))
+
+    return {"ok": True}
+
+
+@app.post("/agent/poll")
+async def agent_poll(agent: dict = Depends(_agent_auth)):
+    """Long-poll para comandos pendientes del agente.
+
+    - Devuelve comandos 'pending' o 'leased' con lease vencido.
+    - El reparto es con lease y CAS.
+    - Timeout configurable (default 25s).
+    """
+    node_id = agent["node_id"]
+    deadline = time.time() + AGENT_POLL_TIMEOUT
+
+    while time.time() < deadline:
+        with db() as c:
+            # CAS: tomar un comando pending o con lease vencido
+            now = time.time()
+            lease_until = now + 60  # 60s de lease
+            result = c.execute(
+                """UPDATE agent_commands SET
+                   state='leased',
+                   lease_until=?,
+                   attempts=attempts+1,
+                   updated_at=datetime('now')
+                   WHERE id = (
+                       SELECT id FROM agent_commands
+                       WHERE node_id=? AND (state='pending' OR (state='leased' AND lease_until < ?))
+                       ORDER BY created_at
+                       LIMIT 1
+                   )
+                   RETURNING id, op, args_json""",
+                (lease_until, node_id, now)
+            )
+            row = result.fetchone()
+
+        if row:
+            return {
+                "command_id": row["id"],
+                "op": row["op"],
+                "args": json.loads(row["args_json"] or "{}")
+            }
+
+        await asyncio.sleep(1)
+
+    return {"command_id": None}  # Timeout sin comandos
+
+
+class AgentAckBody(BaseModel):
+    command_id: int
+    ok: bool
+    result: dict = {}
+
+
+@app.post("/agent/ack")
+def agent_ack(body: AgentAckBody, agent: dict = Depends(_agent_auth)):
+    """Ack de un comando completado.
+
+    - Idempotente: un ack repetido no cambia nada.
+    - Un ack de un comando de OTRO nodo da 403.
+    - Un ack de un comando vencido o reasignado se rechaza (fencing).
+    """
+    node_id = agent["node_id"]
+
+    with db() as c:
+        # Verificar que el comando pertenece a este nodo
+        row = c.execute(
+            "SELECT node_id, state, lease_until FROM agent_commands WHERE id=?",
+            (body.command_id,)
+        ).fetchone()
+
+        if not row:
+            raise HTTPException(404, "comando no existe")
+
+        if row["node_id"] != node_id:
+            raise HTTPException(403, "comando pertenece a otro nodo")
+
+        # Fencing: solo aceptar ack si el comando está leased y no fue reasignado
+        # Si ya está done/failed/cancelled, el ack es idempotente (no cambia nada)
+        if row["state"] in ("done", "failed", "cancelled"):
+            return {"ok": True, "note": "already processed"}
+
+        if row["state"] != "leased":
+            raise HTTPException(409, f"comando en estado inesperado: {row['state']}")
+
+        # Fencing: verificar que el lease no venció (un ack tardío se rechaza)
+        if row["lease_until"] and row["lease_until"] < time.time():
+            raise HTTPException(409, "lease expirado; comando pudo ser reasignado")
+
+        # Aplicar el ack
+        new_state = "done" if body.ok else "failed"
+        c.execute(
+            """UPDATE agent_commands SET
+               state=?,
+               result_json=?,
+               updated_at=datetime('now')
+               WHERE id=? AND state='leased'""",
+            (new_state, json.dumps(body.result), body.command_id)
+        )
+
+    return {"ok": True}
+
+
+# W5: Registrar AgentDriver en _PROVIDER_KINDS para que el scheduler lo considere
+from drivers.agent import AgentDriver
+_PROVIDER_KINDS["agent"] = AgentDriver
+
 
 async def _pve_existing_in_range(strict: bool = False, node_id: str = "pve-1") -> dict:
     """vmid(str)->kind ('lxc'/'qemu') para lo que existe en un nodo.

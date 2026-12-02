@@ -4,7 +4,8 @@ Un solo sitio con la consola: `app.py` sirve la landing en `/` y la consola SPA 
 en `/consola`. Se deploya con el mismo hook post-receive que el backend (sin deploy aparte).
 
 - `public/` se sirve tal cual (sin build), con allowlist en `app.py` (`LANDING_FILES`):
-  `/`, `/support.js`, `/assets/favicon.svg`, `/assets/og.png`. Un archivo nuevo en
+  `/`, `/support.js`, `/assets/favicon.svg`, `/assets/og.png`, `/assets/consola.png`
+  (captura real de la consola: `web/index.html` con datos de ejemplo). Un archivo nuevo en
   `public/` hay que sumarlo a esa allowlist.
 - `public/index.html` — landing (formato x-dc); `public/support.js` — runtime x-dc
   (React/Babel por CDN). No editar `support.js`.

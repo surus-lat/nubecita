@@ -158,6 +158,7 @@ def transition(
     event: str,
     expected: str | list[str] | None = None,
     extra_set: dict | None = None,
+    rowid: int | None = None,
 ) -> bool:
     """Transición atómica de estado con CAS.
 
@@ -221,6 +222,9 @@ def transition(
     sql = f"""UPDATE resources SET {', '.join(set_parts)}
               WHERE status IN ({placeholders})
               AND client_id=? AND kind=? AND ref_id=?"""
+    if rowid is not None:  # sync 02/12: vmids reciclados -> tocar SOLO la fila de este ciclo
+        sql += " AND rowid=?"
+        params.append(rowid)
     
     cur = conn.execute(sql, params)
     return cur.rowcount > 0
@@ -234,6 +238,7 @@ def transition_any_client(
     event: str,
     expected: str | list[str] | None = None,
     extra_set: dict | None = None,
+    rowid: int | None = None,
 ) -> bool:
     """Igual que transition(), pero sin filtrar por client_id (para admin/reconcile)."""
     if event not in EVENTS:
@@ -270,6 +275,9 @@ def transition_any_client(
     sql = f"""UPDATE resources SET {', '.join(set_parts)}
               WHERE status IN ({placeholders})
               AND kind=? AND ref_id=?"""
+    if rowid is not None:
+        sql += " AND rowid=?"
+        params.append(rowid)
     
     cur = conn.execute(sql, params)
     return cur.rowcount > 0

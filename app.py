@@ -23,6 +23,7 @@ import uuid
 import sqlite3
 import secrets
 import asyncio
+import pathlib
 import time
 import string
 import subprocess
@@ -2170,9 +2171,16 @@ def react_island():
         raise HTTPException(404, "island no deployada")
     return FileResponse(p, media_type="application/javascript")
 
+_BUILD_INFO = pathlib.Path(__file__).resolve().parent / "BUILD_INFO"
+def _commit_id():
+    try:
+        return _BUILD_INFO.read_text().strip()[:40]
+    except Exception:
+        return ""
+
 @app.get("/api/brand")
 def brand():
-    return {"name": "nubecita", "domain": CLOUD_DOMAIN, "ssh_domain": SSH_DOMAIN}
+        return {"name": "nubecita", "domain": CLOUD_DOMAIN, "ssh_domain": SSH_DOMAIN, "commit_id": _commit_id()}
 
 @app.get("/api/health")
 def api_health():

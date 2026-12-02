@@ -198,7 +198,44 @@ class NodeDriver(Protocol):
     
     async def exec_command(self, vmid: int, cmd: str) -> dict:
         """Ejecuta un comando en la VM (si el driver lo soporta).
-        
+
         Returns: {"stdout": str, "stderr": str, "exit_code": int}
         """
+        ...
+
+    # ─── Operaciones adicionales (W2.5) ───────────────────────────────────
+
+    async def system_info(self) -> dict:
+        """Estado del nodo para /admin/system (sync)."""
+        ...
+
+    async def create_lxc(self, data: dict) -> dict:
+        """Crea un contenedor LXC con los datos dados."""
+        ...
+
+    async def create_qemu_gpu(self, vmid: int, name: str, cpu: int, ram_mb: int,
+                              disk_gb: int, mapping_id: str, ssh_keys: list,
+                              ip: str, gw: str, bridge: str,
+                              template_vmid: int, storage: str) -> str:
+        """Crea una VM QEMU con GPU. Devuelve el status observado."""
+        ...
+
+    async def wait_task(self, upid: str, timeout: int = 180) -> dict:
+        """Espera el UPID hasta terminarse (para backends con tareas async)."""
+        ...
+
+    async def get_config(self, vmid: int, kind: str = "qemu") -> dict:
+        """Obtiene la configuración de una VM/LXC."""
+        ...
+
+    async def configure(self, vmid: int, kind: str, data: dict) -> dict:
+        """Configura una VM/LXC existente."""
+        ...
+
+    async def resize_disk(self, vmid: int, disk: str, size_gb: int) -> dict:
+        """Redimensiona un disco de VM."""
+        ...
+
+    async def get_agent_interfaces(self, vmid: int) -> list:
+        """Obtiene las interfaces de red del agente QEMU."""
         ...

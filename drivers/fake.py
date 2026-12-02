@@ -217,5 +217,63 @@ class FakeDriver:
         """Obtiene una VM (para verificación en tests)."""
         return self._vms.get(vmid)
 
+    # ─── Operaciones adicionales (W2.5) ───────────────────────────────────
+
+    def system_info(self) -> dict:
+        self.calls.append(("system_info",))
+        return {
+            "status": "online",
+            "cpu": 0.1,
+            "memory_used": 1024 * 1024 * 1024,
+            "memory_total": 64 * 1024 * 1024 * 1024,
+            "disk_used": 100 * 1024 * 1024 * 1024,
+            "disk_total": 1000 * 1024 * 1024 * 1024,
+        }
+
+    async def create_lxc(self, data: dict) -> dict:
+        self.calls.append(("create_lxc", data))
+        vmid = data.get("vmid", self._next_vmid)
+        self._next_vmid = max(self._next_vmid, vmid + 1)
+        vm = FakeVM(vmid=vmid, kind="lxc", status="running")
+        self._vms[vmid] = vm
+        return {"data": f"UPID:{self._node_id}:fake"}
+
+    async def configure(self, vmid: int, kind: str, data: dict) -> dict:
+        self.calls.append(("configure", vmid, kind, data))
+        return {"data": f"UPID:{self._node_id}:config"}
+
+    async def resize_disk(self, vmid: int, disk: str, size_gb: int) -> dict:
+        self.calls.append(("resize_disk", vmid, disk, size_gb))
+        return {"data": f"UPID:{self._node_id}:resize"}
+
+    async def get_config(self, vmid: int, kind: str = "qemu") -> dict:
+        self.calls.append(("get_config", vmid, kind))
+        vm = self._vms.get(vmid)
+        if not vm:
+            return {}
+        return {"cores": vm.cpu, "memory": vm.ram_mb}
+
+    async def get_agent_interfaces(self, vmid: int) -> list:
+        self.calls.append(("get_agent_interfaces", vmid))
+        return []
+
+    async def wait_task(self, upid: str, timeout: int = 180) -> dict:
+        self.calls.append(("wait_task", upid, timeout))
+        return {"exitstatus": "OK"}
+
+    async def clone_qemu(self, template_vmid: int, new_vmid: int, name: str) -> dict:
+        self.calls.append(("clone_qemu", template_vmid, new_vmid, name))
+        vm = FakeVM(vmid=new_vmid, kind="qemu", status="stopped")
+        self._vms[new_vmid] = vm
+        return {"data": f"UPID:{self._node_id}:clone"}
+
+    async def configure_qemu(self, vmid: int, data: dict) -> dict:
+        self.calls.append(("configure_qemu", vmid, data))
+        return {"data": f"UPID:{self._node_id}:config"}
+
+    async def wait_config(self, vmid: int, expected: dict, timeout: int = 90) -> dict:
+        self.calls.append(("wait_config", vmid, expected, timeout))
+        return expected
+
 
 # El FakeDriver se registra en registry._init_drivers()

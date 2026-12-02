@@ -572,6 +572,30 @@ class ProxmoxDriver:
         """No soportado directamente por el driver PVE."""
         raise DriverError(501, "exec_command no soportado en ProxmoxDriver")
 
+    # ─── Operaciones adicionales (W2.5) ───────────────────────────────────
+
+    def system_info(self) -> dict:
+        """Estado del nodo para /admin/system (sync)."""
+        res = self._get_sync("/cluster/resources")
+        data = res.get("data")
+        items = data if isinstance(data, list) else []
+        node = next((n for n in items if n.get("type") == "node"
+                     and n.get("node") == self._node_name), None)
+        if node:
+            return {
+                "status": node.get("status"),
+                "cpu": node.get("cpu"),
+                "memory_used": node.get("mem"),
+                "memory_total": node.get("maxmem"),
+                "disk_used": node.get("disk"),
+                "disk_total": node.get("maxdisk"),
+            }
+        return {"error": f"nodo {self._node_name} no encontrado en cluster/resources"}
+
+    async def configure(self, vmid: int, kind: str, data: dict) -> dict:
+        """Configura una VM/LXC existente."""
+        return await self._post(f"/nodes/{self._node_name}/{kind}/{vmid}/config", data)
+
 
 # ─── Funciones de compatibilidad (para app.py durante la migración) ───────
 # Estas funciones mantienen la API anterior mientras se migra app.py

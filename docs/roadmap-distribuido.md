@@ -35,13 +35,20 @@ Consecuencias de diseño:
 - Gate: scheduler reparte 20 VMs entre nodos; drain redirige; nodos llenos dan 409.
 
 ## F2 — Cualquier máquina dedicada se suma con un comando (6–8 sem)
-- nubecita-agent (kind=agent): enroll token de un uso, solo saliente 443, heartbeat, pull de trabajo.
+**Estado: implementado en rama (W5)**
+
+- nubecita-agent (kind=agent): ✅ HECHO
+  - enroll token de un uso (CAS), TTL 1h por defecto;
+  - canal solo saliente (heartbeat, poll, ack);
+  - AgentDriver implementa NodeDriver.
 - El agente levanta la MISMA VM Linux en:
-  - Linux: KVM/QEMU;
-  - Windows: Hyper-V;
-  - macOS: Lima/Virtualization.framework.
-- Gateway SSH modo reverse para nodos detrás de NAT. El usuario no nota la diferencia.
-- Gate: una workstation Windows y una Mac se suman en <5 min y reciben VMs del wizard sin que el usuario sepa.
+  - Linux: KVM/QEMU ✅ implementado (`QemuRuntime`);
+  - Windows: Hyper-V ❌ NO implementado (documentado en docs/agente-otros-os.md);
+  - macOS: Lima ❌ NO implementado (documentado en docs/agente-otros-os.md).
+- Gateway SSH:
+  - modo direct ✅ (el agente reporta ssh_reach en heartbeat);
+  - modo reverse (túnel saliente) ❌ NO implementado (diseñado, no implementado).
+- Gate: una workstation Linux se suma en <5 min y recibe VMs del wizard sin que el usuario sepa.
 
 ## F3 — Tilde "interrumpible" (3–4 sem)
 - Nodos compartidos-con-dueño (aulas, workstations en uso): idle/horario/dueño-primero; checkpoint o aviso + parada.

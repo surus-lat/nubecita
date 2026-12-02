@@ -1,0 +1,7 @@
+sin rechazo de loopback: MATADO
+sin chequeo red interna VMs: MATADO
+heartbeat guarda ssh_reach crudo: MATADO
+lectura sin revalidar: MATADO
+puerto sin rango: MATADO
+gwssh sin guard de host: MATADO
+gwssh sin separador --: MATADO

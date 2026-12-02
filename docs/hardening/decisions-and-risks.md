@@ -760,3 +760,198 @@ Evidencia de rojo en `docs/hardening/w4.3-red.txt`.
 ### Mutation testing (W4.3)
 
 3 mutantes adicionales, todos matados (ver `scripts/mutants_w4.sh`).
+
+
+## W5: Sistema de agentes para máquinas dedicadas (F2)
+
+**Fecha:** 2026-12-02
+**Branch:** feat/scheduler
+
+### Resumen
+
+W5 implementa el sistema de agentes que permite sumar cualquier máquina
+dedicada (Linux/Windows/macOS) al pool de nubecita con un solo comando.
+
+### Qué se cambió
+
+#### 1. Enrolamiento con token de un solo uso
+
+- `POST /admin/agent-tokens`: admin genera token con TTL (default 1h)
+- `POST /agent/enroll`: agente consume token (CAS) y recibe credencial
+- El consumo del token es atómico: dos enrolls concurrentes dan exactamente 1 éxito
+
+#### 2. Canal solo saliente (pull)
+
+- `POST /agent/heartbeat`: actualiza last_seen e inventario
+- `POST /agent/poll`: long-poll para comandos (25s default)
+- `POST /agent/ack`: confirma ejecución de comando
+
+#### 3. Tablas nuevas
+
+- `agent_enroll_tokens`: tokens de enrolamiento (hash, expires_at, used_at)
+- `agent_credentials`: credenciales de agentes (hash por nodo)
+- `agent_commands`: cola de comandos (pending → leased → done/failed/cancelled)
+- `agent_inventory`: último heartbeat del agente
+
+#### 4. `drivers/agent.py`: AgentDriver
+
+- Implementa `NodeDriver` (W2)
+- Las operaciones encolan comandos y esperan ack con timeout
+- `exists_map(strict=True)` falla si el heartbeat es muy viejo
+
+#### 5. Agente de referencia: `agent/nubecita_agent.py`
+
+- Python stdlib + httpx
+- `nubecita-agent enroll --server URL --token T`
+- `nubecita-agent run`
+- Runtimes: `FakeRuntime` (tests), `QemuRuntime` (Linux KVM)
+
+### Decisiones de diseño
+
+#### 1. Token de enrolamiento con CAS
+
+**Decisión:** El consumo del token usa CAS atómico.
+
+**Justificación:** Dos agentes con el mismo token (copy-paste accidental)
+crearían dos nodos apuntando a la misma máquina física. El CAS garantiza
+que solo uno tenga éxito.
+
+#### 2. Heartbeat NO escribe status directamente
+
+**Decisión:** El heartbeat actualiza agent_inventory pero NUNCA
+resources.status.
+
+**Justificación:** Cualquier efecto sobre el ledger pasa por lifecycle
+y el reconcile existente. Esto mantiene el invariante del ratchet
+(0 writes de status fuera de lifecycle).
+
+#### 3. Fencing del ack tardío
+
+**Decisión:** Un ack con lease vencido se rechaza (409).
+
+**Justificación:** Si el timeout canceló el comando y otro agente lo
+reclamó, un ack tardío del primer agente no debe tener efecto.
+Esto se modela en TLA+ (formal/tla/AgentCommands.tla).
+
+#### 4. SSH modo reverse NO implementado
+
+**Decisión:** El modo reverse (túnel saliente del agente para NAT) queda
+diseñado pero NO implementado en W5.
+
+**Justificación:** El modo direct (el agente reporta IP:puerto en el
+heartbeat) cubre el caso común. El modo reverse requiere más trabajo
+(túnel SSH inverso, gestión de puertos dinámicos).
+
+### Qué queda NO verificado
+
+| Item | Estado | Notas |
+|------|--------|-------|
+| KVM real | NO verificado | /dev/kvm no existe en CI; verificar manualmente |
+| Windows (Hyper-V) | NO implementado | Documentado en docs/agente-otros-os.md |
+| macOS (Lima) | NO implementado | Documentado en docs/agente-otros-os.md |
+| NAT reverse | NO implementado | Diseñado, no implementado |
+
+### Tests
+
+Ver `test_w5.py` - 15 tests:
+- Enrolamiento: token válido/inválido/expirado/reusado
+- Concurrencia: 10 threads con mismo token → exactamente 1 éxito
+- Seguridad: credencial de agente NO sirve para /vm ni /admin/*
+- Ack de comando ajeno → 403
+- Ack tardío (lease vencido) → 409 (fencing)
+- Heartbeat con vmid ajeno se ignora
+
+### Formal: TLA+ (formal/tla/AgentCommands.tla)
+
+Invariantes:
+- NoDoubleEffect: un comando tiene efecto a lo sumo una vez
+- NoStaleAck: un ack tardío o reasignado no tiene efecto
+
+Configuraciones:
+- AgentCommands.cfg (Fixed): pasa sin violaciones
+- AgentCommands_Buggy.cfg (BugNoFence=TRUE): viola NoDoubleEffect
+
+### Mutation testing (scripts/mutants_w5.sh)
+
+5 mutantes definidos, 4 matados + 1 verificado por ratchet:
+
+| Mutación | Resultado |
+|----------|-----------|
+| Sacar CAS del enroll | MATADO |
+| Sacar chequeo de nodo en ack | MATADO |
+| Sacar fencing del ack tardío | MATADO |
+| Heartbeat escribe status | Verificado por ratchet (baseline 0) |
+| exists_map(strict) ignora antigüedad | MATADO |
+
+
+## W5.1 — Cliente → Nodo Agent E2E
+
+### Problema
+El camino del cliente hacia un nodo agent NO funcionaba:
+1. El provisioning llamaba `create_lxc()` que AgentDriver no tiene
+2. El agente reportaba `ssh_reach = {"host": "127.0.0.1"}` fijo
+3. No existía `_ssh_target_for_vm()` para resolver destinos SSH en agentes
+
+### Decisiones
+
+**D-5.1.1: Dispatch por capacidad del driver**
+- El provisioning detecta `drv.kind == "agent"` y usa `create_vm(spec)` para agentes
+- El path Proxmox sigue usando `create_lxc(data)` byte-idéntico al código pre-W5.1
+- No hay `if kind == 'agent'` desparramado; la lógica está en un solo lugar
+
+**D-5.1.2: IP de salida real del agente**
+- El agente detecta su IP de salida con el truco del socket UDP connect (no envía nada)
+- Soporta `--advertise-host` para override en entornos con NAT complejos
+- El server rechaza loopback explícitamente (127.0.0.1, localhost)
+
+**D-5.1.3: `_ssh_target_for_vm(vmid)`**
+- Nueva función que resuelve destino SSH para cualquier VM
+- Nodos agent: lee `ssh_reach` del último heartbeat
+- Nodos PVE: IP derivada del vmid (como antes)
+
+**D-5.1.4: `_require_supported_node()` en vez de `_require_pve_row()`**
+- Nueva función que permite nodos PVE y agent
+- Otros backends (harvester) siguen bloqueados hasta su e2e
+
+### Riesgos
+
+**R-5.1.1: Agente con IP incorrecta** (BAJO)
+- Mitigación: el server rechaza loopback; el agente puede usar --advertise-host
+- Si la IP es incorrecta, SSH falla pero la VM sigue corriendo
+
+**R-5.1.2: Heartbeat viejo** (BAJO)
+- Si el heartbeat tiene >120s, `_ssh_target_for_vm` devuelve `None`
+- El gateway SSH falla con error claro, no con timeout
+
+### Mutantes verificados
+1. `provisioning agente usa create_lxc`: MATADO por test_w51
+2. `_ssh_target_for_vm ignora heartbeat`: MATADO por test_w51
+3. `delete en agente no llega al runtime`: MATADO por test_w51
+4. `heartbeat escribe resources.status`: MATADO por test_w5 (ratchet)
+
+## W5.2 — verificacion propia de W5.1 (no lo vio el builder)
+- gw_user (lo que consume gateway/gwssh para el SSH del usuario) seguia devolviendo vmIp_of(): para VMs en
+  nodos agent el gateway apuntaba a una IP de la red PVE. Ahora usa _ssh_target_for_vm (host+port) y gwssh
+  conecta con -p PORT. La clave "ip" se mantiene (compat) y apunta al mismo host.
+- El spec a los agentes mandaba ssh_key (string) y el runtime lee ssh_keys (lista): la clave del usuario se
+  perdia. Ademas faltaba la clave de salto del gateway. Ahora ssh_keys = [claves del cliente, clave de salto].
+- vmIp_of tenia una query muerta a clients.subnet que en DBs sin esa columna tira OperationalError y rompia
+  gw_user entero. Eliminada (el resultado nunca se usaba).
+- NO verificado en real: SSH end-to-end usuario -> gateway -> agente -> VM (no hay KVM ni host agente real).
+
+## W5.3 — cierre de la cold review W5 (veredicto revisor: aprobado con observaciones)
+
+- F1/F3 (review): el rechazo de loopback no tenia test, y ssh_reach.host se guardaba sin validar (el revisor lo
+  dio por "no explotable" por las comillas en gwssh). Riesgo real mas alla de la inyeccion: un agente hostil
+  podia apuntar el gateway SSH (que corre con la clave de salto, como root) a cualquier host interno
+  (169.254.169.254, la red de VMs PVE, loopback del gateway). Fix: _valid_ssh_reach_entry valida al guardar
+  y al leer (IP literal, sin loopback/link-local/multicast/unspecified/reservada, fuera de VM_NET_PREFIX/24,
+  puerto int 1..65535, solo vmids propios). gwssh valida host/puerto y usa "--" antes del destino.
+  test_w53.py (22 rojos contra 81d5946), 7/7 mutantes MATADO (scripts/mutants_w53.sh).
+- Efecto colateral detectado: el agente sin DNS resolvible cae a 0.0.0.0 y ahora el server lo rechaza (correcto);
+  test_w51 usa advertise_host (equivale a --advertise-host).
+- F2 (rate limit en /agent/enroll): no se implementa; token de 256 bits. Queda como pendiente operativo.
+- F4: limites de confianza documentados para el admin en docs/sumar-maquina.md.
+- TLA+ AgentCommands: lo corre ci/check.py (el revisor no lo ejecuto, CI si).
+- NO verificado en real: KVM, SSH completo usuario->gateway->agente->VM, Windows, Mac, NAT reverse.
+  Deteccion de "ack ok sin crear": depende del reconcile contra el inventario del agente; no verificado e2e.

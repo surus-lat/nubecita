@@ -844,6 +844,58 @@ def _migrate_jobs():
 _migrate_jobs()
 
 
+def _migrate_agent_tables():
+    """W5: Tablas para agentes (enroll tokens, credentials, commands, inventory)."""
+    conn = sqlite3.connect(DB)
+
+    # Tokens de enrolamiento (un solo uso, TTL 1h por defecto)
+    conn.execute("""CREATE TABLE IF NOT EXISTS agent_enroll_tokens (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        token_hash TEXT NOT NULL UNIQUE,
+        created_at TEXT DEFAULT (datetime('now')),
+        expires_at TEXT NOT NULL,
+        used_at TEXT,
+        used_by_node TEXT
+    )""")
+
+    # Credenciales de agentes (el secreto largo; solo el hash en DB)
+    conn.execute("""CREATE TABLE IF NOT EXISTS agent_credentials (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        node_id TEXT NOT NULL UNIQUE,
+        credential_hash TEXT NOT NULL,
+        created_at TEXT DEFAULT (datetime('now'))
+    )""")
+
+    # Cola de comandos para agentes (create_vm, start, stop, delete, etc.)
+    conn.execute("""CREATE TABLE IF NOT EXISTS agent_commands (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        node_id TEXT NOT NULL,
+        op TEXT NOT NULL,
+        args_json TEXT NOT NULL DEFAULT '{}',
+        state TEXT NOT NULL DEFAULT 'pending',
+        lease_until REAL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        result_json TEXT,
+        created_at TEXT DEFAULT (datetime('now')),
+        updated_at TEXT
+    )""")
+
+    # Inventario reportado por heartbeat del agente
+    conn.execute("""CREATE TABLE IF NOT EXISTS agent_inventory (
+        node_id TEXT PRIMARY KEY,
+        last_seen TEXT,
+        inventory_json TEXT NOT NULL DEFAULT '{}',
+        free_capacity_json TEXT NOT NULL DEFAULT '{}',
+        ssh_reach_json TEXT NOT NULL DEFAULT '{}'
+    )""")
+
+    conn.commit()
+    conn.close()
+
+
+_migrate_agent_tables()
+
+
 @contextmanager
 def db():
     conn = sqlite3.connect(DB)
@@ -1009,15 +1061,35 @@ def _row_node_id(row) -> str:
         return "pve-1"
 
 
-def _require_pve_row(row, vmid) -> None:
-    """Las rutas de ciclo de vida escritas contra PVE solo aplican a filas del
-    backend PVE. Una fila de otro backend NUNCA se toca acá (se gestionaría en
-    el backend equivocado). Los backends no-PVE se habilitan tras su e2e
-    (runbook docs/harvester-onboarding.md)."""
+def _require_supported_node(row, vmid) -> None:
+    """W5.1: Verifica que el nodo de la fila soporta operaciones de ciclo de vida.
+
+    Soportados: pve-1 (Proxmox), nodos tipo 'agent' (W5).
+    No soportados: harvester (IMPLEMENTED=False), otros.
+    """
     nid = _row_node_id(row)
-    if nid != "pve-1":
-        raise HTTPException(501, f"la VM {vmid} vive en el backend {nid}; su gestión "
-                                 "por API se habilita tras la integración e2e de ese nodo")
+    if nid == "pve-1":
+        return  # Proxmox siempre soportado
+
+    # Leer el kind del nodo para determinar si está soportado
+    with db() as c:
+        node_row = c.execute("SELECT kind FROM nodes WHERE id=?", (nid,)).fetchone()
+    if not node_row:
+        raise HTTPException(501, f"la VM {vmid} vive en el backend {nid} (no existe en nodes)")
+
+    node_kind = node_row["kind"]
+    # W5.1: nodos agent están soportados
+    if node_kind == "agent":
+        return
+
+    # Otros backends (harvester, etc.) no soportados hasta su e2e
+    raise HTTPException(501, f"la VM {vmid} vive en el backend {nid}; su gestión "
+                             "por API se habilita tras la integración e2e de ese nodo")
+
+
+def _require_pve_row(row, vmid) -> None:
+    """DEPRECATED: usar _require_supported_node(). Mantiene compat."""
+    return _require_supported_node(row, vmid)
 
 
 # ─── Providers de backend (multi-nodo, S1) ────────────────────────────
@@ -1586,7 +1658,12 @@ def gw_user(host_id: str, request: Request):
         if not r:
             raise HTTPException(404, "no vm")
         k = c.execute("SELECT ssh_key FROM users WHERE username=?", (r["client_id"],)).fetchone()
-    return {"vmid": int(r["ref_id"]), "ip": vmIp_of(int(r["ref_id"])), "keys": (k["ssh_key"] if k else "")}
+    vmid_i = int(r["ref_id"])
+    tgt = _ssh_target_for_vm(vmid_i) or {"host": vmIp_of(vmid_i), "port": 22}
+    # W5.2: 'ip' se mantiene (compat con gwssh viejo); host/port es el destino real
+    # (para nodos agent sale del heartbeat del agente).
+    return {"vmid": vmid_i, "ip": tgt["host"], "host": tgt["host"], "port": int(tgt["port"]),
+            "keys": (k["ssh_key"] if k else "")}
 
 def sshgw_port(vmid: int) -> int:
     return 2200 + (vmid - VM_ID_BASE)
@@ -2740,6 +2817,359 @@ def admin_system():
         _SYSTEM_CACHE["data"] = out
     return out
 
+
+# ═══════════════════════════════════════════════════════════════════════════
+# W5: Endpoints de agente — enrolamiento, heartbeat, poll, ack
+# ═══════════════════════════════════════════════════════════════════════════
+
+# TTL por defecto para tokens de enrolamiento (1 hora)
+AGENT_ENROLL_TOKEN_TTL = int(os.environ.get("AGENT_ENROLL_TOKEN_TTL", "3600"))
+# Timeout de long-poll para /agent/poll (segundos)
+AGENT_POLL_TIMEOUT = int(os.environ.get("AGENT_POLL_TIMEOUT", "25"))
+
+
+class AgentTokenCreate(BaseModel):
+    ttl_seconds: int = AGENT_ENROLL_TOKEN_TTL
+
+
+@app.post("/admin/agent-tokens", dependencies=[Depends(admin_auth)])
+def admin_create_agent_token(body: AgentTokenCreate = None):
+    """Genera un token de enrolamiento de un solo uso para un agente.
+
+    El token tiene TTL (default 1h). En la DB se guarda solo el hash.
+    El token NO aparece en logs ni en respuestas posteriores.
+    """
+    body = body or AgentTokenCreate()
+    ttl = body.ttl_seconds if body else AGENT_ENROLL_TOKEN_TTL
+    token = secrets.token_urlsafe(32)
+    token_hash = _hash(token)
+    expires_at = time.time() + ttl
+
+    with db() as c:
+        c.execute(
+            """INSERT INTO agent_enroll_tokens (token_hash, expires_at)
+               VALUES (?, datetime(?, 'unixepoch'))""",
+            (token_hash, expires_at)
+        )
+
+    return {"token": token, "expires_in_seconds": ttl}
+
+
+class AgentEnrollBody(BaseModel):
+    token: str
+    hostname: str
+    os: str = "linux"
+    arch: str = "x86_64"
+    cpu: int = 1
+    ram_mb: int = 1024
+    disk_gb: int = 10
+    gpus: list = []
+    runtime: str = "fake"  # kvm | hyperv | lima | fake
+    agent_version: str = "1.0"
+
+
+@app.post("/agent/enroll")
+def agent_enroll(body: AgentEnrollBody):
+    """Enrola un agente con un token de un solo uso.
+
+    - CAS: solo un enroll concurrente con el mismo token tiene éxito.
+    - Crea un nodo kind='agent' con labels class=dedicated, origin=local.
+    - Devuelve node_id y una credencial larga (en DB solo el hash).
+    - El token NUNCA aparece en logs ni en respuestas.
+    """
+    token_hash = _hash(body.token)
+
+    with db() as c:
+        # CAS: consumir el token solo si no fue usado y no expiró
+        result = c.execute(
+            """UPDATE agent_enroll_tokens
+               SET used_at=datetime('now'), used_by_node=?
+               WHERE token_hash=? AND used_at IS NULL AND expires_at > datetime('now')""",
+            (body.hostname, token_hash)
+        )
+        if result.rowcount == 0:
+            # Token inválido, ya usado, o expirado
+            raise HTTPException(401, "token inválido, ya usado o expirado")
+
+    # Generar node_id único basado en hostname
+    node_id = f"agent-{body.hostname.lower().replace('.', '-')[:20]}-{secrets.token_hex(4)}"
+
+    # Generar credencial del agente (secreto largo)
+    credential = secrets.token_urlsafe(48)
+    credential_hash = _hash(credential)
+
+    # Labels para el scheduler: dedicated + local
+    labels = {"class": "dedicated", "origin": "local"}
+
+    with db() as c:
+        # Crear el nodo
+        c.execute(
+            """INSERT INTO nodes (id, kind, endpoint, capacity_cpu, capacity_ram_mb,
+                                  capacity_disk_gb, gpus, status, labels_json, health)
+               VALUES (?, 'agent', '', ?, ?, ?, ?, 'online', ?, 'enrolled')""",
+            (node_id, body.cpu, body.ram_mb, body.disk_gb, len(body.gpus),
+             json.dumps(labels))
+        )
+
+        # Guardar la credencial (solo el hash)
+        c.execute(
+            """INSERT INTO agent_credentials (node_id, credential_hash)
+               VALUES (?, ?)""",
+            (node_id, credential_hash)
+        )
+
+        # Inicializar el inventario vacío
+        c.execute(
+            """INSERT INTO agent_inventory (node_id, last_seen, inventory_json, free_capacity_json, ssh_reach_json)
+               VALUES (?, datetime('now'), '{}', ?, '{}')""",
+            (node_id, json.dumps({
+                "cpu_free": body.cpu,
+                "ram_free_mb": body.ram_mb,
+                "disk_free_gb": body.disk_gb,
+                "gpus": body.gpus
+            }))
+        )
+
+    return {"node_id": node_id, "credential": credential}
+
+
+def _agent_auth(authorization: str = Header(default="")) -> dict:
+    """Valida la credencial de un agente y devuelve info del nodo.
+
+    La credencial está acotada a SU nodo: no sirve para ningún endpoint
+    de cliente ni de admin.
+    """
+    if not authorization.startswith("Bearer "):
+        raise HTTPException(401, "missing Bearer token")
+    credential = authorization[7:]
+    credential_hash = _hash(credential)
+
+    with db() as c:
+        row = c.execute(
+            """SELECT node_id FROM agent_credentials WHERE credential_hash=?""",
+            (credential_hash,)
+        ).fetchone()
+
+    if not row:
+        raise HTTPException(401, "invalid agent credential")
+
+    return {"node_id": row["node_id"]}
+
+
+def _valid_ssh_reach_entry(e) -> dict | None:
+    """W5.3: {host, port} seguro para el gateway SSH, o None.
+    host: IP literal (v4/v6), no loopback/link-local/multicast/unspecified/reservada, y fuera de la
+    red interna de VMs PVE (VM_NET_PREFIX.0/24) — un agente no puede apuntar el gateway a hosts internos."""
+    import ipaddress
+    if not isinstance(e, dict):
+        return None
+    host, port = e.get("host"), e.get("port", 22)
+    if not isinstance(host, str) or not isinstance(port, int) or isinstance(port, bool):
+        return None
+    if not (1 <= port <= 65535):
+        return None
+    try:
+        ip = ipaddress.ip_address(host.strip())
+    except ValueError:
+        return None
+    if str(ip) != host.strip():
+        return None
+    if ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_unspecified or ip.is_reserved:
+        return None
+    try:
+        if ip.version == 4 and ip in ipaddress.ip_network(f"{VM_NET_PREFIX}.0/24", strict=False):
+            return None
+    except ValueError:
+        pass
+    return {"host": str(ip), "port": port}
+
+
+def _sanitize_ssh_reach(raw: dict, my_vmids: set) -> dict:
+    """W5.3: deja solo 'default' y vmids propios, cada uno validado."""
+    out = {}
+    if not isinstance(raw, dict):
+        return out
+    if "host" in raw:  # formato legacy plano
+        v = _valid_ssh_reach_entry(raw)
+        if v:
+            out["default"] = v
+    for k, e in raw.items():
+        if k == "default" or (isinstance(k, str) and k in my_vmids):
+            v = _valid_ssh_reach_entry(e)
+            if v:
+                out[k] = v
+    return out
+
+
+class AgentHeartbeatBody(BaseModel):
+    # Capacidad libre actual
+    cpu_free: int = 0
+    ram_free_mb: int = 0
+    disk_free_gb: int = 0
+    gpus: list = []
+    # Inventario de VMs observado: {vmid: "running"|"stopped"|"absent"}
+    vm_states: dict = {}
+    # SSH reach info (W5): {"mode": "direct", "host": ip, "port": p}
+    ssh_reach: dict = {}
+
+
+@app.post("/agent/heartbeat")
+def agent_heartbeat(body: AgentHeartbeatBody, agent: dict = Depends(_agent_auth)):
+    """Heartbeat del agente: actualiza last_seen e inventario.
+
+    - El inventario observado se guarda en agent_inventory.
+    - El heartbeat NUNCA escribe resources.status directamente.
+    - Un vmid reportado que no es del nodo se ignora y se loggea.
+    """
+    node_id = agent["node_id"]
+    import logging
+    log = logging.getLogger("agent")
+
+    # Validar que los vmids reportados pertenecen a este nodo
+    with db() as c:
+        my_vmids = {str(r[0]) for r in c.execute(
+            "SELECT ref_id FROM resources WHERE kind='vm' AND node_id=? AND status NOT IN ('deleted','failed')",
+            (node_id,)
+        )}
+
+    # Filtrar vmids ajenos (loggear pero no guardar)
+    valid_states = {}
+    for vmid_str, state in body.vm_states.items():
+        if vmid_str in my_vmids:
+            valid_states[vmid_str] = state
+        else:
+            log.warning(f"agente {node_id} reportó vmid {vmid_str} que no le pertenece; ignorado")
+
+    with db() as c:
+        c.execute(
+            """UPDATE agent_inventory SET
+               last_seen=datetime('now'),
+               inventory_json=?,
+               free_capacity_json=?,
+               ssh_reach_json=?
+               WHERE node_id=?""",
+            (json.dumps(valid_states),
+             json.dumps({
+                 "cpu_free": body.cpu_free,
+                 "ram_free_mb": body.ram_free_mb,
+                 "disk_free_gb": body.disk_free_gb,
+                 "gpus": body.gpus
+             }),
+             json.dumps(_sanitize_ssh_reach(body.ssh_reach, set(my_vmids))),
+             node_id)
+        )
+
+        # Actualizar last_seen del nodo también
+        c.execute("UPDATE nodes SET last_seen=datetime('now') WHERE id=?", (node_id,))
+
+    return {"ok": True}
+
+
+@app.post("/agent/poll")
+async def agent_poll(agent: dict = Depends(_agent_auth)):
+    """Long-poll para comandos pendientes del agente.
+
+    - Devuelve comandos 'pending' o 'leased' con lease vencido.
+    - El reparto es con lease y CAS.
+    - Timeout configurable (default 25s).
+    """
+    node_id = agent["node_id"]
+    deadline = time.time() + AGENT_POLL_TIMEOUT
+
+    while time.time() < deadline:
+        with db() as c:
+            # CAS: tomar un comando pending o con lease vencido
+            now = time.time()
+            lease_until = now + 60  # 60s de lease
+            result = c.execute(
+                """UPDATE agent_commands SET
+                   state='leased',
+                   lease_until=?,
+                   attempts=attempts+1,
+                   updated_at=datetime('now')
+                   WHERE id = (
+                       SELECT id FROM agent_commands
+                       WHERE node_id=? AND (state='pending' OR (state='leased' AND lease_until < ?))
+                       ORDER BY created_at
+                       LIMIT 1
+                   )
+                   RETURNING id, op, args_json""",
+                (lease_until, node_id, now)
+            )
+            row = result.fetchone()
+
+        if row:
+            return {
+                "command_id": row["id"],
+                "op": row["op"],
+                "args": json.loads(row["args_json"] or "{}")
+            }
+
+        await asyncio.sleep(1)
+
+    return {"command_id": None}  # Timeout sin comandos
+
+
+class AgentAckBody(BaseModel):
+    command_id: int
+    ok: bool
+    result: dict = {}
+
+
+@app.post("/agent/ack")
+def agent_ack(body: AgentAckBody, agent: dict = Depends(_agent_auth)):
+    """Ack de un comando completado.
+
+    - Idempotente: un ack repetido no cambia nada.
+    - Un ack de un comando de OTRO nodo da 403.
+    - Un ack de un comando vencido o reasignado se rechaza (fencing).
+    """
+    node_id = agent["node_id"]
+
+    with db() as c:
+        # Verificar que el comando pertenece a este nodo
+        row = c.execute(
+            "SELECT node_id, state, lease_until FROM agent_commands WHERE id=?",
+            (body.command_id,)
+        ).fetchone()
+
+        if not row:
+            raise HTTPException(404, "comando no existe")
+
+        if row["node_id"] != node_id:
+            raise HTTPException(403, "comando pertenece a otro nodo")
+
+        # Fencing: solo aceptar ack si el comando está leased y no fue reasignado
+        # Si ya está done/failed/cancelled, el ack es idempotente (no cambia nada)
+        if row["state"] in ("done", "failed", "cancelled"):
+            return {"ok": True, "note": "already processed"}
+
+        if row["state"] != "leased":
+            raise HTTPException(409, f"comando en estado inesperado: {row['state']}")
+
+        # Fencing: verificar que el lease no venció (un ack tardío se rechaza)
+        if row["lease_until"] and row["lease_until"] < time.time():
+            raise HTTPException(409, "lease expirado; comando pudo ser reasignado")
+
+        # Aplicar el ack
+        new_state = "done" if body.ok else "failed"
+        c.execute(
+            """UPDATE agent_commands SET
+               state=?,
+               result_json=?,
+               updated_at=datetime('now')
+               WHERE id=? AND state='leased'""",
+            (new_state, json.dumps(body.result), body.command_id)
+        )
+
+    return {"ok": True}
+
+
+# W5: Registrar AgentDriver en _PROVIDER_KINDS para que el scheduler lo considere
+from drivers.agent import AgentDriver
+_PROVIDER_KINDS["agent"] = AgentDriver
+
+
 async def _pve_existing_in_range(strict: bool = False, node_id: str = "pve-1") -> dict:
     """vmid(str)->kind ('lxc'/'qemu') para lo que existe en un nodo.
     W2.5: usa driver del nodo especificado (default pve-1 para compat)."""
@@ -3639,59 +4069,88 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
             except HTTPException:
                 pass
         else:
-            # W2.5: usar driver para crear LXC
+            # W5.1: dispatch por capacidad del driver
             drv = _driver_for_node(node["id"])
-            data = {
-                "ostemplate": body.image, "vmid": vmid, "hostname": name[:15],
-                "cores": body.cpu, "memory": body.ram_gb * 1024, "swap": 512,
-                "rootfs": f"local-lvm:{body.disk_gb}",
-                "net0": f"name=eth0,bridge={BRIDGE},ip={ip},gw={CLOUD_GW}",
-                "unprivileged": "1", "onboot": "1",
-            }
-            try:
-                await drv.create_lxc(data)
-            except drivers.DriverError as e:
-                raise HTTPException(e.status_code, e.detail)
-            try:
-                await drv.start(vmid, "lxc")
-            except drivers.DriverError:
-                pass
-            observed = "running"
-            for _ in range(18):
-                await asyncio.sleep(5)
+            if getattr(drv, "kind", "") == "agent":
+                # W5.1: provisioning para nodos agent — usa create_vm del driver
+                # W5.2: el runtime lee ssh_keys (lista): clave del cliente + clave de salto
+                # del gateway SSH (sin la de salto, gwssh no puede entrar a la VM).
+                keys = [k for k in (client.get("ssh_key") or "").splitlines() if k.strip()]
                 try:
-                    st = await drv.status(vmid, "lxc")
-                    cur = st or {}
-                    if cur.get("status") == "running":
-                        break
-                    observed = cur.get("status", observed)
+                    await _sshgw_local_setup(vmid, host_id)
+                    jp = f"/opt/sshgw/vm{vmid}.key.pub"
+                    if os.path.exists(jp):
+                        keys.append(open(jp).read().strip())
+                except Exception as e:  # noqa: BLE001
+                    log.warning(f"sshgw local setup vm {vmid} (agent): {e}")
+                spec = {
+                    "vmid": vmid,
+                    "name": name,
+                    "cpu": body.cpu,
+                    "ram_mb": body.ram_gb * 1024,
+                    "disk_gb": body.disk_gb,
+                    "ssh_keys": keys,
+                    "image": body.image,
+                    "ip": ip,
+                }
+                try:
+                    result = await drv.create_vm(spec)
+                    observed = result.get("status", "running")
+                except drivers.DriverError as e:
+                    raise HTTPException(e.status_code, e.detail)
+            else:
+                # W2.5: path Proxmox — usa create_lxc (byte-idéntico al código pre-W5.1)
+                data = {
+                    "ostemplate": body.image, "vmid": vmid, "hostname": name[:15],
+                    "cores": body.cpu, "memory": body.ram_gb * 1024, "swap": 512,
+                    "rootfs": f"local-lvm:{body.disk_gb}",
+                    "net0": f"name=eth0,bridge={BRIDGE},ip={ip},gw={CLOUD_GW}",
+                    "unprivileged": "1", "onboot": "1",
+                }
+                try:
+                    await drv.create_lxc(data)
+                except drivers.DriverError as e:
+                    raise HTTPException(e.status_code, e.detail)
+                try:
+                    await drv.start(vmid, "lxc")
                 except drivers.DriverError:
                     pass
-            if client["ssh_key"]:
+                observed = "running"
+                for _ in range(18):
+                    await asyncio.sleep(5)
+                    try:
+                        st = await drv.status(vmid, "lxc")
+                        cur = st or {}
+                        if cur.get("status") == "running":
+                            break
+                        observed = cur.get("status", observed)
+                    except drivers.DriverError:
+                        pass
+                if client["ssh_key"]:
+                    try:
+                        await inject_ssh(vmid, client["ssh_key"])
+                    except HTTPException:
+                        pass
+                # tmpfs: systemd monta /dev/shm (50%), /run (20%), /run/user/0 (10%)
+                # leyendo /proc/meminfo ANTES de que lxcfs sirva el valor del
+                # container → salen sized contra la RAM del HOST (63G en una VM
+                # de 2GB). Es solo techo visual (el cgroup memory.max corta la
+                # RAM al limite asignado) pero queda feo y confunde. Se inyecta
+                # tmpfs-limits.service (remonta /dev/shm a 50% de la RAM del
+                # container en cada boot) via el worker del host, igual que la
+                # key SSH (requiere el container corriendo). /run y /run/lock
+                # los monta PVE desde el host y no se pueden remontar desde el
+                # LXC unprivileged (write-protected).
                 try:
-                    await inject_ssh(vmid, client["ssh_key"])
+                    await inject_tmpfs_service(vmid)
+                except HTTPException:
+                    pass  # defensivo: sin esto solo /dev/shm queda host-sized
+                try:
+                    await sshgw_up(vmid, host_id, extra_keys=client["ssh_key"] or "")
+                    cf_set_ssh_host(host_id, sshgw_port(vmid))
+                    ssh_url = f"ssh {host_id}@{SSH_DOMAIN}"
                 except HTTPException:
                     pass
-            # tmpfs: systemd monta /dev/shm (50%), /run (20%), /run/user/0 (10%)
-            # leyendo /proc/meminfo ANTES de que lxcfs sirva el valor del
-            # container → salen sized contra la RAM del HOST (63G en una VM
-            # de 2GB). Es solo techo visual (el cgroup memory.max corta la
-            # RAM al limite asignado) pero queda feo y confunde. Se inyecta
-            # tmpfs-limits.service (remonta /dev/shm a 50% de la RAM del
-            # container en cada boot) via el worker del host, igual que la
-            # key SSH (requiere el container corriendo). /run y /run/lock
-            # los monta PVE desde el host y no se pueden remontar desde el
-            # LXC unprivileged (write-protected).
-            try:
-                await inject_tmpfs_service(vmid)
-            except HTTPException:
-                pass  # defensivo: sin esto solo /dev/shm queda host-sized
-            try:
-                await sshgw_up(vmid, host_id, extra_keys=client["ssh_key"] or "")
-                cf_set_ssh_host(host_id, sshgw_port(vmid))
-                ssh_url = f"ssh {host_id}@{SSH_DOMAIN}"
-            except HTTPException:
-                pass
         ok = (observed == "running")
         if not ok:
             # F-3: mismo rollback que una excepción (stop+delete en PVE, release
@@ -3858,15 +4317,19 @@ async def delete_vm(vmid: int, client: dict = Depends(current_client)):
             lifecycle.transition(c, client_id=client["id"], kind="vm", ref_id=str(vmid),
                                  event="delete_request", expected="provisioning")
         return {"vmid": vmid, "status": "deleting"}
-    # El kind del ledger puede estar mal (gpu_mapping NULL tras remapeo manual):
-    # _pve_ensure_gone detecta el kind real en PVE antes de tocar nada.
-    # destruir en PVE (detiene + destruye + verifica que desapareció).
-    # Si falla, NUNCA se marca 'deleted' en el ledger (evita huérfanos).
-    await _pve_ensure_gone(api, vmid)
+
+    # W5.1: usar el driver del nodo para destruir la VM
+    node_id = _row_node_id(r)
+    drv = _driver_for_node(node_id)
+    try:
+        await drv.ensure_gone(vmid, api)
+    except drivers.DriverError as e:
+        raise HTTPException(e.status_code, e.detail)
+
     # liberar la GPU si era una VM con GPU (borrar el mapping PCI)
     if is_qemu:
         # W4.2: usar el node_id del recurso
-        await _release_gpu(gmap, node_id=_row_node_id(r))
+        await _release_gpu(gmap, node_id=node_id)
     # bajar el gateway ssh de esta VM y borrar su hostname público
     try:
         sshgw_down(vmid, host_id)
@@ -3876,7 +4339,7 @@ async def delete_vm(vmid: int, client: dict = Depends(current_client)):
         pass
     with db() as c:
         # A-7: usar lifecycle con CAS; delete_request desde running/stopped -> deleting -> deleted
-        # Como ya hicimos el destroy en PVE, usamos delete_complete directo si está en deleting
+        # Como ya hicimos el destroy en el backend, usamos delete_complete directo si está en deleting
         # o force_delete si está en otro estado
         cur_row = c.execute("SELECT rowid AS rid, status FROM resources WHERE client_id=? AND ref_id=? AND kind='vm'"
                             " ORDER BY rowid DESC LIMIT 1",
@@ -3886,7 +4349,7 @@ async def delete_vm(vmid: int, client: dict = Depends(current_client)):
             lifecycle.transition(c, client_id=client["id"], kind="vm", ref_id=str(vmid),
                                  event="delete_complete", expected="deleting", rowid=drid)
         else:
-            # Forzar a deleted (ya destruimos en PVE)
+            # Forzar a deleted (ya destruimos en el backend)
             lifecycle.transition(c, client_id=client["id"], kind="vm", ref_id=str(vmid),
                                  event="force_delete", rowid=drid)
         # FIX red team 30/11: el estado de billing vive fuera de resources
@@ -4560,11 +5023,50 @@ async def ws_ssh(websocket: WebSocket, vmid: int):
 
 def vmIp_of(vmid: int) -> str:
     """IP actual de la VM segun la LAN del cliente dueño (subnet del cliente)."""
-    with db() as c:
-        r = c.execute("SELECT cl.subnet FROM resources r JOIN clients cl ON cl.id=r.client_id "
-                      "WHERE r.kind='vm' AND r.ref_id=? AND r.status NOT IN ('deleted','failed') LIMIT 1",
-                      (str(vmid),)).fetchone()
     return f"{VM_NET_PREFIX}.{vmid - VM_ID_BASE + 2}"
+
+
+def _ssh_target_for_vm(vmid: int) -> dict | None:
+    """W5.1: Destino SSH para una VM (host, port).
+
+    - Nodos agent: lee ssh_reach del último heartbeat (agent_inventory.ssh_reach_json)
+      y el puerto por VM que el agente asigna.
+    - Nodos PVE: IP derivada del vmid (10.20.1.{vmid-6098}), puerto 22.
+
+    El gateway SSH (sshgw-dispatch) usa esto para resolver el destino.
+    Returns: {"host": str, "port": int} o None si no se puede determinar.
+    """
+    with db() as c:
+        r = c.execute("""SELECT r.ref_id, r.node_id, n.kind
+                        FROM resources r
+                        JOIN nodes n ON n.id = r.node_id
+                        WHERE r.kind='vm' AND r.ref_id=? AND r.status NOT IN ('deleted','failed')
+                        LIMIT 1""", (str(vmid),)).fetchone()
+    if not r:
+        return None
+
+    node_id = r["node_id"]
+    node_kind = r["kind"]
+
+    if node_kind == "agent":
+        # Leer ssh_reach del heartbeat del agente
+        with db() as c:
+            inv = c.execute("SELECT ssh_reach_json FROM agent_inventory WHERE node_id=?",
+                           (node_id,)).fetchone()
+        if not inv or not inv["ssh_reach_json"]:
+            return None
+        ssh_reach = json.loads(inv["ssh_reach_json"] or "{}")
+        # ssh_reach tiene formato: {"default": {"host": ip, "port": p}, vmid: {"host": ip, "port": p}}
+        # o formato viejo: {"mode": "direct", "host": ip, "port": p}
+        # Primero buscar override por vmid, si no, usar default/legacy
+        vm_reach = ssh_reach.get(str(vmid)) or ssh_reach.get("default") or ssh_reach
+        # W5.3: revalidar al leer (filas previas a la validacion en el heartbeat)
+        return _valid_ssh_reach_entry(vm_reach)
+    else:
+        # PVE: IP derivada del vmid, puerto 22
+        ip = vmIp_of(vmid)
+        return {"host": ip, "port": 22}
+
 
 # ─── Quota propia ──────────────────────────────────────────────────────
 @app.get("/quota")

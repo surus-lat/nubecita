@@ -15,6 +15,7 @@ Quotas por cliente:
 """
 
 import os
+import sys
 import json
 import re
 import uuid
@@ -34,6 +35,9 @@ import httpx
 from fastapi import FastAPI, HTTPException, Depends, Header, WebSocket, WebSocketDisconnect, Request
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, StrictInt
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import scheduler  # placement de recursos (modulo puro, test_scheduler.py)
 
 # ─── Config ────────────────────────────────────────────────────────────
 DB = os.environ.get("CLOUDAPI_DB", "/opt/cloudapi/cloud.db")
@@ -487,6 +491,10 @@ def _migrate_nodes():
     cols = [r[1] for r in conn.execute("PRAGMA table_info(resources)").fetchall()]
     if "node_id" not in cols:
         conn.execute("ALTER TABLE resources ADD COLUMN node_id TEXT DEFAULT 'pve-1'")
+    ncols = [r[1] for r in conn.execute("PRAGMA table_info(nodes)").fetchall()]
+    if "labels_json" not in ncols:
+        # labels del scheduler: class=dedicated|shared, origin=local|federated
+        conn.execute("ALTER TABLE nodes ADD COLUMN labels_json TEXT NOT NULL DEFAULT '{}'")
     conn.execute("INSERT OR IGNORE INTO nodes (id, kind, endpoint) VALUES ('pve-1','pve',?)",
                  (PVE_HOST,))
     conn.commit()
@@ -966,19 +974,39 @@ def provider_of(node_id: str):
     return cls(row)
 
 
-async def _pick_node(need_gpu: bool = False) -> dict:
-    """Elige el nodo donde nace la VM: online, sin drain, provider operativo.
-    Hoy solo PVE; el desempate por menor RAM asignada llega con el segundo
-    nodo (S2/S6). Si algn dia hay varios, orden por id estable."""
+def _node_labels(row: dict) -> dict:
+    try:
+        v = json.loads(row.get("labels_json") or "{}")
+        return v if isinstance(v, dict) else {}
+    except (ValueError, TypeError):
+        return {}
+
+
+def _scheduler_candidates() -> list:
     with db() as c:
-        rows = [dict(r) for r in c.execute(
-            "SELECT * FROM nodes WHERE status='online' ORDER BY id")]
-    cands = [r for r in rows
-             if r["kind"] in _PROVIDER_KINDS
-             and getattr(_PROVIDER_KINDS[r["kind"]], "IMPLEMENTED", True)]
-    if not cands:
-        raise HTTPException(503, "no hay nodos operativos en el cloud")
-    return cands[0]
+        rows = [dict(r) for r in c.execute("SELECT * FROM nodes ORDER BY id")]
+    return [scheduler.Candidate(
+                node=r, assigned=_node_assigned(r["id"]),
+                implemented=(r["kind"] in _PROVIDER_KINDS
+                             and getattr(_PROVIDER_KINDS[r["kind"]], "IMPLEMENTED", True)),
+                labels=_node_labels(r))
+            for r in rows]
+
+
+async def _pick_node(cpu: int, ram_mb: int, disk_gb: int, need_gpu: bool = False,
+                     gpu_model: str = "", interruptible: bool = False) -> dict:
+    """Elige el MEJOR nodo para el pedido (scheduler.py): el usuario pide
+    recursos y nunca elige nodo. Filtros duros (online, provider operativo,
+    capacidad fisica, GPU, clase de nodo) + score (local > federado,
+    dedicado > compartido, no gastar GPUs en pedidos CPU-only, menor
+    ocupacion). 503 sin nodos operativos, 409 si ninguno tiene lugar.
+    Reemplaza al _pick_node(primer online) + _capacity_check separado."""
+    req = scheduler.Request(cpu=cpu, ram_mb=ram_mb, disk_gb=disk_gb, gpu=need_gpu,
+                            gpu_model=gpu_model or "", interruptible=interruptible)
+    try:
+        return scheduler.schedule(_scheduler_candidates(), req).node
+    except scheduler.NoNodeAvailable as e:
+        raise HTTPException(e.status_code, e.detail)
 
 
 def _node_assigned(node_id: str) -> dict:
@@ -2797,9 +2825,9 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
     if _user_credits(client["id"]) < est:
         raise HTTPException(402, f"créditos insuficientes para crear una VM que cuesta "
                                   f"~{est:.2f} cr/h (saldo {_user_credits(client['id']):.2f}). Pedí un top-up al admin.")
-    # Multi-nodo (S1): el scheduler elige el backend; hoy siempre pve-1.
-    node = await _pick_node(need_gpu=is_gpu)
-    _capacity_check(node, body.cpu, body.ram_gb * 1024, body.disk_gb)
+    # El scheduler elige el mejor nodo (el usuario solo pide recursos).
+    node = await _pick_node(body.cpu, body.ram_gb * 1024, body.disk_gb,
+                            need_gpu=is_gpu, gpu_model=body.gpu_model or "")
     vmid = host_id = name = ip = None
 
     # GPU: reservar AHORA (síncrono) para que el 409 se vea de inmediato.

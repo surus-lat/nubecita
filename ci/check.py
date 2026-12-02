@@ -24,7 +24,7 @@ def main():
     failures = []
 
     # 1) python compile
-    for rel in ("app.py", os.path.join("worker", "inject_worker.py")):
+    for rel in ("app.py", "scheduler.py", os.path.join("worker", "inject_worker.py")):
         path = os.path.join(wt, rel)
         if not os.path.exists(path):
             continue
@@ -67,6 +67,14 @@ def main():
             r = subprocess.run(["bash", "-n", p], capture_output=True, text=True)
             if r.returncode != 0:
                 failures.append(f"bash -n gateway/{fn}: {r.stderr.strip()[:300]}")
+
+    # 4) tests puros del scheduler (sin DB ni red): un placement roto manda
+    # VMs al nodo equivocado o rechaza pedidos validos.
+    ts = os.path.join(wt, "test_scheduler.py")
+    if os.path.exists(ts):
+        r = subprocess.run([sys.executable, ts], capture_output=True, text=True, cwd=wt)
+        if r.returncode != 0:
+            failures.append(f"test_scheduler.py: {(r.stdout + r.stderr).strip()[-300:]}")
 
     if failures:
         print("CI FAIL:")

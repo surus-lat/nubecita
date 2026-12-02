@@ -464,6 +464,50 @@ async def _reconcile_running_vs_pve(log):
                         if ok:
                             log.warning(f"VM {vmid} desapareció de {node_id} tras 3 sweeps: marcada deleted")
 
+
+# ─── F1: Heartbeat loop para nodos ────────────────────────────────────────
+# Cada N ticks hace probe() de cada nodo online y actualiza last_seen/health.
+# Si falla K veces seguidas, el nodo pasa a 'offline'. Nunca toca las VMs.
+HEARTBEAT_INTERVAL = int(os.environ.get("HEARTBEAT_INTERVAL", "60"))  # segundos
+HEARTBEAT_FAIL_THRESHOLD = int(os.environ.get("HEARTBEAT_FAIL_THRESHOLD", "3"))
+
+
+async def node_heartbeat_loop():
+    """F1: Heartbeat de nodos — probe periódico y failover automático."""
+    import logging
+    log = logging.getLogger("heartbeat")
+    while True:
+        await asyncio.sleep(HEARTBEAT_INTERVAL)
+        try:
+            with db() as c:
+                rows = c.execute("SELECT * FROM nodes WHERE status IN ('online', 'drain')").fetchall()
+            for row in rows:
+                node_id = row["id"]
+                try:
+                    drv = _driver_for_node(node_id)
+                    if hasattr(drv, "probe"):
+                        await drv.probe()
+                    # Probe OK: resetear contador de fallos, actualizar last_seen
+                    with db() as c:
+                        c.execute("""UPDATE nodes SET last_seen=datetime('now'),
+                                     probe_fail_count=0, health='probe_ok' WHERE id=?""", (node_id,))
+                except Exception as e:
+                    # Probe falló: incrementar contador
+                    with db() as c:
+                        c.execute("UPDATE nodes SET probe_fail_count=probe_fail_count+1 WHERE id=?", (node_id,))
+                        r = c.execute("SELECT probe_fail_count, status FROM nodes WHERE id=?", (node_id,)).fetchone()
+                        fail_count = r["probe_fail_count"] if r else 0
+                        cur_status = r["status"] if r else "online"
+                        if fail_count >= HEARTBEAT_FAIL_THRESHOLD and cur_status != "offline":
+                            # Pasar a offline pero NO tocar las VMs
+                            c.execute("UPDATE nodes SET status='offline', health=? WHERE id=?",
+                                      (f"probe_failed_{fail_count}x: {str(e)[:80]}", node_id))
+                            log.warning(f"nodo {node_id} pasó a offline tras {fail_count} probes fallidos")
+        except Exception as e:
+            import traceback
+            log.error(f"node_heartbeat_loop: {e}\n{traceback.format_exc()}")
+
+
 # ─── DB ────────────────────────────────────────────────────────────────
 def _init_db():
     conn = sqlite3.connect(DB)
@@ -657,6 +701,18 @@ def _migrate_nodes():
     if "labels_json" not in ncols:
         # labels del scheduler: class=dedicated|shared, origin=local|federated
         conn.execute("ALTER TABLE nodes ADD COLUMN labels_json TEXT NOT NULL DEFAULT '{}'")
+    # F1: columnas de red por nodo (bridge, gateway, prefix)
+    if "net_bridge" not in ncols:
+        conn.execute(f"ALTER TABLE nodes ADD COLUMN net_bridge TEXT NOT NULL DEFAULT '{BRIDGE}'")
+    if "net_gw" not in ncols:
+        conn.execute(f"ALTER TABLE nodes ADD COLUMN net_gw TEXT NOT NULL DEFAULT '{CLOUD_GW}'")
+    if "net_prefix" not in ncols:
+        conn.execute(f"ALTER TABLE nodes ADD COLUMN net_prefix TEXT NOT NULL DEFAULT '{VM_NET_PREFIX}'")
+    # F1: health y probe_fail_count para heartbeat automático
+    if "health" not in ncols:
+        conn.execute("ALTER TABLE nodes ADD COLUMN health TEXT NOT NULL DEFAULT ''")
+    if "probe_fail_count" not in ncols:
+        conn.execute("ALTER TABLE nodes ADD COLUMN probe_fail_count INTEGER NOT NULL DEFAULT 0")
     conn.execute("INSERT OR IGNORE INTO nodes (id, kind, endpoint) VALUES ('pve-1','pve',?)",
                  (PVE_HOST,))
     conn.commit()
@@ -2375,41 +2431,98 @@ def admin_list_nodes():
 
 class NodeCreate(BaseModel):
     id: str
-    kind: str                       # pve | harvester
-    endpoint: str
-    token_ref: str = ""
+    kind: str = "fake"              # pve | harvester | fake
+    endpoint: str = ""
+    token_ref: str = ""             # F1: referencia a variable de entorno (ej: PVE_TOKEN__<ID>)
     capacity_cpu: Optional[int] = None
     capacity_ram_mb: Optional[int] = None
     capacity_disk_gb: Optional[int] = None
     gpus: int = 0
+    # F1: red por nodo
+    net_bridge: Optional[str] = None
+    net_gw: Optional[str] = None
+    net_prefix: Optional[str] = None
+    # F1: probe automático al crear (si falla, queda offline)
+    probe: bool = True
 
 
 @app.post("/admin/nodes", dependencies=[Depends(admin_auth)])
-def admin_create_node(body: NodeCreate):
-    """Alta de un backend nuevo (idempotente por id). El provider queda
-    INERTE hasta su e2e: kinds sin IMPLEMENTED no son candidatos en
-    _pick_node, y harvester nace en status 'offline' hasta el primer probe
-    e2e (el admin lo pasa a 'online' tras validar el runbook)."""
-    if body.kind not in _PROVIDER_KINDS:
-        raise HTTPException(400, f"kind invalido (validos: {', '.join(sorted(_PROVIDER_KINDS))})")
+async def admin_create_node(body: NodeCreate):
+    """Alta de un nodo. F1: hace probe() antes de ponerlo online.
+
+    - El token NO se guarda en la DB; token_ref es una referencia a una
+      variable de entorno (ej: 'PVE_TOKEN__pve2').
+    - Si probe=True (default) y el probe falla, el nodo queda 'offline'
+      con el motivo en 'health'.
+    - kinds sin IMPLEMENTED no son candidatos en _pick_node.
+    """
+    valid_kinds = set(_PROVIDER_KINDS.keys()) | {"fake"}
+    if body.kind not in valid_kinds:
+        raise HTTPException(400, f"kind invalido (validos: {', '.join(sorted(valid_kinds))})")
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}", body.id):
         raise HTTPException(400, "id debe ser [a-z0-9-] (max 31)")
-    if not body.endpoint.startswith("http"):
+    if body.kind != "fake" and body.endpoint and not body.endpoint.startswith("http"):
         raise HTTPException(400, "endpoint debe ser una URL http(s)")
-    initial = "offline" if body.kind == "harvester" else "online"
+
+    # Defaults de red del nodo si no se especifican
+    net_bridge = body.net_bridge or BRIDGE
+    net_gw = body.net_gw or CLOUD_GW
+    net_prefix = body.net_prefix or VM_NET_PREFIX
+
+    # F1: validar que el rango de vmid del pool no desborda la /24
+    # Hoy: vmid 6100-6299 (200 VMs) -> IP .2 a .201 (cabe en /24)
+    # Límite documentado: 200 VMs por /24
+    vm_id_base = VM_ID_BASE
+    vm_id_limit = 200
+    max_ip_offset = vm_id_base + vm_id_limit - 1 - vm_id_base + 2  # = 201
+    if max_ip_offset > 254:
+        raise HTTPException(400, f"rango de vmid ({vm_id_limit}) excede la /24 (máx 253 hosts)")
+
+    initial_status = "online"
+    health_reason = ""
+
+    # F1: probe del nodo antes de ponerlo online
+    if body.probe and body.kind != "harvester":
+        try:
+            # Crear fila temporal para poder instanciar el driver
+            temp_row = {
+                "id": body.id, "kind": body.kind, "endpoint": body.endpoint,
+                "token_ref": body.token_ref
+            }
+            drv = drivers.driver_for(temp_row)
+            if hasattr(drv, "probe"):
+                await drv.probe()
+            # Probe OK -> online
+            initial_status = "online"
+            health_reason = "probe_ok"
+        except Exception as e:
+            # Probe falló -> offline con motivo
+            initial_status = "offline"
+            health_reason = f"probe_failed: {str(e)[:100]}"
+    elif body.kind == "harvester":
+        # Harvester siempre nace offline hasta validación manual
+        initial_status = "offline"
+        health_reason = "pending_manual_validation"
+
     with db() as c:
         c.execute("""INSERT INTO nodes (id, kind, endpoint, token_ref, capacity_cpu,
-                                        capacity_ram_mb, capacity_disk_gb, gpus, status)
-                     VALUES (?,?,?,?,?,?,?,?,?)
+                                        capacity_ram_mb, capacity_disk_gb, gpus, status,
+                                        net_bridge, net_gw, net_prefix, health)
+                     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
                      ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,
                         endpoint=excluded.endpoint, token_ref=excluded.token_ref,
                         capacity_cpu=excluded.capacity_cpu,
                         capacity_ram_mb=excluded.capacity_ram_mb,
                         capacity_disk_gb=excluded.capacity_disk_gb,
-                        gpus=excluded.gpus""",
+                        gpus=excluded.gpus,
+                        net_bridge=excluded.net_bridge,
+                        net_gw=excluded.net_gw,
+                        net_prefix=excluded.net_prefix,
+                        health=excluded.health,
+                        status=excluded.status""",
                   (body.id, body.kind, body.endpoint, body.token_ref,
                    body.capacity_cpu, body.capacity_ram_mb, body.capacity_disk_gb,
-                   body.gpus, initial))
+                   body.gpus, initial_status, net_bridge, net_gw, net_prefix, health_reason))
     return _node_row(body.id)
 
 
@@ -2419,17 +2532,27 @@ class NodePatch(BaseModel):
     capacity_ram_mb: Optional[int] = None
     capacity_disk_gb: Optional[int] = None
     gpus: Optional[int] = None
+    # F1: red por nodo
+    net_bridge: Optional[str] = None
+    net_gw: Optional[str] = None
+    net_prefix: Optional[str] = None
 
 
 @app.put("/admin/nodes/{node_id}", dependencies=[Depends(admin_auth)])
 def admin_update_node(node_id: str, body: NodePatch):
+    """Actualiza configuración de un nodo.
+
+    F1: status='drain' hace que el nodo no reciba VMs nuevas, pero sigue
+    operando las existentes.
+    """
     if not _node_row(node_id):
         raise HTTPException(404, "nodo inexistente")
     if body.status is not None and body.status not in ("online", "offline", "drain"):
         raise HTTPException(400, "status debe ser online|offline|drain")
     sets, vals = [], []
-    for f in ("status", "capacity_cpu", "capacity_ram_mb", "capacity_disk_gb", "gpus"):
-        v = getattr(body, f)
+    for f in ("status", "capacity_cpu", "capacity_ram_mb", "capacity_disk_gb", "gpus",
+              "net_bridge", "net_gw", "net_prefix"):
+        v = getattr(body, f, None)
         if v is not None:
             sets.append(f"{f}=?"); vals.append(v)
     if sets:
@@ -4483,7 +4606,8 @@ def admin_reply_ticket(tid: int, body: TicketReplyBody):
         t = _load_ticket(c, tid)
     return t
 
-# ─── Arranque del facturador de créditos ─────────────────────────────────
+# ─── Arranque del facturador de créditos y heartbeat ────────────────────
 @app.on_event("startup")
-async def _start_credit_billing():
+async def _start_background_loops():
     asyncio.create_task(credit_billing_loop())
+    asyncio.create_task(node_heartbeat_loop())

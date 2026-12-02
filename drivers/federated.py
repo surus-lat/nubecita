@@ -74,25 +74,27 @@ class FederatedDriver:
 
     async def _request(self, method: str, path: str, body: dict = None) -> dict:
         """Request HTTP firmado al par.
-        
+
         W7.1: Verifica la firma de la respuesta. Sin firma -> DriverError.
+        W7.2: Verifica que la firma incluya method/path/request_nonce (anti-replay).
         """
         import httpx
         fed = self._get_federation()
-        
+
         body_bytes = json.dumps(body).encode() if body else b""
         headers = fed.sign_request(method, path, body_bytes)
+        request_nonce = headers["X-Fed-Nonce"]  # Guardar para verificar respuesta
         headers["Content-Type"] = "application/json"
-        
+
         peer = self._get_peer_row()
         if not peer:
             raise DriverError(500, f"peer {self._peer_id} no encontrado")
-        
+
         url = f"{peer['endpoint']}{path}"
-        
+
         # W7.1: verificar TLS salvo en tests
         verify = not fed.FED_ALLOW_HTTP_FOR_TESTS
-        
+
         async with httpx.AsyncClient(verify=verify, timeout=self.REQUEST_TIMEOUT) as client:
             try:
                 if method == "GET":
@@ -107,25 +109,33 @@ class FederatedDriver:
                 raise DriverError(503, f"par inalcanzable: {e}")
             except httpx.TimeoutException:
                 raise DriverError(504, "timeout conectando al par")
-        
+
         if r.status_code >= 400:
             raise DriverError(r.status_code, f"par respondió {r.status_code}: {r.text[:200]}")
-        
+
         # W7.1: verificar firma de la respuesta (OBLIGATORIO)
         resp_sig = r.headers.get("X-Fed-Signature")
         resp_date = r.headers.get("X-Fed-Date", "")
         resp_nonce = r.headers.get("X-Fed-Nonce", "")
-        
+
         if not resp_sig:
             raise DriverError(401, "respuesta del par sin firma")
-        
-        # Verificar la firma
+
+        # W7.2: Verificar la firma con method/path/request_nonce (anti-replay)
         body_hash = hashlib.sha256(r.content).hexdigest()
-        msg = f"response\n{resp_date}\n{resp_nonce}\n{body_hash}".encode()
-        
+        msg = f"response\n{method}\n{path}\n{request_nonce}\n{resp_date}\n{resp_nonce}\n{body_hash}".encode()
+
+        # Verificar skew
+        try:
+            resp_ts = int(resp_date)
+            if abs(time.time() - resp_ts) > fed.FED_MAX_SKEW_SECONDS:
+                raise DriverError(401, f"respuesta con skew excesivo ({abs(time.time() - resp_ts)}s > {fed.FED_MAX_SKEW_SECONDS}s)")
+        except ValueError:
+            raise DriverError(401, "respuesta con fecha inválida")
+
         if not fed.verify_signature(peer["public_key"], msg, resp_sig):
             raise DriverError(401, "firma de respuesta del par inválida")
-        
+
         try:
             return r.json()
         except Exception:

@@ -1275,3 +1275,139 @@ arranque). El consumer no puede bloquear su request indefinidamente.
 - **Settlement real:** solo se verifica que el ledger tiene asientos confirmados
 - **GPU en federación:** fuera del alcance
 - **Transit (delegación a un tercer par):** prohibido en v1
+
+
+## W7.2: Cierre de cold review W7 (federación con par hostil)
+
+**Fecha:** 2026-12-02
+**Branch:** feat/scheduler
+
+### Resumen
+
+W7.2 cierra los hallazgos de la cold review W7 (w7-review.md):
+- #2.1 (HIGH): Consumer valida UsageReports contra uso esperado
+- #1 (MEDIUM): Response replay bloqueado con binding al request_nonce
+- #3.1 (MEDIUM): Tope de deuda incluye delegaciones vivas + BEGIN IMMEDIATE
+- #6.1 (MEDIUM): VMs huérfanas se limpian cuando el par vuelve
+- Varios (LOW): ssh_keys sanitizadas, ssh_reach validado al guardar, re-peering
+
+### Qué se cambió
+
+#### 1. Validación de UsageReports (Item 1 - HIGH)
+
+- El consumer calcula créditos esperados: `periodo_horas × vm_hourly_cost × credit_rate`
+- Si `credits > esperado × (1 + FED_USAGE_TOLERANCE)`: status='disputed', sin contra-firma, 409
+- El balance ahora incluye `disputed_credits` separado (no suma a confirmed)
+- También se rechaza:
+  - Período futuro (> now + 60s)
+  - Período solapado con asientos existentes
+  - cpu/ram que no coinciden con la delegación
+
+#### 2. Response Replay Protection (Item 2 - MEDIUM)
+
+- `sign_response` ahora firma: `"response\n{method}\n{path}\n{request_nonce}\n{date}\n{nonce}\n{bodyhash}"`
+- El consumer verifica que el request_nonce sea el que mandó
+- Verifica skew (`FED_MAX_SKEW_SECONDS`)
+- Verifica path y método
+- `/fed/v1/advertisement` también usa este formato
+
+#### 3. Tope de deuda en ráfaga (Item 3 - MEDIUM)
+
+- El chequeo de deuda está DENTRO de la transacción BEGIN IMMEDIATE
+- La deuda incluye:
+  - `ledger_debt`: créditos confirmados + pendientes del ledger
+  - `live_cost`: estimación de delegaciones vivas (1 hora de costo cada una)
+  - `estimated_cost`: costo estimado de la nueva delegación
+
+#### 4. VM huérfana cuando el par vuelve (Item 4 - MEDIUM)
+
+- Consumer: al marcar `failed` por par muerto, deja la delegación en `orphaned_pending_delete`
+- Cuando el par vuelve (heartbeat federado), envía delete y marca `deleted`
+- Provider: si una delegación no recibe consultas por `FED_DELEGATION_LEASE_SECONDS`, la borra
+
+#### 5. Sanitización de ssh_keys (Item 5a - LOW)
+
+- `_sanitize_ssh_keys` valida cada línea:
+  - Solo acepta `ssh-ed25519|ssh-rsa|ecdsa-sha2-*` seguido de base64 y comentario
+  - Rechaza opciones (command=, environment=, from=, etc.)
+  - Rechaza saltos de línea dentro de la clave
+- Las claves inválidas se descartan con log
+
+#### 6. Validación de ssh_reach al guardar (Item 5b - LOW)
+
+- Se llama `_valid_ssh_reach_entry` antes de guardar en `fed_delegations.ssh_reach_json`
+- Ya existía validación al leer; ahora también al escribir
+
+#### 7. Rotación de clave de instancia (Item 5c - LOW)
+
+- PATCH `/admin/federation/peers/{id}` acepta `public_key`
+- Procedimiento documentado: borrar clave, reiniciar, re-registrar con PATCH
+
+### Decisiones de diseño
+
+#### 1. Tolerancia de créditos configurable
+
+**Decisión:** `FED_USAGE_TOLERANCE` (default 5%) permite pequeñas diferencias por redondeo/timing.
+
+**Justificación:** El provider y consumer pueden tener relojes ligeramente desincronizados.
+Un 5% de margen absorbe diferencias de segundos sin permitir fraude significativo.
+
+#### 2. Status 'disputed' vs rechazo
+
+**Decisión:** Un asiento disputado se GUARDA (sin contra-firma) en vez de rechazarse sin rastro.
+
+**Justificación:** Permite auditoría posterior. El admin puede ver los asientos disputados
+y decidir si amerita investigación o re-negociación con el par.
+
+#### 3. Limpieza de huérfanos asíncrona
+
+**Decisión:** La limpieza de delegaciones `orphaned_pending_delete` corre en el heartbeat tick,
+no bloqueando el marcado como failed.
+
+**Justificación:** Marcar la VM como failed debe ser rápido para notificar al cliente.
+El cleanup puede esperar al siguiente heartbeat.
+
+### Status falso del provider (Item 5e - OUT OF SCOPE)
+
+**Decisión:** El provider puede declarar status falso (ej: "running" cuando está "paused").
+
+**Justificación:** El provider ve y controla las VMs que corren en su hardware. La mitigación
+es el tope de deuda + la disputa del punto 1 + el acta mensual. No hay forma técnica de
+verificar el estado real sin acceso al hardware.
+
+**Documentado como límite de confianza en federacion.md.**
+
+### Tests
+
+Ver `test_w72.py` - 9 tests:
+- TestInflatedCredits: credits ×20 → disputed
+- TestResponseReplay: respuesta reinyectada → rechazada
+- TestDebtBurst: 6 requests paralelos con tope para 2 → exactamente 2
+- TestOrphanedVM: kill B, A marca failed, levantar B → cleanup
+- TestSSHKeysSanitization: claves con opciones → descartadas
+- TestKeyRotation: rotar clave, PATCH → funciona
+- TestPeerRoleMutant: role=provider no puede crear delegación
+- TestShareEnabledMutant: share_enabled=false → 409
+- TestMaxCpuMutant: cpu > max_cpu → 409
+
+Evidencia de rojo en `docs/hardening/w7.2-red.txt`.
+
+### Mutation testing (`scripts/mutants_w7.sh`)
+
+9 mutantes adicionales para W7.2, todos MATADOS:
+1. sin chequeo credits vs esperado
+2. respuesta sin binding al request_nonce
+3. deuda sin delegaciones vivas
+4. sin BEGIN IMMEDIATE (verificado por test de ráfaga)
+5. sin limpieza al volver el par
+6. ssh_keys sin sanitizar
+7. role sin validar
+8. share_enabled sin validar
+9. max_cpu sin validar
+
+### Qué queda NO verificado en real
+
+- **Timing real del lease:** el test usa valores pequeños (segundos)
+- **Disputa real:** solo se verifica que el status queda 'disputed'
+- **Settlement con acta:** solo se genera el JSON
+- **Provider-side lease expiration:** requiere esperar FED_DELEGATION_LEASE_SECONDS

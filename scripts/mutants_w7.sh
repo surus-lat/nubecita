@@ -169,3 +169,94 @@ mutant_w71 "tope deuda sin costo estimado" \
     'if balance["total_credits"] >= peer_row["max_debt_credits"]:'
 
 echo "=== Fin mutantes W7.1 ==="
+
+# ═══════════════════════════════════════════════════════════════════════════
+# W7.2: Mutantes adicionales para cierre de cold review
+# ═══════════════════════════════════════════════════════════════════════════
+
+run_test_w72() {
+    local name="$1"
+    CLOUDAPI_DB=/tmp/mut-$$.db FED_INSTANCE_KEY_FILE=/tmp/mut-$$.key FED_ALLOW_HTTP_FOR_TESTS=1 \
+        timeout 180 $PYTHON -m pytest test_w72.py -x -q 2>/dev/null
+    return $?
+}
+
+mutant_w72() {
+    local name="$1"
+    local file="$2"
+    local orig="$3"
+    local mut="$4"
+
+    echo -n "$name: "
+
+    # Apply mutation
+    sed -i "s|$orig|$mut|g" "$file"
+
+    # Run tests
+    if run_test_w72 "$name"; then
+        echo "SOBREVIVE (BAD)"
+        # Revert
+        sed -i "s|$mut|$orig|g" "$file"
+        return 1
+    else
+        echo "MATADO"
+        # Revert
+        sed -i "s|$mut|$orig|g" "$file"
+        return 0
+    fi
+}
+
+echo "=== Mutantes W7.2 ==="
+
+# W7.2-1: sin chequeo de credits vs esperado
+mutant_w72 "sin chequeo credits vs esperado" \
+    "app.py" \
+    'if body.credits > max_allowed:' \
+    'if False and body.credits > max_allowed:'
+
+# W7.2-2: respuesta sin binding al request_nonce (formato viejo)
+mutant_w72 "respuesta sin binding al request_nonce" \
+    "federation.py" \
+    'msg = f"response\\n{method}\\n{path}\\n{request_nonce}\\n{date}\\n{nonce}\\n{body_hash}".encode()' \
+    'msg = f"response\\n{date}\\n{nonce}\\n{body_hash}".encode()'
+
+# W7.2-3: deuda sin delegaciones vivas
+mutant_w72 "deuda sin delegaciones vivas" \
+    "app.py" \
+    'total_debt = ledger_debt + live_cost + estimated_cost' \
+    'total_debt = ledger_debt + estimated_cost'
+
+# W7.2-4: sin BEGIN IMMEDIATE en la delegación (ya está, solo verificar que se usa)
+# Este mutante se verifica por el test de ráfaga
+
+# W7.2-5: sin limpieza al volver el par
+mutant_w72 "sin limpieza al volver par" \
+    "app.py" \
+    "await _cleanup_orphaned_delegations(log)" \
+    "pass  # skip cleanup"
+
+# W7.2-6: ssh_keys sin sanitizar
+mutant_w72 "ssh_keys sin sanitizar" \
+    "app.py" \
+    '"ssh_keys": _sanitize_ssh_keys(body.ssh_keys),' \
+    '"ssh_keys": body.ssh_keys,'
+
+# W7.2-7: role sin validar (provider puede crear delegación)
+mutant_w72 "role sin validar" \
+    "app.py" \
+    'if peer_row\["role"\] not in ("consumer", "both"):' \
+    'if False and peer_row["role"] not in ("consumer", "both"):'
+
+# W7.2-8: share_enabled sin validar
+mutant_w72 "share_enabled sin validar" \
+    "app.py" \
+    'if not peer_row\["share_enabled"\]:' \
+    'if False and not peer_row["share_enabled"]:'
+
+# W7.2-9: max_cpu sin validar
+mutant_w72 "max_cpu sin validar" \
+    "app.py" \
+    'if peer_row\["max_cpu"\] and body.cpu > peer_row\["max_cpu"\]:' \
+    'if False and peer_row["max_cpu"] and body.cpu > peer_row["max_cpu"]:'
+
+echo "=== Fin mutantes W7.2 ==="

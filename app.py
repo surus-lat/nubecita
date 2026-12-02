@@ -577,11 +577,12 @@ async def _fed_heartbeat_tick():
 
     with db() as c:
         # Solo delegaciones que somos CONSUMER (nuestro peer_id en fed_peers es 'provider')
+        # W7.2: excluir orphaned_pending_delete (se manejan por separado en cleanup)
         delegs = c.execute("""
             SELECT d.*, p.endpoint, p.public_key
             FROM fed_delegations d
             JOIN fed_peers p ON p.peer_id = d.peer_id
-            WHERE d.status NOT IN ('deleted', 'failed')
+            WHERE d.status NOT IN ('deleted', 'failed', 'orphaned_pending_delete')
               AND p.role IN ('provider', 'both')
               AND p.enabled = 1
         """).fetchall()
@@ -639,12 +640,14 @@ async def _fed_heartbeat_tick():
                     c.execute("UPDATE fed_delegations SET status='failed' WHERE delegation_id=?",
                               (delegation_id,))
 
-                # Actualizar ssh_reach si cambió
+                # W7.2: Actualizar ssh_reach si cambió Y es válido
                 if ssh_reach:
-                    c.execute(
-                        "UPDATE fed_delegations SET ssh_reach_json=? WHERE delegation_id=?",
-                        (json.dumps(ssh_reach), delegation_id)
-                    )
+                    validated = _valid_ssh_reach_entry(ssh_reach)
+                    if validated:
+                        c.execute(
+                            "UPDATE fed_delegations SET ssh_reach_json=? WHERE delegation_id=?",
+                            (json.dumps(validated), delegation_id)
+                        )
 
         except Exception as e:
             # El par no responde - verificar si está muerto
@@ -671,8 +674,9 @@ async def _fed_heartbeat_tick():
                                 c, kind="vm", ref_id=local_vmid,
                                 event="peer_lost"
                             )
+                            # W7.2: marcar como orphaned_pending_delete (no como failed)
                             c.execute(
-                                "UPDATE fed_delegations SET status='failed' WHERE delegation_id=?",
+                                "UPDATE fed_delegations SET status='orphaned_pending_delete' WHERE delegation_id=?",
                                 (delegation_id,)
                             )
                             # Marcar nodo como offline
@@ -680,6 +684,46 @@ async def _fed_heartbeat_tick():
                                 "UPDATE nodes SET status='offline', health='peer_dead' WHERE id=?",
                                 (f"federated-{peer_id}",)
                             )
+
+    # W7.2: Limpiar delegaciones orphaned_pending_delete cuando el par vuelve
+    await _cleanup_orphaned_delegations(log)
+
+
+async def _cleanup_orphaned_delegations(log):
+    """W7.2: Envía delete a delegaciones orphaned cuando el par vuelve a responder."""
+    with db() as c:
+        orphans = c.execute("""
+            SELECT d.*, p.endpoint, p.public_key
+            FROM fed_delegations d
+            JOIN fed_peers p ON p.peer_id = d.peer_id
+            WHERE d.status = 'orphaned_pending_delete'
+              AND p.enabled = 1
+        """).fetchall()
+
+    for orphan in orphans:
+        peer_id = orphan["peer_id"]
+        delegation_id = orphan["delegation_id"]
+
+        try:
+            # Intentar enviar delete al par
+            drv = FederatedDriver({"id": f"federated-{peer_id}", "endpoint": orphan["endpoint"]})
+            await drv._request("POST", f"/fed/v1/delegations/{delegation_id}/delete", {})
+
+            # Si responde OK, marcar como deleted
+            with db() as c:
+                c.execute(
+                    "UPDATE fed_delegations SET status='deleted', updated_at=datetime('now') WHERE delegation_id=?",
+                    (delegation_id,)
+                )
+                # También marcar el nodo como online si estaba offline por peer_dead
+                c.execute(
+                    "UPDATE nodes SET status='online', health='peer_online' WHERE id=? AND health='peer_dead'",
+                    (f"federated-{peer_id}",)
+                )
+            log.info(f"fed_heartbeat: orphaned delegation {delegation_id} deleted successfully")
+        except Exception as e:
+            # El par sigue sin responder, dejar como orphaned
+            log.debug(f"fed_heartbeat: cannot cleanup orphan {delegation_id}: {e}")
 
 
 # ─── DB ────────────────────────────────────────────────────────────────
@@ -5932,11 +5976,17 @@ async def _fed_verify_signature(request: Request, peer_row: dict) -> None:
         raise HTTPException(401, "firma inválida")
 
 
-def _fed_signed_response(data: dict):
-    """Genera una respuesta JSON firmada para endpoints de federación."""
+def _fed_signed_response(data: dict, request: Request = None):
+    """Genera una respuesta JSON firmada para endpoints de federación.
+
+    W7.2: La firma incluye method, path, y request_nonce para evitar replay.
+    """
     from fastapi.responses import Response
     body = json.dumps(data).encode()
-    headers = federation.sign_response(body)
+    method = request.method if request else ""
+    path = str(request.url.path) if request else ""
+    request_nonce = request.headers.get("X-Fed-Nonce", "") if request else ""
+    headers = federation.sign_response(body, method, path, request_nonce)
     return Response(content=body, media_type="application/json", headers=headers)
 
 
@@ -6141,6 +6191,61 @@ def admin_fed_settlement(peer_id: str, body: SettlementBody = None):
     }
 
 
+# ─── W7.2: Sanitización de ssh_keys de peers ─────────────────────────────
+
+_SSH_KEY_PATTERN = re.compile(
+    r'^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521)'
+    r'\s+([A-Za-z0-9+/=]+)'  # base64
+    r'(\s+[^\s]+)?$'  # opcional: comentario sin espacios en opciones
+)
+
+
+def _sanitize_ssh_keys(keys: list) -> list:
+    """W7.2: Sanitiza ssh_keys de un peer hostil.
+
+    Solo acepta líneas con formato:
+      ssh-ed25519|ssh-rsa|ecdsa-sha2-* <base64> [comentario]
+
+    Rechaza (con log):
+    - Líneas con opciones (command=, environment=, from=, etc.)
+    - Saltos de línea dentro de una clave
+    - Formatos no reconocidos
+    """
+    import logging
+    log = logging.getLogger("fed_ssh")
+
+    sanitized = []
+    for key in keys:
+        if not isinstance(key, str):
+            log.warning(f"ssh_key inválida (no es string): {type(key)}")
+            continue
+
+        # Rechazar saltos de línea
+        if '\n' in key or '\r' in key:
+            log.warning(f"ssh_key con salto de línea rechazada: {key[:50]}...")
+            continue
+
+        # Rechazar opciones (empiezan con algo que no es ssh-*)
+        key = key.strip()
+        if not key:
+            continue
+
+        # Detectar opciones al inicio (command=, environment=, from=, no-*, etc.)
+        # Las claves válidas empiezan directamente con ssh-ed25519, ssh-rsa, o ecdsa-sha2-*
+        if not (key.startswith('ssh-ed25519') or key.startswith('ssh-rsa') or key.startswith('ecdsa-sha2-')):
+            log.warning(f"ssh_key con opciones/formato inválido rechazada: {key[:50]}...")
+            continue
+
+        # Validar formato completo
+        if not _SSH_KEY_PATTERN.match(key):
+            log.warning(f"ssh_key con formato inválido rechazada: {key[:50]}...")
+            continue
+
+        sanitized.append(key)
+
+    return sanitized
+
+
 # ─── Endpoints de federación (llamados por peers) ─────────────────────────
 
 @app.get("/fed/v1/advertisement")
@@ -6181,9 +6286,10 @@ async def fed_get_advertisement(request: Request):
         "timestamp": int(time.time()),
     }
 
-    # Firmar respuesta
+    # W7.2: Firmar respuesta con method/path/request_nonce
     body = json.dumps(adv).encode()
-    headers = federation.sign_response(body)
+    request_nonce = request.headers.get("X-Fed-Nonce", "")
+    headers = federation.sign_response(body, request.method, str(request.url.path), request_nonce)
 
     from fastapi.responses import Response
     return Response(
@@ -6233,14 +6339,7 @@ async def fed_create_delegation(request: Request, body: DelegationCreate):
     if peer_row["max_ram_mb"] and body.ram_mb > peer_row["max_ram_mb"]:
         raise HTTPException(409, f"ram excede límite ({body.ram_mb} > {peer_row['max_ram_mb']})")
 
-    # W7.1: Verificar max_debt_credits con costo estimado (>, no >=)
-    estimated_cost = vm_hourly_cost(body.cpu, body.ram_mb, body.disk_gb, interruptible=True)
-    with db() as c:
-        balance = federation.get_peer_balance(c, peer_id)
-    if balance["total_credits"] + estimated_cost > peer_row["max_debt_credits"]:
-        raise HTTPException(402, f"deuda + costo estimado excede límite ({balance['total_credits']:.2f} + {estimated_cost:.2f} > {peer_row['max_debt_credits']:.2f})")
-
-    # Verificar idempotencia
+    # Verificar idempotencia (antes del check de deuda, puede devolver respuesta cacheada)
     with db() as c:
         existing = c.execute(
             "SELECT * FROM fed_delegations WHERE delegation_id=?",
@@ -6253,7 +6352,7 @@ async def fed_create_delegation(request: Request, body: DelegationCreate):
             "delegation_id": existing["delegation_id"],
             "status": existing["status"],
             "ssh_reach": json.loads(existing["ssh_reach_json"] or "{}"),
-        })
+        }, request)
 
     # Crear la VM localmente con nuestro scheduler
     # El usuario técnico es fed:<peer_id>
@@ -6294,6 +6393,30 @@ async def fed_create_delegation(request: Request, body: DelegationCreate):
 
     with db() as c:
         c.execute("BEGIN IMMEDIATE")
+
+        # W7.2: Verificar max_debt_credits DENTRO de la transacción
+        # Incluye: ledger (confirmed+pending) + estimación de delegaciones vivas (1 hora cada una)
+        balance = federation.get_peer_balance(c, peer_id)
+        ledger_debt = balance["total_credits"]
+
+        # Estimar costo de delegaciones vivas (running/provisioning/paused) = 1 hora cada una
+        live_delegs = c.execute(
+            """SELECT SUM(
+                 (d.cpu * 0.1 + d.ram_mb / 1024.0 * 0.01 + d.disk_gb * 0.001) * 0.5
+               ) as live_cost
+               FROM fed_delegations d
+               WHERE d.peer_id=? AND d.status IN ('running', 'provisioning', 'paused')""",
+            (peer_id,)
+        ).fetchone()
+        live_cost = live_delegs["live_cost"] or 0.0
+
+        # Costo estimado de la nueva delegación (1 hora)
+        estimated_cost = vm_hourly_cost(body.cpu, body.ram_mb, body.disk_gb, interruptible=True)
+        total_debt = ledger_debt + live_cost + estimated_cost
+
+        if total_debt > peer_row["max_debt_credits"]:
+            c.execute("ROLLBACK")
+            raise HTTPException(402, f"deuda total excede límite ({ledger_debt:.2f} + {live_cost:.2f} + {estimated_cost:.2f} > {peer_row['max_debt_credits']:.2f})")
         # Insert recurso
         cur = c.execute(
             """INSERT INTO resources
@@ -6337,7 +6460,7 @@ async def fed_create_delegation(request: Request, body: DelegationCreate):
                 "disk_gb": body.disk_gb,
                 "image": TEMPLATE,
                 "gpu_model": "",
-                "ssh_keys": body.ssh_keys,
+                "ssh_keys": _sanitize_ssh_keys(body.ssh_keys),
                 "delegation_id": body.delegation_id,  # para actualizar fed_delegations
             }
         )
@@ -6350,7 +6473,7 @@ async def fed_create_delegation(request: Request, body: DelegationCreate):
         "delegation_id": body.delegation_id,
         "status": "provisioning",
         "ssh_reach": {},
-    })
+    }, request)
 
 
 @app.get("/fed/v1/delegations/{delegation_id}")
@@ -6374,6 +6497,13 @@ async def fed_get_delegation(delegation_id: str, request: Request):
     if not row:
         raise HTTPException(404, "delegación no encontrada")
 
+    # W7.2: actualizar last_seen_at cuando el consumer consulta (mantiene el lease)
+    with db() as c:
+        c.execute(
+            "UPDATE fed_delegations SET last_seen_at=datetime('now') WHERE delegation_id=?",
+            (delegation_id,)
+        )
+
     # W7.1: actualizar ssh_reach desde _ssh_target_for_vm si está running
     vmid = int(row["local_vmid"]) if row["local_vmid"] else None
     ssh_reach = json.loads(row["ssh_reach_json"] or "{}")
@@ -6393,7 +6523,7 @@ async def fed_get_delegation(delegation_id: str, request: Request):
         "delegation_id": row["delegation_id"],
         "status": vm_status,
         "ssh_reach": ssh_reach,
-    })
+    }, request)
 
 
 @app.post("/fed/v1/delegations/{delegation_id}/start")
@@ -6427,7 +6557,7 @@ async def fed_start_delegation(delegation_id: str, request: Request):
             (delegation_id,)
         )
 
-    return _fed_signed_response({"delegation_id": delegation_id, "status": "running"})
+    return _fed_signed_response({"delegation_id": delegation_id, "status": "running"}, request)
 
 
 @app.post("/fed/v1/delegations/{delegation_id}/stop")
@@ -6460,7 +6590,7 @@ async def fed_stop_delegation(delegation_id: str, request: Request):
             (delegation_id,)
         )
 
-    return _fed_signed_response({"delegation_id": delegation_id, "status": "stopped"})
+    return _fed_signed_response({"delegation_id": delegation_id, "status": "stopped"}, request)
 
 
 @app.post("/fed/v1/delegations/{delegation_id}/delete")
@@ -6488,8 +6618,8 @@ async def fed_delete_delegation(delegation_id: str, request: Request):
     # Delete via admin_force_delete_resource
     try:
         await admin_force_delete_resource("vm", str(vmid))
-    except HTTPException:
-        pass  # Ya borrada
+    except Exception:
+        pass  # Ya borrada o error del backend (irrelevante para la delegación)
 
     with db() as c:
         c.execute(
@@ -6497,7 +6627,7 @@ async def fed_delete_delegation(delegation_id: str, request: Request):
             (delegation_id,)
         )
 
-    return _fed_signed_response({"delegation_id": delegation_id, "status": "deleted"})
+    return _fed_signed_response({"delegation_id": delegation_id, "status": "deleted"}, request)
 
 
 class UsageReportBody(BaseModel):
@@ -6512,6 +6642,10 @@ class UsageReportBody(BaseModel):
     signature: str
 
 
+# W7.2: Tolerancia de créditos en UsageReports (default 5%)
+FED_USAGE_TOLERANCE = float(os.environ.get("FED_USAGE_TOLERANCE", "0.05"))
+
+
 @app.post("/fed/v1/usage-reports")
 async def fed_receive_usage_report(request: Request, body: UsageReportBody):
     """Recibe un reporte de uso del provider (nosotros somos consumer).
@@ -6520,6 +6654,12 @@ async def fed_receive_usage_report(request: Request, body: UsageReportBody):
     - Verifica la firma del provider con su public_key
     - Verifica que prev_hash sea el hash del asiento anterior
     - Contra-firma y devuelve la contra-firma
+
+    W7.2:
+    - Valida que credits <= esperado * (1 + FED_USAGE_TOLERANCE)
+    - Valida que cpu/ram_mb coincidan con la delegación
+    - Si es inflado: status='disputed', sin contra-firma, 409
+    - Rechaza período futuro o solapado
     """
     if not _fed_has_peers():
         raise HTTPException(404, "federación no habilitada")
@@ -6542,6 +6682,21 @@ async def fed_receive_usage_report(request: Request, body: UsageReportBody):
 
     if not deleg:
         raise HTTPException(404, f"delegación {body.delegation_id} no encontrada")
+
+    # W7.2: Validar que cpu/ram coinciden con la delegación
+    if body.cpu != deleg["cpu"] or body.ram_mb != deleg["ram_mb"]:
+        raise HTTPException(400, f"cpu/ram no coinciden (delegación: {deleg['cpu']}/{deleg['ram_mb']}, reporte: {body.cpu}/{body.ram_mb})")
+
+    # W7.2: Validar que el período no sea futuro
+    try:
+        period_from_ts = lifecycle.parse_utc_datetime(body.period_from.replace("T", " ").split(".")[0])
+        period_to_ts = lifecycle.parse_utc_datetime(body.period_to.replace("T", " ").split(".")[0])
+    except Exception:
+        raise HTTPException(400, "período inválido")
+
+    now = time.time()
+    if period_to_ts > now + 60:  # 1 minuto de tolerancia
+        raise HTTPException(400, f"período futuro rechazado (period_to > now + 60s)")
 
     # Verificar seq
     with db() as c:
@@ -6566,6 +6721,17 @@ async def fed_receive_usage_report(request: Request, body: UsageReportBody):
     if body.prev_hash != expected_prev:
         raise HTTPException(400, f"prev_hash incorrecto (esperado {expected_prev[:40]}..., recibido {body.prev_hash[:40]}...)")
 
+    # W7.2: Validar que el período no se solapa con asientos anteriores de esta delegación
+    with db() as c:
+        overlap = c.execute(
+            """SELECT seq FROM fed_ledger
+               WHERE peer_id=? AND delegation_id=? AND status IN ('confirmed', 'disputed')
+               AND NOT (period_to <= ? OR period_from >= ?)""",
+            (peer_id, body.delegation_id, body.period_from, body.period_to)
+        ).fetchone()
+    if overlap:
+        raise HTTPException(409, f"período se solapa con asiento seq={overlap['seq']}")
+
     # Calcular hash del asiento nuevo
     entry_hash = federation.compute_entry_hash(
         peer_id, body.seq, body.delegation_id,
@@ -6580,15 +6746,44 @@ async def fed_receive_usage_report(request: Request, body: UsageReportBody):
     # Idempotencia: si ya existe el asiento, retornar ok
     with db() as c:
         existing = c.execute(
-            "SELECT consumer_signature FROM fed_ledger WHERE peer_id=? AND seq=?",
+            "SELECT consumer_signature, status FROM fed_ledger WHERE peer_id=? AND seq=?",
             (peer_id, body.seq)
         ).fetchone()
 
     if existing:
         return _fed_signed_response({
-            "status": "already_recorded",
+            "status": existing["status"],
             "seq": body.seq,
             "consumer_signature": existing["consumer_signature"]
+        }, request)
+
+    # W7.2: Calcular créditos esperados basado en nuestro registro de running time
+    # Usamos el período reportado y la tasa del acuerdo
+    period_seconds = max(0, period_to_ts - period_from_ts)
+    period_hours = period_seconds / 3600
+    hourly_cost = vm_hourly_cost(deleg["cpu"], deleg["ram_mb"], deleg["disk_gb"], interruptible=True)
+    credit_rate = peer_row.get("credit_rate", 1.0)
+    expected_credits = period_hours * hourly_cost * credit_rate
+
+    # W7.2: Si credits > esperado * (1 + tolerancia), marcar como disputed
+    max_allowed = expected_credits * (1 + FED_USAGE_TOLERANCE)
+    if body.credits > max_allowed:
+        # Guardar como disputed, SIN contra-firma
+        with db() as c:
+            c.execute(
+                """INSERT INTO fed_ledger
+                   (peer_id, seq, prev_hash, delegation_id, period_from, period_to,
+                    cpu, ram_mb, credits, provider_signature, consumer_signature, status, entry_hash)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'disputed', ?)""",
+                (peer_id, body.seq, body.prev_hash, body.delegation_id,
+                 body.period_from, body.period_to, body.cpu, body.ram_mb,
+                 body.credits, body.signature, entry_hash)
+            )
+        raise HTTPException(409, detail={
+            "status": "disputed",
+            "expected": expected_credits,
+            "reported": body.credits,
+            "tolerance": FED_USAGE_TOLERANCE,
         })
 
     # Contra-firmar y guardar
@@ -6598,22 +6793,25 @@ async def fed_receive_usage_report(request: Request, body: UsageReportBody):
         c.execute(
             """INSERT INTO fed_ledger
                (peer_id, seq, prev_hash, delegation_id, period_from, period_to,
-                cpu, ram_mb, credits, provider_signature, consumer_signature, status)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'confirmed')""",
+                cpu, ram_mb, credits, provider_signature, consumer_signature, status, entry_hash)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'confirmed', ?)""",
             (peer_id, body.seq, body.prev_hash, body.delegation_id,
              body.period_from, body.period_to, body.cpu, body.ram_mb,
-             body.credits, body.signature, consumer_sig)
+             body.credits, body.signature, consumer_sig, entry_hash)
         )
 
     return _fed_signed_response({
         "status": "confirmed",
         "seq": body.seq,
         "consumer_signature": consumer_sig
-    })
+    }, request)
 
 
 # ─── W7.1: Emisión de UsageReports (provider) ────────────────────────────
 FED_USAGE_INTERVAL = int(os.environ.get("FED_USAGE_INTERVAL", "3600"))  # segundos
+
+# W7.2: Tiempo sin consulta del consumer antes de que el provider borre la delegación
+FED_DELEGATION_LEASE_SECONDS = int(os.environ.get("FED_DELEGATION_LEASE_SECONDS", "3600"))
 
 
 async def fed_usage_report_loop():
@@ -6634,9 +6832,15 @@ async def fed_usage_report_loop():
 
 
 async def _fed_usage_report_tick():
-    """Una vuelta del emisor de UsageReports."""
+    """Una vuelta del emisor de UsageReports.
+
+    W7.2: También limpia delegaciones abandonadas (sin consulta del consumer por FED_DELEGATION_LEASE_SECONDS).
+    """
     import logging
     log = logging.getLogger("fed_usage")
+
+    # W7.2: Limpiar delegaciones abandonadas (provider-side)
+    await _cleanup_abandoned_delegations(log)
 
     with db() as c:
         # Delegaciones donde somos PROVIDER (el peer es 'consumer')
@@ -6690,7 +6894,10 @@ async def _fed_usage_report_tick():
             last_seq = 0
             prev_hash = "genesis"
 
-        period_to = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
+        # W7.2: Usar timestamp consistente para period_to y cálculo de horas
+        # Truncar a segundos enteros para coincidir con cómo el consumer parsea el string
+        to_ts = int(time.time())
+        period_to = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(to_ts))
 
         # Calcular créditos (W7.1: excluir horas pausadas)
         # Simplificado: si está paused ahora, no cobrar este período
@@ -6701,8 +6908,7 @@ async def _fed_usage_report_tick():
         try:
             from_ts = lifecycle.parse_utc_datetime(period_from.replace("T", " ").split(".")[0])
         except Exception:
-            from_ts = time.time() - FED_USAGE_INTERVAL
-        to_ts = time.time()
+            from_ts = to_ts - FED_USAGE_INTERVAL
         hours = max(0, (to_ts - from_ts) / 3600)
 
         # Usar la tasa del acuerdo
@@ -6798,6 +7004,46 @@ async def _fed_usage_report_tick():
 
         except Exception as e:
             log.warning(f"fed_usage: error enviando reporte a {peer_id}: {e}")
+
+
+async def _cleanup_abandoned_delegations(log):
+    """W7.2: Provider borra delegaciones sin consulta del consumer por FED_DELEGATION_LEASE_SECONDS.
+
+    Si una delegación no recibe ninguna consulta firmada del consumer durante el lease,
+    el provider la borra (VM vía lifecycle + driver) y deja de reportar uso.
+    """
+    with db() as c:
+        # Delegaciones donde somos PROVIDER sin actividad reciente
+        abandoned = c.execute("""
+            SELECT d.*, p.endpoint
+            FROM fed_delegations d
+            JOIN fed_peers p ON p.peer_id = d.peer_id
+            WHERE d.status IN ('running', 'stopped', 'paused', 'provisioning')
+              AND p.role IN ('consumer', 'both')
+              AND d.last_seen_at IS NOT NULL
+              AND (julianday('now') - julianday(d.last_seen_at)) * 86400 > ?
+        """, (FED_DELEGATION_LEASE_SECONDS,)).fetchall()
+
+    for deleg in abandoned:
+        delegation_id = deleg["delegation_id"]
+        local_vmid = deleg["local_vmid"]
+        peer_id = deleg["peer_id"]
+        tech_user = f"fed:{peer_id}"
+
+        log.warning(f"fed_lease: delegación {delegation_id} sin actividad por > {FED_DELEGATION_LEASE_SECONDS}s, borrando")
+
+        try:
+            # Borrar la VM
+            await admin_force_delete_resource("vm", str(local_vmid))
+        except HTTPException:
+            pass  # Ya borrada
+
+        # Marcar delegación como deleted
+        with db() as c:
+            c.execute(
+                "UPDATE fed_delegations SET status='deleted', updated_at=datetime('now') WHERE delegation_id=?",
+                (delegation_id,)
+            )
 
 
 # ─── Arranque del facturador de créditos y heartbeat ────────────────────

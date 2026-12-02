@@ -138,18 +138,21 @@ def sign_request(method: str, path: str, body: bytes = b"") -> dict:
     }
 
 
-def sign_response(body: bytes) -> dict:
+def sign_response(body: bytes, method: str = "", path: str = "", request_nonce: str = "") -> dict:
     """Genera los headers de firma para una respuesta.
-    
-    La firma cubre solo el body hash y el timestamp.
+
+    W7.2: La firma cubre:
+      "response\\n{method}\\n{path}\\n{request_nonce}\\n{date}\\n{nonce}\\n{bodyhash}"
+
+    Esto evita que una respuesta sea reutilizable para otro request.
     """
     date = str(int(time.time()))
     nonce = secrets.token_hex(16)
     body_hash = hashlib.sha256(body).hexdigest()
-    
-    msg = f"response\n{date}\n{nonce}\n{body_hash}".encode()
+
+    msg = f"response\n{method}\n{path}\n{request_nonce}\n{date}\n{nonce}\n{body_hash}".encode()
     sig = sign_message(msg)
-    
+
     return {
         "X-Fed-Instance": get_instance_id(),
         "X-Fed-Date": date,
@@ -326,22 +329,27 @@ def get_last_ledger_entry(conn, peer_id: str) -> Optional[dict]:
 
 
 def get_peer_balance(conn, peer_id: str) -> dict:
-    """Calcula el balance neto con un peer."""
-    # Sumar créditos de asientos confirmados (con ambas firmas)
+    """Calcula el balance neto con un peer.
+
+    W7.2: Incluye disputed_credits separado (no suma a confirmed ni pending).
+    """
+    # Sumar créditos por status
     row = conn.execute(
-        """SELECT 
-            COALESCE(SUM(CASE WHEN consumer_signature IS NOT NULL THEN credits ELSE 0 END), 0) as confirmed,
-            COALESCE(SUM(CASE WHEN consumer_signature IS NULL THEN credits ELSE 0 END), 0) as pending,
+        """SELECT
+            COALESCE(SUM(CASE WHEN status='confirmed' AND consumer_signature IS NOT NULL THEN credits ELSE 0 END), 0) as confirmed,
+            COALESCE(SUM(CASE WHEN status='pending' OR (status NOT IN ('confirmed','disputed') AND consumer_signature IS NULL) THEN credits ELSE 0 END), 0) as pending,
+            COALESCE(SUM(CASE WHEN status='disputed' THEN credits ELSE 0 END), 0) as disputed,
             COUNT(*) as entries
            FROM fed_ledger WHERE peer_id=?""",
         (peer_id,)
     ).fetchone()
-    
+
     return {
         "peer_id": peer_id,
         "confirmed_credits": float(row["confirmed"]) if row else 0.0,
         "pending_credits": float(row["pending"]) if row else 0.0,
-        "total_credits": float(row["confirmed"] + row["pending"]) if row else 0.0,
+        "disputed_credits": float(row["disputed"]) if row else 0.0,
+        "total_credits": float(row["confirmed"] + row["pending"]) if row else 0.0,  # disputed NO suma
         "entries": row["entries"] if row else 0,
     }
 

@@ -2132,7 +2132,10 @@ async def _admin_vm_action(vmid: int, action: str, client_id: str | None = None)
         st = await drv.status(vmid, api)
         cur = st.get("status")
     except drivers.DriverError:
-        raise HTTPException(404, f"VM {vmid} no existe en el backend")
+        raise HTTPException(404, f"VM {vmid} no existe en PVE")
+    # F2-5: si drv.status() devuelve absent, la VM no existe en PVE -> 404
+    if cur == "absent":
+        raise HTTPException(404, f"VM {vmid} no existe en PVE")
     if action == "stop" and cur == "stopped":
         return {"vmid": vmid, "status": "stopped"}
     if action == "start" and cur == "running":

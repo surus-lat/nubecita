@@ -108,8 +108,8 @@ class TestSets(unittest.TestCase):
         self.assertEqual(lifecycle.LIVE_FOR_QUOTA, {'running', 'provisioning'})
 
     def test_occupies_node(self):
-        self.assertEqual(lifecycle.OCCUPIES_NODE, 
-            {'provisioning', 'running', 'stopped', 'deleting', 'failed'})
+        # W2.7: failed NO ocupa nodo (el rollback de provisioning ya destruyo la VM en el backend)
+        self.assertEqual(lifecycle.OCCUPIES_NODE, {'provisioning', 'running', 'stopped', 'deleting'})
 
     def test_billable(self):
         self.assertEqual(lifecycle.BILLABLE, {'running'})

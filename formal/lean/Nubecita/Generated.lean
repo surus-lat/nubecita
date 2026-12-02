@@ -50,7 +50,7 @@ def transitions : List (Event × Status × Status) := [
 -- Conjuntos con nombre
 def terminal : List Status := [Status.deleted, Status.failed]
 def live_for_quota : List Status := [Status.provisioning, Status.running]
-def occupies_node : List Status := [Status.deleting, Status.failed, Status.provisioning, Status.running, Status.stopped]
+def occupies_node : List Status := [Status.deleting, Status.provisioning, Status.running, Status.stopped]
 def billable : List Status := [Status.running]
 def ssh_reachable : List Status := [Status.provisioning, Status.running, Status.stopped]
 

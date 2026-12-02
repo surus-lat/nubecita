@@ -81,8 +81,8 @@ TRANSITIONS: dict[tuple[str, str], str] = {
 # Estados que cuentan para la cuota del cliente (semántica actual: running + provisioning)
 LIVE_FOR_QUOTA: frozenset[str] = frozenset({'running', 'provisioning'})
 
-# Estados que ocupan capacidad del nodo (semántica actual: todo menos deleted)
-OCCUPIES_NODE: frozenset[str] = frozenset({'provisioning', 'running', 'stopped', 'deleting', 'failed'})
+# Estados que ocupan capacidad del nodo: todo menos los terminales (failed ya fue destruida por el rollback)
+OCCUPIES_NODE: frozenset[str] = frozenset({'provisioning', 'running', 'stopped', 'deleting'})
 
 # Estados facturables (semántica actual: solo running)
 BILLABLE: frozenset[str] = frozenset({'running'})

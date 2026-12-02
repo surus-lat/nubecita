@@ -308,3 +308,20 @@ nodos. Así `ref_id` sin `node_id` queda inequívoco y no hay que tocar 12 WHERE
 
 - **test_lifecycle.py:** Test con una DB que tenga duplicados (boot+log) y con
   una DB limpia (índice existe, INSERT duplicado vivo falla).
+
+
+## W2.6/W2.7 — cold review W2 + segunda pasada propia
+
+Findings de la review W2 cerrados (evidencia real en docs/hardening/w2.6-red.txt):
+- F2-3 asercion F-3 restaurada: el rollback DEBE destruir (mutacion sin destroy -> FAIL).
+- F2-4 ratchet pve: exclusion por AST de decoradores @app.*, no por regex (el bypass /admin/nodes/{node_id}/qemu/... ahora cuenta).
+- F2-5 404 restaurado para VM en ledger pero ausente del backend (antes de W2: 404; W2: 502).
+- F2-1/F2-2 vmid unico por instancia: _next_vmid excluye ledger global + exists_map(strict) del nodo destino; indice unico parcial ux_resources_vm_live (si prod tiene duplicados vivos, boot sigue y loguea la lista: verificado con DB sintetica).
+
+Encontrado en la verificacion propia (no lo vio ni el builder ni el revisor):
+- test_drivers.py tenia un  en la mitad: 11 tests (cache GPU, ruteo multinodo, _next_vmid, indice unico) NUNCA corrian. Corregido; ahora 40 tests.
+  Con los 40 corriendo contra 2231a70, solo 1 falla (driver caido en _next_vmid): los tests de F2-1/F2-2 no prueban el bug que dicen cerrar porque llaman _next_vmid(node_id=pve-2) directo.
+- create_vm seguia llamando _next_vmid() SIN node_id -> siempre chequeaba el backend de pve-1 aunque el scheduler eligiera otro nodo. Corregido + test.
+- W1 agrego failed a TERMINAL pero 10 lectores de VMs seguian con status!=deleted (failed contaba como viva: bloqueaba el reuso del vmid en el INSERT de create_vm, admin actions devolvian 409/502 en vez de 404, gateway/consola la resolvian) y 2 sweeps buscaban solo deleted. Migrados a NOT IN (deleted,failed) / IN (...). 
+- OCCUPIES_NODE ya no incluye failed (cambio deliberado de test_lifecycle: el rollback destruye la VM, no ocupa capacidad).
+Rojo real de estos 3 en ~/nubecita-hardening/w27-red.txt del sandbox (4 FAIL + 1 ERROR antes, 5 OK despues).

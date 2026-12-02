@@ -217,6 +217,7 @@ def main():
         ("test_lifecycle.py", "test_lifecycle"),
         ("test_billing.py", "test_billing"),
         ("test_w1_review.py", "test_w1_review"),
+        ("test_w27.py", "test_w27"),
         ("test_drivers.py", "test_drivers"),
         ("test_harvester.py", "test_harvester"),
         ("test_tickets.py", "test_tickets"),

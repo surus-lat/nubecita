@@ -1251,7 +1251,7 @@ def _node_assigned(node_id: str) -> dict:
         r = c.execute("""SELECT COALESCE(SUM(cpu),0) AS cpu,
                                 COALESCE(SUM(ram_mb),0) AS ram_mb,
                                 COALESCE(SUM(disk_gb),0) AS disk_gb
-                         FROM resources WHERE node_id=? AND status!='deleted'""",
+                         FROM resources WHERE node_id=? AND status NOT IN ('deleted','failed')""",
                       (node_id,)).fetchone()
     return dict(r) if r else {"cpu": 0, "ram_mb": 0, "disk_gb": 0}
 
@@ -2146,12 +2146,12 @@ async def _admin_vm_action(vmid: int, action: str, client_id: str | None = None)
     # client_id: scoping de ownership — si se pasa, la VM debe ser de ese cliente
     with db() as c:
         if client_id is not None:
-            row = c.execute("SELECT gpu_mapping, node_id, status FROM resources WHERE client_id=? AND kind='vm' AND ref_id=? AND status!='deleted' LIMIT 1",
+            row = c.execute("SELECT gpu_mapping, node_id, status FROM resources WHERE client_id=? AND kind='vm' AND ref_id=? AND status NOT IN ('deleted','failed') LIMIT 1",
                             (client_id, str(vmid))).fetchone()
             if not row:
                 raise HTTPException(404, "VM no existe o no te pertenece")
         else:
-            row = c.execute("SELECT gpu_mapping, node_id, status FROM resources WHERE kind='vm' AND ref_id=? AND status!='deleted' LIMIT 1",
+            row = c.execute("SELECT gpu_mapping, node_id, status FROM resources WHERE kind='vm' AND ref_id=? AND status NOT IN ('deleted','failed') LIMIT 1",
                             (str(vmid),)).fetchone()
     # FIX caos 29/11: stop/start sobre una fila 'deleting' (DELETE en pleno
     # provisioning) resucitaba la VM: el UPDATE final la ponía 'running' y
@@ -2178,7 +2178,7 @@ async def _admin_vm_action(vmid: int, action: str, client_id: str | None = None)
         return {"vmid": vmid, "status": "running"}
     # no arrancar sin saldo: facturaría contra 0 y se detendría a los 60s
     with db() as c:
-        res = c.execute("SELECT * FROM resources WHERE kind='vm' AND ref_id=? AND status!='deleted' LIMIT 1",
+        res = c.execute("SELECT * FROM resources WHERE kind='vm' AND ref_id=? AND status NOT IN ('deleted','failed') LIMIT 1",
                         (str(vmid),)).fetchone()
     if res and _user_credits(res["client_id"]) <= 0:
         raise HTTPException(402, "el cliente no tiene créditos; hacé un top-up antes de arrancar la VM")
@@ -2450,9 +2450,9 @@ async def reconcile_deleted_vms() -> dict:
     """
     with db() as c:
         deleted = {str(r[0]) for r in c.execute(
-            "SELECT ref_id FROM resources WHERE kind='vm' AND status='deleted'")}
+            "SELECT ref_id FROM resources WHERE kind='vm' AND status IN ('deleted','failed')")}
         active = {str(r[0]) for r in c.execute(
-            "SELECT ref_id FROM resources WHERE kind='vm' AND status != 'deleted'")}
+            "SELECT ref_id FROM resources WHERE kind='vm' AND status NOT IN ('deleted','failed')")}
     flagged = {v for v in deleted if v not in active}
     done = []
     # 'deleting' huérfano: el DELETE marcó la fila y el bg task murió (p.ej.
@@ -2489,10 +2489,10 @@ async def reconcile_deleted_vms() -> dict:
             # una fila 'deleted' vieja del pool rotativo)
             with db() as c:
                 row = c.execute(
-                    "SELECT gpu_mapping FROM resources WHERE kind='vm' AND status='deleted' AND ref_id=? LIMIT 1",
+                    "SELECT gpu_mapping FROM resources WHERE kind='vm' AND status IN ('deleted','failed') AND ref_id=? LIMIT 1",
                     (vmid,)).fetchone()
                 has_active = c.execute(
-                    "SELECT 1 FROM resources WHERE kind='vm' AND status != 'deleted' AND ref_id=? LIMIT 1",
+                    "SELECT 1 FROM resources WHERE kind='vm' AND status NOT IN ('deleted','failed') AND ref_id=? LIMIT 1",
                     (vmid,)).fetchone()
             gmap = row[0] if row and row[0] else None
             if gmap and not has_active:
@@ -2882,7 +2882,7 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
     # ambos respondian 200 con el mismo vmid) -> el segundo no inserta y
     # re-intenta con otro vmid.
     for _attempt in range(3):
-        vmid = await _next_vmid(kind="qemu" if is_gpu else "lxc")
+        vmid = await _next_vmid(kind="qemu" if is_gpu else "lxc", node_id=node["id"])
         name = _sanitename(body.name, f"vm-{client['id']}-{vmid}")
         ip = f"{VM_NET_PREFIX}.{vmid - VM_ID_BASE + 2}/24"
         host_id = _gen_host_id()
@@ -2890,7 +2890,7 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
             cur = c.execute(
                 "INSERT INTO resources (client_id, kind, ref_id, name, cpu, ram_mb, disk_gb, status, host_id, gpu_mapping, gpu_model, node_id) "
                 "SELECT ?,?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS ("
-                "  SELECT 1 FROM resources WHERE kind='vm' AND ref_id=? AND status != 'deleted')",
+                "  SELECT 1 FROM resources WHERE kind='vm' AND ref_id=? AND status NOT IN ('deleted','failed'))",
                 (client["id"], "vm", str(vmid), name, body.cpu, body.ram_gb*1024, body.disk_gb,
                  "provisioning", host_id, mapping_id, gpu_model, node["id"], str(vmid)))
             if cur.rowcount:
@@ -3123,7 +3123,7 @@ async def client_vm_stop(vmid: int, client: dict = Depends(current_client)):
 @app.delete("/vm/{vmid}")
 async def delete_vm(vmid: int, client: dict = Depends(current_client)):
     with db() as c:
-        r = c.execute("SELECT * FROM resources WHERE client_id=? AND kind='vm' AND ref_id=? AND status!='deleted' LIMIT 1",
+        r = c.execute("SELECT * FROM resources WHERE client_id=? AND kind='vm' AND ref_id=? AND status NOT IN ('deleted','failed') LIMIT 1",
                       (client["id"], str(vmid))).fetchone()
     if not r:
         raise HTTPException(404, "VM no pertenece a este cliente")
@@ -3670,7 +3670,7 @@ def get_ssh_keys(client: dict = Depends(current_client)):
 async def refresh_vm_ssh_keys(vmid: int, client: dict = Depends(current_client)):
     """Reinyecta las claves SSH del cliente en una VM existente. W2.5: usa driver."""
     with db() as c:
-        r = c.execute("SELECT * FROM resources WHERE client_id=? AND kind='vm' AND ref_id=? AND status!='deleted' LIMIT 1",
+        r = c.execute("SELECT * FROM resources WHERE client_id=? AND kind='vm' AND ref_id=? AND status NOT IN ('deleted','failed') LIMIT 1",
                       (client["id"], str(vmid))).fetchone()
         r2 = c.execute("SELECT ssh_key FROM users WHERE username=?", (client["id"],)).fetchone()
     if not r:
@@ -3754,7 +3754,7 @@ async def ws_ssh(websocket: WebSocket, vmid: int):
     if not row:
         await websocket.close(code=4401); return
     with db() as c:
-        res = c.execute("SELECT * FROM resources WHERE client_id=? AND kind='vm' AND ref_id=? AND status!='deleted' LIMIT 1",
+        res = c.execute("SELECT * FROM resources WHERE client_id=? AND kind='vm' AND ref_id=? AND status NOT IN ('deleted','failed') LIMIT 1",
                         (row["username"], str(vmid))).fetchone()
         priv = c.execute("SELECT ssh_private_key FROM users WHERE username=?", (row["username"],)).fetchone()
     if not res or res["status"] == "deleted":
@@ -3826,7 +3826,7 @@ def vmIp_of(vmid: int) -> str:
     """IP actual de la VM segun la LAN del cliente dueño (subnet del cliente)."""
     with db() as c:
         r = c.execute("SELECT cl.subnet FROM resources r JOIN clients cl ON cl.id=r.client_id "
-                      "WHERE r.kind='vm' AND r.ref_id=? AND r.status!='deleted' LIMIT 1",
+                      "WHERE r.kind='vm' AND r.ref_id=? AND r.status NOT IN ('deleted','failed') LIMIT 1",
                       (str(vmid),)).fetchone()
     return f"{VM_NET_PREFIX}.{vmid - VM_ID_BASE + 2}"
 

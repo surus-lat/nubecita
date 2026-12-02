@@ -760,3 +760,125 @@ Evidencia de rojo en `docs/hardening/w4.3-red.txt`.
 ### Mutation testing (W4.3)
 
 3 mutantes adicionales, todos matados (ver `scripts/mutants_w4.sh`).
+
+
+## W5: Sistema de agentes para máquinas dedicadas (F2)
+
+**Fecha:** 2026-12-02
+**Branch:** feat/scheduler
+
+### Resumen
+
+W5 implementa el sistema de agentes que permite sumar cualquier máquina
+dedicada (Linux/Windows/macOS) al pool de nubecita con un solo comando.
+
+### Qué se cambió
+
+#### 1. Enrolamiento con token de un solo uso
+
+- `POST /admin/agent-tokens`: admin genera token con TTL (default 1h)
+- `POST /agent/enroll`: agente consume token (CAS) y recibe credencial
+- El consumo del token es atómico: dos enrolls concurrentes dan exactamente 1 éxito
+
+#### 2. Canal solo saliente (pull)
+
+- `POST /agent/heartbeat`: actualiza last_seen e inventario
+- `POST /agent/poll`: long-poll para comandos (25s default)
+- `POST /agent/ack`: confirma ejecución de comando
+
+#### 3. Tablas nuevas
+
+- `agent_enroll_tokens`: tokens de enrolamiento (hash, expires_at, used_at)
+- `agent_credentials`: credenciales de agentes (hash por nodo)
+- `agent_commands`: cola de comandos (pending → leased → done/failed/cancelled)
+- `agent_inventory`: último heartbeat del agente
+
+#### 4. `drivers/agent.py`: AgentDriver
+
+- Implementa `NodeDriver` (W2)
+- Las operaciones encolan comandos y esperan ack con timeout
+- `exists_map(strict=True)` falla si el heartbeat es muy viejo
+
+#### 5. Agente de referencia: `agent/nubecita_agent.py`
+
+- Python stdlib + httpx
+- `nubecita-agent enroll --server URL --token T`
+- `nubecita-agent run`
+- Runtimes: `FakeRuntime` (tests), `QemuRuntime` (Linux KVM)
+
+### Decisiones de diseño
+
+#### 1. Token de enrolamiento con CAS
+
+**Decisión:** El consumo del token usa CAS atómico.
+
+**Justificación:** Dos agentes con el mismo token (copy-paste accidental)
+crearían dos nodos apuntando a la misma máquina física. El CAS garantiza
+que solo uno tenga éxito.
+
+#### 2. Heartbeat NO escribe status directamente
+
+**Decisión:** El heartbeat actualiza agent_inventory pero NUNCA
+resources.status.
+
+**Justificación:** Cualquier efecto sobre el ledger pasa por lifecycle
+y el reconcile existente. Esto mantiene el invariante del ratchet
+(0 writes de status fuera de lifecycle).
+
+#### 3. Fencing del ack tardío
+
+**Decisión:** Un ack con lease vencido se rechaza (409).
+
+**Justificación:** Si el timeout canceló el comando y otro agente lo
+reclamó, un ack tardío del primer agente no debe tener efecto.
+Esto se modela en TLA+ (formal/tla/AgentCommands.tla).
+
+#### 4. SSH modo reverse NO implementado
+
+**Decisión:** El modo reverse (túnel saliente del agente para NAT) queda
+diseñado pero NO implementado en W5.
+
+**Justificación:** El modo direct (el agente reporta IP:puerto en el
+heartbeat) cubre el caso común. El modo reverse requiere más trabajo
+(túnel SSH inverso, gestión de puertos dinámicos).
+
+### Qué queda NO verificado
+
+| Item | Estado | Notas |
+|------|--------|-------|
+| KVM real | NO verificado | /dev/kvm no existe en CI; verificar manualmente |
+| Windows (Hyper-V) | NO implementado | Documentado en docs/agente-otros-os.md |
+| macOS (Lima) | NO implementado | Documentado en docs/agente-otros-os.md |
+| NAT reverse | NO implementado | Diseñado, no implementado |
+
+### Tests
+
+Ver `test_w5.py` - 15 tests:
+- Enrolamiento: token válido/inválido/expirado/reusado
+- Concurrencia: 10 threads con mismo token → exactamente 1 éxito
+- Seguridad: credencial de agente NO sirve para /vm ni /admin/*
+- Ack de comando ajeno → 403
+- Ack tardío (lease vencido) → 409 (fencing)
+- Heartbeat con vmid ajeno se ignora
+
+### Formal: TLA+ (formal/tla/AgentCommands.tla)
+
+Invariantes:
+- NoDoubleEffect: un comando tiene efecto a lo sumo una vez
+- NoStaleAck: un ack tardío o reasignado no tiene efecto
+
+Configuraciones:
+- AgentCommands.cfg (Fixed): pasa sin violaciones
+- AgentCommands_Buggy.cfg (BugNoFence=TRUE): viola NoDoubleEffect
+
+### Mutation testing (scripts/mutants_w5.sh)
+
+5 mutantes definidos, 4 matados + 1 verificado por ratchet:
+
+| Mutación | Resultado |
+|----------|-----------|
+| Sacar CAS del enroll | MATADO |
+| Sacar chequeo de nodo en ack | MATADO |
+| Sacar fencing del ack tardío | MATADO |
+| Heartbeat escribe status | Verificado por ratchet (baseline 0) |
+| exists_map(strict) ignora antigüedad | MATADO |

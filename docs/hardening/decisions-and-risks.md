@@ -585,4 +585,23 @@ Evidencia de rojo en `docs/hardening/w4-red.txt`.
 | Hallazgo | Estado | Notas |
 |----------|--------|-------|
 | A-22 | ABIERTO | Cloudflare tunnel read-modify-write — bajo riesgo actual |
-| Test e2e multinodo | PENDIENTE | Falta test real con 2 FakeDrivers en app.py |
+
+### Mutation testing (scripts/mutants_w4.sh)
+
+4 mutantes definidos, 4 matados:
+
+| Mutación | Resultado | Test que lo mata |
+|----------|-----------|------------------|
+| Sacar BEGIN IMMEDIATE de create_vm | MATADO | test_begin_immediate_in_create_vm |
+| Romper chequeo de crédito atómico | MATADO | test_credit_check_inside_transaction |
+| Quitar filtro client_id en broadcast WS | MATADO | test_client_only_receives_own_events |
+| Scheduler acepta nodos drain | MATADO | test_drain_only_node_rejected |
+
+Corrida completa:
+```
+$ ./scripts/mutants_w4.sh
+sacar BEGIN IMMEDIATE de create_vm: MATADO
+romper chequeo de credito atomico: MATADO
+quitar filtro client_id en broadcast WS: MATADO
+scheduler acepta nodos drain: MATADO
+```

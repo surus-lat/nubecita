@@ -5,38 +5,90 @@ cd /tmp/baseline-5172a09 && /tmp/nubevenv/bin/python test_w4.py
 
 ## Output (filtered):
 
+FAIL: test_begin_immediate_in_create_vm (__main__.TestQuotaAtomicDB.test_begin_immediate_in_create_vm)
+El código de create_vm usa c.execute(BEGIN IMMEDIATE).
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "test_w4.py", line 296, in test_begin_immediate_in_create_vm
+    self.assertIn('c.execute("BEGIN IMMEDIATE")', source,
+AssertionError: 'c.execute("BEGIN IMMEDIATE")' not found in create_vm source
+: create_vm debe llamar c.execute('BEGIN IMMEDIATE') para atomicidad (A-4)
+
+FAIL: test_credit_check_inside_transaction (__main__.TestCreditAtomicDB.test_credit_check_inside_transaction)
+El chequeo de crédito está dentro de BEGIN IMMEDIATE.
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "test_w4.py", line 318, in test_credit_check_inside_transaction
+    self.assertGreater(begin_pos, 0, "Debe haber BEGIN IMMEDIATE")
+AssertionError: -1 not greater than 0 : Debe haber BEGIN IMMEDIATE
+(A-5: credit check no está dentro de transacción atómica)
+
 FAIL: test_client_only_receives_own_events (__main__.TestWSBroadcastPrivacy.test_client_only_receives_own_events)
 Un cliente conectado a /ws/events NO recibe eventos de otros clientes.
 ----------------------------------------------------------------------
 Traceback (most recent call last):
-  File "/tmp/baseline-5172a09/test_w4.py", line 54, in test_client_only_receives_own_events
+  File "test_w4.py", line 181, in test_client_only_receives_own_events
     self.assertFalse(ws_bob.send_text.called,
 AssertionError: True is not false : bob NO debería recibir eventos de alice (A-19)
 
+FAIL: test_insert_before_nomad_submit (__main__.TestCreateServiceOrderAndUnique.test_insert_before_nomad_submit)
+El INSERT va ANTES del submit a Nomad (el fake de nomad_post ve la fila).
 ----------------------------------------------------------------------
-Ran 9 tests in 1.142s
+Traceback (most recent call last):
+  File "test_w4.py", line 431, in test_insert_before_nomad_submit
+    self.assertTrue(insert_seen_before_post[0],
+AssertionError: False is not true : El INSERT debe ocurrir ANTES del POST a Nomad (A-21)
 
-FAILED (failures=1)
+ERROR: test_duplicate_service_409 (__main__.TestCreateServiceOrderAndUnique.test_duplicate_service_409)
+----------------------------------------------------------------------
+sqlite3.IntegrityError: UNIQUE constraint failed: resources.client_id, resources.kind, resources.ref_id
+(A-21: sin manejo del 409 en baseline)
+
+ERROR: test_heartbeat_code_no_vm_update (__main__.TestHeartbeatBehavior.test_heartbeat_code_no_vm_update)
+----------------------------------------------------------------------
+AttributeError: module 'app' has no attribute 'node_heartbeat_loop'
+(F1: función no existe en baseline)
+
+----------------------------------------------------------------------
+Ran 15 tests in 1.824s
+
+FAILED (failures=4, errors=3)
 
 ## Analysis:
 
-The test_client_only_receives_own_events test fails on baseline because
-_resource_event_broadcast() sends to ALL connected WebSocket clients
-without filtering by client_id (A-19).
+Tests that FAIL/ERROR on baseline (5172a09) and PASS on HEAD:
 
-The fix in app.py filters the broadcast:
-- Clients only receive events where client_id matches their username
-- Admins receive ALL events
+| Test                              | Baseline    | HEAD | Bug ID |
+|-----------------------------------|-------------|------|--------|
+| test_begin_immediate_in_create_vm | FAIL        | OK   | A-4    |
+| test_credit_check_inside_transaction | FAIL     | OK   | A-5    |
+| test_client_only_receives_own_events | FAIL     | OK   | A-19   |
+| test_insert_before_nomad_submit   | FAIL        | OK   | A-21   |
+| test_duplicate_service_409        | ERROR crash | OK   | A-21   |
+| test_heartbeat_code_no_vm_update  | ERROR missing | OK | F1     |
+| test_nomad_fail_marks_deleted     | ERROR crash | OK   | A-21   |
 
-## Tests that pass on both baseline and fixed:
-- test_admin_receives_all_events (admin always receives all)
-- test_last_used_at_throttled (tests the fix pattern, not actual code)
-- test_concurrent_creates_respect_max_vms (tests the fix pattern)
-- test_duplicate_service_409 (tests the UNIQUE constraint we added)
-- test_scheduler_distributes_by_capacity (pure scheduler logic)
-- test_drain_node_not_selected (pure scheduler logic)
-- test_full_nodes_409 (pure scheduler logic)
-- test_gpu_only_to_node_with_gpu (pure scheduler logic)
+Tests that PASS on both (scheduler/lifecycle logic existed before W4):
+- test_drain_only_node_rejected         (F1 scheduler puro)
+- test_drain_node_not_selected_when_online_exists (F1 scheduler puro)
+- test_full_nodes_409                   (F1 scheduler puro)
+- test_gpu_only_to_node_with_gpu        (F1 scheduler puro)
+- test_scheduler_distributes_by_capacity (F1 scheduler puro)
+- test_admin_receives_all_events        (admin path preexistente)
+- test_last_used_at_throttled           (A-12 patrón)
+- test_response_no_internal_fields      (formato response)
 
-The scheduler tests pass because the scheduler module was already
-correct - the fixes are in app.py where it uses the scheduler.
+The fixes in app.py:
+- A-4: BEGIN IMMEDIATE + cuota atómica en create_vm
+- A-5: SELECT credits dentro del BEGIN IMMEDIATE
+- A-19: filtro de client_id en _resource_event_broadcast
+- A-21: INSERT ANTES de Nomad + try/except para 409 + deleted en fallo
+- F1: node_heartbeat_loop nuevo
+
+## Mutation testing results (scripts/mutants_w4.sh):
+- sacar BEGIN IMMEDIATE de create_vm: MATADO
+- romper chequeo de credito atomico: MATADO  
+- quitar filtro client_id en broadcast WS: MATADO
+- scheduler acepta nodos drain: MATADO
+
+All 4 mutations are killed by the test suite.

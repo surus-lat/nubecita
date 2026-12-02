@@ -1,0 +1,4 @@
+sacar BEGIN IMMEDIATE de create_vm: MATADO
+romper chequeo de credito atomico: MATADO
+quitar filtro client_id en broadcast WS: MATADO
+scheduler acepta nodos drain: MATADO

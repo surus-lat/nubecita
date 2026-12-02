@@ -260,6 +260,64 @@ else
     echo "Preemption.tla not found, skipping W6 TLA+ checks"
 fi
 
+# 8. W7: FedLedger.cfg (Fixed) - should PASS
+echo ""
+echo "############################################"
+echo "# 8. FedLedger.cfg (Fixed) - should PASS"
+echo "############################################"
+run_tlc_fedledger() {
+    local cfg="$1"
+    local expect_violation="${2:-}"
+
+    echo ""
+    echo "=== Running TLC: FedLedger.tla with $cfg ==="
+
+    local output
+    local rc=0
+    output=$(timeout 120 java -cp "$TLA2TOOLS" tlc2.TLC \
+        -noGenerateSpecTE \
+        -metadir "$METADIR" \
+        -coverage 1 \
+        -config "$cfg" \
+        "FedLedger.tla" 2>&1) || rc=$?
+
+    echo "$output" | tail -30
+
+    if [ -n "$expect_violation" ]; then
+        if echo "$output" | grep -q "Invariant $expect_violation is violated"; then
+            echo ""
+            echo "✓ PASS: Invariant $expect_violation was violated as expected"
+            return 0
+        else
+            echo ""
+            echo "✗ FAIL: Expected violation of $expect_violation but didn't find it"
+            return 1
+        fi
+    else
+        if echo "$output" | grep -q "Error:"; then
+            echo ""
+            echo "✗ FAIL: Unexpected error"
+            return 1
+        fi
+        echo ""
+        echo "✓ PASS: No invariant violations"
+        return 0
+    fi
+}
+
+if [ -f "FedLedger.tla" ]; then
+    run_tlc_fedledger "FedLedger.cfg" "" || exit 1
+
+    # 9. W7: FedLedger_Buggy.cfg - should FAIL with NoDoubleCharge or ChainIntegrity
+    echo ""
+    echo "############################################"
+    echo "# 9. FedLedger_Buggy.cfg - should FAIL with NoDoubleCharge"
+    echo "############################################"
+    run_tlc_fedledger "FedLedger_Buggy.cfg" "ChainIntegrity" || exit 1
+else
+    echo "FedLedger.tla not found, skipping W7 TLA+ checks"
+fi
+
 echo ""
 echo "============================================"
 echo "All TLC checks passed!"

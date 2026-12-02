@@ -1,0 +1,200 @@
+============================= test session starts ==============================
+platform linux -- Python 3.12.3, pytest-9.2.0, pluggy-1.7.0 -- /tmp/nubevenv/bin/python
+cachedir: .pytest_cache
+rootdir: /tmp/w72-red
+plugins: anyio-4.16.0
+collecting ... collected 9 items
+
+test_w72.py::TestInflatedCredits::test_inflated_credits_becomes_disputed FAILED [ 11%]
+test_w72.py::TestResponseReplay::test_replay_response_rejected FAILED    [ 22%]
+test_w72.py::TestDebtBurst::test_burst_delegations_limited FAILED        [ 33%]
+test_w72.py::TestOrphanedVM::test_orphan_cleanup_on_peer_return FAILED   [ 44%]
+test_w72.py::TestSSHKeysSanitization::test_ssh_keys_malicious_options_stripped FAILED [ 55%]
+test_w72.py::TestKeyRotation::test_key_rotation_repeering FAILED         [ 66%]
+test_w72.py::TestPeerRoleMutant::test_consumer_cannot_create_delegation_on_consumer_peer FAILED [ 77%]
+test_w72.py::TestShareEnabledMutant::test_share_disabled_rejects_delegation PASSED [ 88%]
+test_w72.py::TestMaxCpuMutant::test_max_cpu_enforced PASSED              [100%]
+
+=================================== FAILURES ===================================
+__________ TestInflatedCredits.test_inflated_credits_becomes_disputed __________
+
+self = <test_w72.TestInflatedCredits testMethod=test_inflated_credits_becomes_disputed>
+
+    def test_inflated_credits_becomes_disputed(self):
+        """Un report con credits ×20 del esperado queda disputed, sin contra-firma."""
+        # Crear una VM federada primero
+        r = httpx.post(f"{self.A.url}/vm", headers=self.cli, timeout=30,
+                       json={"cpu": 1, "ram_gb": 1, "disk_gb": 10, "interruptible": True})
+        self.assertEqual(r.status_code, 200, r.text)
+        vmid = r.json()["vmid"]
+    
+        # Esperar que esté running
+        ok = wait(lambda: self.A.q("SELECT status FROM resources WHERE kind='vm' AND ref_id=?",
+                                   (str(vmid),))[0]["status"] == "running" and "ok", 30)
+        self.assertEqual(ok, "ok")
+    
+        # Obtener la delegación
+        deleg = self.A.q("SELECT * FROM fed_delegations WHERE local_vmid=?", (str(vmid),))
+        self.assertTrue(deleg, "no existe la delegación")
+        delegation_id = deleg[0]["delegation_id"]
+    
+        # Obtener el último asiento (si existe) o genesis
+        last = self.A.q("SELECT * FROM fed_ledger WHERE peer_id=? ORDER BY seq DESC LIMIT 1",
+                        (self.ib["instance_id"],))
+    
+        if last:
+            prev_hash = f"sha256:{self._entry_hash(last[0])}"
+            new_seq = last[0]["seq"] + 1
+        else:
+            prev_hash = "genesis"
+            new_seq = 1
+    
+        # Calcular el costo esperado por 1 hora (con descuento interrumpible)
+        # El consumer debería calcular ~0.055 cr/h (1 cpu * 0.1 + 1 ram_gb * 0.01) * 0.5
+        expected_credits = 0.055
+    
+        # El provider hostil reporta credits ×20 (1.1 en vez de ~0.055)
+        inflated_credits = expected_credits * 20
+    
+        # Crear el UsageReport con firma válida
+        period_from = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() - 3600))
+        period_to = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
+    
+        entry_hash = self._compute_entry_hash(
+            self.ib["instance_id"], new_seq, delegation_id,
+            period_from, period_to, 1, 1024, inflated_credits, prev_hash
+        )
+        # Firma con la clave del provider B
+        signature = self._sign_with_b(entry_hash)
+    
+        body = {
+            "seq": new_seq,
+            "prev_hash": prev_hash,
+            "delegation_id": delegation_id,
+            "period_from": period_from,
+            "period_to": period_to,
+            "cpu": 1,
+            "ram_mb": 1024,
+            "credits": inflated_credits,
+            "signature": signature,
+        }
+    
+        # Enviar el report (firmado por B, al consumer A)
+        result = signed_call(self.B, self.A.url, "POST", "/fed/v1/usage-reports", body)
+    
+        # Debe ser 409 disputed
+        self.assertEqual(result["code"], 409, f"inflated credits accepted: {result}")
+        resp = json.loads(result["text"])
+>       self.assertEqual(resp.get("status"), "disputed")
+E       AssertionError: None != 'disputed'
+
+test_w72.py:185: AssertionError
+---------------------------- Captured stdout setup -----------------------------
+[agent] starting loop for node agent-pc-aula-b-b125da23
+----------------------------- Captured stdout call -----------------------------
+[agent] received command 1: create_vm
+[agent] command 1 result: ok=True
+--------------------------- Captured stderr teardown ---------------------------
+[poll] error: Remote end closed connection without response
+_______________ TestResponseReplay.test_replay_response_rejected _______________
+
+self = <test_w72.TestResponseReplay testMethod=test_replay_response_rejected>
+
+    def test_replay_response_rejected(self):
+        """Un proxy que reinyecta una respuesta "running" es rechazada."""
+        # Este test usa un proxy HTTP que captura y reinyecta respuestas
+        # La firma de respuesta actual no incluye el request_nonce, así que
+        # una respuesta de otra consulta podría ser aceptada → BUG
+    
+        # Crear VM 1
+        r = httpx.post(f"{self.A.url}/vm", headers=self.cli, timeout=30,
+                       json={"cpu": 1, "ram_gb": 1, "disk_gb": 10, "interruptible": True})
+        self.assertEqual(r.status_code, 200, r.text)
+        vmid1 = r.json()["vmid"]
+        wait(lambda: self.A.q("SELECT status FROM resources WHERE kind='vm' AND ref_id=?",
+                              (str(vmid1),))[0]["status"] == "running" and "ok", 30)
+    
+        # Capturar una respuesta firmada de B para la VM1
+        deleg1 = self.A.q("SELECT delegation_id FROM fed_delegations WHERE local_vmid=?", (str(vmid1),))
+        self.assertTrue(deleg1)
+        delegation_id1 = deleg1[0]["delegation_id"]
+    
+        # Hacer un GET real al provider y capturar la respuesta completa
+        # (simular lo que haría un proxy man-in-the-middle)
+        import federation
+        body_bytes = b""
+        headers = {
+            "X-Fed-Instance": self.ia["instance_id"],
+            "X-Fed-Date": str(int(time.time())),
+            "X-Fed-Nonce": "test_nonce_12345",
+            "X-Fed-Signature": "",  # Lo firmamos abajo
+        }
+        body_hash = hashlib.sha256(body_bytes).hexdigest()
+        msg = f"GET\n/fed/v1/delegations/{delegation_id1}\n{headers['X-Fed-Date']}\n{headers['X-Fed-Nonce']}\n{body_hash}".encode()
+        # Firmar con la clave del consumer A
+        code = "import sys,federation;print(federation.sign_message(sys.argv[1].encode()))"
+        out = subprocess.run([PY, "-c", code, msg.decode()], cwd=ROOT, env=self.A.env,
+                             capture_output=True, text=True, timeout=30)
+        assert out.returncode == 0, out.stderr
+        headers["X-Fed-Signature"] = out.stdout.strip()
+    
+        # Hacer la request real y capturar la respuesta
+        r = httpx.get(f"{self.B.url}/fed/v1/delegations/{delegation_id1}",
+                      headers=headers, timeout=20)
+        self.assertEqual(r.status_code, 200)
+        captured_response = r.content
+        captured_headers = dict(r.headers)
+    
+        # Ahora crear VM 2
+        r = httpx.post(f"{self.A.url}/vm", headers=self.cli, timeout=30,
+                       json={"cpu": 1, "ram_gb": 1, "disk_gb": 10, "interruptible": True})
+[heartbeat] error: HTTP 401: {"detail":"invalid agent credential"}
+[poll] error: HTTP 401: {"detail":"invalid agent credential"}
+[heartbeat] error: HTTP 401: {"detail":"invalid agent credential"}
+[poll] error: HTTP 401: {"detail":"invalid agent credential"}
+[heartbeat] error: HTTP 401: {"detail":"invalid agent credential"}
+[poll] error: HTTP 401: {"detail":"invalid agent credential"}
+[heartbeat] error: HTTP 401: {"detail":"invalid agent credential"}
+[poll] error: HTTP 401: {"detail":"invalid agent credential"}
+[heartbeat] error: HTTP 401: {"detail":"invalid agent credential"}
+[poll] error: HTTP 401: {"detail":"invalid agent credential"}
+__ TestPeerRoleMutant.test_consumer_cannot_create_delegation_on_consumer_peer __
+
+self = <test_w72.TestPeerRoleMutant testMethod=test_consumer_cannot_create_delegation_on_consumer_peer>
+
+    def test_consumer_cannot_create_delegation_on_consumer_peer(self):
+        """Un peer con role='consumer' no puede crear delegaciones en nosotros."""
+        # Registrar B como consumer (not provider) in A
+        # This means B cannot CREATE delegations in A (only receive them)
+        r = httpx.post(f"{self.A.url}/admin/federation/peers", headers=self.A.h, timeout=20, json={
+            "peer_id": self.ib["instance_id"], "endpoint": self.B.url, "public_key": self.ib["public_key"],
+            "role": "consumer",  # B is a consumer of A, NOT a provider
+            "share_enabled": True, "max_cpu": 8, "max_ram_mb": 16384, "max_debt_credits": 1000.0})
+        self.assertEqual(r.status_code, 200, r.text)
+    
+        # B intenta crear una delegación en A (pero B está registrado como consumer, no provider)
+        # Esto debería fallar con 403 porque B no tiene role='consumer' o 'both' desde la perspectiva
+        # del endpoint de delegaciones (que chequea si el PEER es consumer/both para crear)
+        body = {
+            "delegation_id": "del_role_test_1",
+            "cpu": 1, "ram_mb": 1024, "disk_gb": 10,
+            "ssh_keys": [], "user_ref": "u:test",
+        }
+        result = signed_call(self.B, self.A.url, "POST", "/fed/v1/delegations", body)
+>       self.assertEqual(result["code"], 403, f"Consumer peer created delegation: {result}")
+E       AssertionError: 200 != 403 : Consumer peer created delegation: {'code': 200, 'text': '{"delegation_id": "del_role_test_1", "status": "provisioning", "ssh_reach": {}}'}
+
+test_w72.py:806: AssertionError
+---------------------------- Captured stdout setup -----------------------------
+[agent] starting loop for node agent-pc-aula-a-bf9fa1db
+--------------------------- Captured stderr teardown ---------------------------
+[poll] error: Remote end closed connection without response
+=========================== short test summary info ============================
+FAILED test_w72.py::TestInflatedCredits::test_inflated_credits_becomes_disputed
+FAILED test_w72.py::TestResponseReplay::test_replay_response_rejected - Asser...
+FAILED test_w72.py::TestDebtBurst::test_burst_delegations_limited - Assertion...
+FAILED test_w72.py::TestOrphanedVM::test_orphan_cleanup_on_peer_return - Asse...
+FAILED test_w72.py::TestSSHKeysSanitization::test_ssh_keys_malicious_options_stripped
+FAILED test_w72.py::TestKeyRotation::test_key_rotation_repeering - AssertionE...
+FAILED test_w72.py::TestPeerRoleMutant::test_consumer_cannot_create_delegation_on_consumer_peer
+========================= 7 failed, 2 passed in 47.53s =========================

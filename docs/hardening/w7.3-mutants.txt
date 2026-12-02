@@ -1,0 +1,1218 @@
+=== Mutantes W7 ===
+=== Mutantes W7.2 ===
+no verificar firma: .................F
+=================================== FAILURES ===================================
+_____________ TestFedAuthSecurity.test_invalid_signature_rejected ______________
+
+self = <test_w7.TestFedAuthSecurity testMethod=test_invalid_signature_rejected>
+
+    def test_invalid_signature_rejected(self):
+        """Firma inválida es rechazada."""
+        headers = federation.sign_request("GET", "/fed/v1/advertisement", b"")
+        headers["X-Fed-Signature"] = "invalidsignature=="
+    
+        r = self.tc.get("/fed/v1/advertisement", headers=headers)
+>       self.assertEqual(r.status_code, 401)
+E       AssertionError: 200 != 401
+
+test_w7.py:335: AssertionError
+=============================== warnings summary ===============================
+app.py:3999
+  /home/agent/nubecita-wt-scheduler/app.py:3999: DeprecationWarning: 
+          on_event is deprecated, use lifespan event handlers instead.
+  
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+          
+    @app.on_event("startup")
+
+../../../tmp/nubevenv/lib/python3.12/site-packages/fastapi/applications.py:5039
+../../../tmp/nubevenv/lib/python3.12/site-packages/fastapi/applications.py:5039
+  /tmp/nubevenv/lib/python3.12/site-packages/fastapi/applications.py:5039: DeprecationWarning: 
+          on_event is deprecated, use lifespan event handlers instead.
+  
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+          
+    return self.router.on_event(event_type)  # ty: ignore[deprecated]
+
+app.py:7050
+  /home/agent/nubecita-wt-scheduler/app.py:7050: DeprecationWarning: 
+          on_event is deprecated, use lifespan event handlers instead.
+  
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+          
+    @app.on_event("startup")
+
+../../../tmp/nubevenv/lib/python3.12/site-packages/fastapi/testclient.py:1
+  /tmp/nubevenv/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+    from starlette.testclient import TestClient as TestClient  # noqa
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED test_w7.py::TestFedAuthSecurity::test_invalid_signature_rejected - Ass...
+!!!!!!!!!!!!!!!!!!!!!!!!!! stopping after 1 failures !!!!!!!!!!!!!!!!!!!!!!!!!!!
+1 failed, 17 passed, 5 warnings in 1.17s
+MATADO
+no chequear nonce: ....................F
+=================================== FAILURES ===================================
+________________ TestFedAuthSecurity.test_replay_nonce_rejected ________________
+
+self = <test_w7.TestFedAuthSecurity testMethod=test_replay_nonce_rejected>
+
+    def test_replay_nonce_rejected(self):
+        """Un nonce ya usado es rechazado."""
+        headers = federation.sign_request("GET", "/fed/v1/advertisement", b"")
+    
+        # Primera vez: OK
+        r1 = self.tc.get("/fed/v1/advertisement", headers=headers)
+        self.assertEqual(r1.status_code, 200)
+    
+        # Segunda vez con el mismo nonce: rechazado
+>       r2 = self.tc.get("/fed/v1/advertisement", headers=headers)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+test_w7.py:356: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+/tmp/nubevenv/lib/python3.12/site-packages/httpx/_client.py:1053: in get
+    return self.request(
+/tmp/nubevenv/lib/python3.12/site-packages/starlette/testclient.py:518: in request
+    return super().request(
+/tmp/nubevenv/lib/python3.12/site-packages/httpx/_client.py:825: in request
+    return self.send(request, auth=auth, follow_redirects=follow_redirects)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/tmp/nubevenv/lib/python3.12/site-packages/httpx/_client.py:928: in send
+    raise exc
+/tmp/nubevenv/lib/python3.12/site-packages/httpx/_client.py:922: in send
+    response.read()
+/tmp/nubevenv/lib/python3.12/site-packages/httpx/_models.py:881: in read
+    self._content = b"".join(self.iter_bytes())
+                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/tmp/nubevenv/lib/python3.12/site-packages/httpx/_models.py:897: in iter_bytes
+    for raw_bytes in self.iter_raw():
+/tmp/nubevenv/lib/python3.12/site-packages/httpx/_models.py:951: in iter_raw
+    for raw_stream_bytes in self.stream:
+/tmp/nubevenv/lib/python3.12/site-packages/httpx/_client.py:153: in __iter__
+    for chunk in self._stream:
+/tmp/nubevenv/lib/python3.12/site-packages/starlette/testclient.py:384: in iter_body
+    exit_stack.close()
+/usr/lib/python3.12/contextlib.py:618: in close
+    self.__exit__(None, None, None)
+/usr/lib/python3.12/contextlib.py:610: in __exit__
+    raise exc_details[1]
+/usr/lib/python3.12/contextlib.py:595: in __exit__
+    if cb(*exc_details):
+       ^^^^^^^^^^^^^^^^
+/tmp/nubevenv/lib/python3.12/site-packages/starlette/testclient.py:399: in close_app
+    raise exception
+/tmp/nubevenv/lib/python3.12/site-packages/anyio/from_thread.py:272: in _call_func
+    retval = await retval_or_awaitable
+             ^^^^^^^^^^^^^^^^^^^^^^^^^
+/tmp/nubevenv/lib/python3.12/site-packages/starlette/testclient.py:366: in run_app
+    await self.app(scope, receive, send)
+/tmp/nubevenv/lib/python3.12/site-packages/fastapi/applications.py:1224: in __call__
+    await super().__call__(scope, receive, send)
+/tmp/nubevenv/lib/python3.12/site-packages/starlette/applications.py:96: in __call__
+    await self.middleware_stack(scope, receive, send)
+/tmp/nubevenv/lib/python3.12/site-packages/starlette/middleware/errors.py:186: in __call__
+    raise exc
+/tmp/nubevenv/lib/python3.12/site-packages/starlette/middleware/errors.py:164: in __call__
+    await self.app(scope, receive, _send)
+/tmp/nubevenv/lib/python3.12/site-packages/fastapi/telemetry/_asgi.py:151: in __call__
+    await self.app(scope, receive, send)
+/tmp/nubevenv/lib/python3.12/site-packages/fastapi/_body_limit.py:80: in __call__
+    await self.app(scope, receive, send)
+/tmp/nubevenv/lib/python3.12/site-packages/starlette/middleware/exceptions.py:63: in __call__
+    await wrap_app_handling_exceptions(self.app, conn)(scope, receive, send)
+/tmp/nubevenv/lib/python3.12/site-packages/starlette/_exception_handler.py:53: in wrapped_app
+    raise exc
+/tmp/nubevenv/lib/python3.12/site-packages/starlette/_exception_handler.py:42: in wrapped_app
+    await app(scope, receive, sender)
+/tmp/nubevenv/lib/python3.12/site-packages/fastapi/middleware/asyncexitstack.py:18: in __call__
+    await self.app(scope, receive, send)
+/tmp/nubevenv/lib/python3.12/site-packages/starlette/routing.py:683: in __call__
+    await self.middleware_stack(scope, receive, send)
+/tmp/nubevenv/lib/python3.12/site-packages/fastapi/routing.py:2929: in app
+    await route.handle(scope, receive, send)
+/tmp/nubevenv/lib/python3.12/site-packages/fastapi/routing.py:1375: in handle
+    await super().handle(scope, receive, send)
+/tmp/nubevenv/lib/python3.12/site-packages/starlette/routing.py:289: in handle
+    await self.app(scope, receive, send)
+/tmp/nubevenv/lib/python3.12/site-packages/fastapi/routing.py:175: in app
+    await wrap_app_handling_exceptions(app, request)(scope, receive, send)
+/tmp/nubevenv/lib/python3.12/site-packages/starlette/_exception_handler.py:53: in wrapped_app
+    raise exc
+/tmp/nubevenv/lib/python3.12/site-packages/starlette/_exception_handler.py:42: in wrapped_app
+    await app(scope, receive, sender)
+/tmp/nubevenv/lib/python3.12/site-packages/fastapi/routing.py:161: in app
+    response = await f(request)
+               ^^^^^^^^^^^^^^^^
+/tmp/nubevenv/lib/python3.12/site-packages/fastapi/routing.py:762: in app
+    raw_response = await run_endpoint_function(
+/tmp/nubevenv/lib/python3.12/site-packages/fastapi/routing.py:381: in run_endpoint_function
+    return await dependant.call(**values)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+app.py:6258: in fed_get_advertisement
+    auth = _fed_auth(request)
+           ^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+request = <starlette.requests.Request object at 0x7da5f51a8770>
+
+    def _fed_auth(request: Request) -> dict:
+        """Autentica un request de un peer federado.
+    
+        Verifica:
+        - X-Fed-Instance, X-Fed-Date, X-Fed-Nonce, X-Fed-Signature
+        - Skew < 300s
+        - Nonce no repetido
+        - Peer existe y está habilitado
+        - Firma válida
+    
+        Returns: dict con peer_id y peer_row
+        Raises: HTTPException 401/403 si falla
+        """
+        instance = request.headers.get("X-Fed-Instance", "")
+        date_str = request.headers.get("X-Fed-Date", "")
+        nonce = request.headers.get("X-Fed-Nonce", "")
+        signature = request.headers.get("X-Fed-Signature", "")
+    
+        if not all([instance, date_str, nonce, signature]):
+            raise HTTPException(401, "faltan headers de federación")
+    
+        # Verificar skew
+        try:
+            req_time = int(date_str)
+            skew = abs(time.time() - req_time)
+            if skew > federation.FED_MAX_SKEW_SECONDS:
+                raise HTTPException(401, f"skew de fecha excedido ({int(skew)}s > {federation.FED_MAX_SKEW_SECONDS}s)")
+        except ValueError:
+            raise HTTPException(401, "X-Fed-Date inválido")
+    
+        # Buscar el peer
+        with db() as c:
+            peer = c.execute(
+                "SELECT * FROM fed_peers WHERE peer_id=?",
+                (instance,)
+            ).fetchone()
+    
+        if not peer:
+            raise HTTPException(401, f"peer desconocido: {instance}")
+        if not peer["enabled"]:
+            raise HTTPException(403, f"peer {instance} está deshabilitado")
+    
+        # Verificar nonce (replay protection)
+        with db() as c:
+            existing = c.execute(
+                "SELECT 1 FROM fed_nonces WHERE nonce=? AND peer_id=?",
+                (nonce, instance)
+            ).fetchone()
+            if existing:
+                pass  # nonce repetido (posible replay)
+>           c.execute(
+                "INSERT INTO fed_nonces (nonce, peer_id) VALUES (?, ?)",
+                (nonce, instance)
+            )
+E           sqlite3.IntegrityError: UNIQUE constraint failed: fed_nonces.nonce
+
+app.py:5946: IntegrityError
+=============================== warnings summary ===============================
+app.py:3999
+  /home/agent/nubecita-wt-scheduler/app.py:3999: DeprecationWarning: 
+          on_event is deprecated, use lifespan event handlers instead.
+  
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+          
+    @app.on_event("startup")
+
+../../../tmp/nubevenv/lib/python3.12/site-packages/fastapi/applications.py:5039
+../../../tmp/nubevenv/lib/python3.12/site-packages/fastapi/applications.py:5039
+  /tmp/nubevenv/lib/python3.12/site-packages/fastapi/applications.py:5039: DeprecationWarning: 
+          on_event is deprecated, use lifespan event handlers instead.
+  
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+          
+    return self.router.on_event(event_type)  # ty: ignore[deprecated]
+
+app.py:7050
+  /home/agent/nubecita-wt-scheduler/app.py:7050: DeprecationWarning: 
+          on_event is deprecated, use lifespan event handlers instead.
+  
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+          
+    @app.on_event("startup")
+
+../../../tmp/nubevenv/lib/python3.12/site-packages/fastapi/testclient.py:1
+  /tmp/nubevenv/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+    from starlette.testclient import TestClient as TestClient  # noqa
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED test_w7.py::TestFedAuthSecurity::test_replay_nonce_rejected - sqlite3....
+!!!!!!!!!!!!!!!!!!!!!!!!!! stopping after 1 failures !!!!!!!!!!!!!!!!!!!!!!!!!!!
+1 failed, 20 passed, 5 warnings in 1.58s
+MATADO
+scheduler acepta no-interrumpible en federado: .....F
+=================================== FAILURES ===================================
+_ TestSchedulerRejectsFederatedForNonInterruptible.test_federated_node_rejected_for_non_interruptible _
+
+self = <test_w7.TestSchedulerRejectsFederatedForNonInterruptible testMethod=test_federated_node_rejected_for_non_interruptible>
+
+    def test_federated_node_rejected_for_non_interruptible(self):
+        """Un pedido no interrumpible no va a un nodo federado."""
+        # Crear candidatos: solo un nodo federado disponible
+        fed_node = {"id": "federated-peer1", "status": "online", "kind": "federated",
+                    "capacity_cpu": 100, "capacity_ram_mb": 100000, "capacity_disk_gb": 1000}
+        fed_cand = scheduler.Candidate(
+            node=fed_node,
+            assigned={"cpu": 0, "ram_mb": 0, "disk_gb": 0},
+            implemented=True,
+            labels={"origin": "federated", "class": "shared"}
+        )
+    
+        req = scheduler.Request(cpu=1, ram_mb=1024, disk_gb=10, interruptible=False)
+    
+        # Debe rechazar porque no es interrumpible
+        reason = scheduler.hard_filter(fed_cand, req)
+        self.assertIsNotNone(reason)
+>       self.assertIn("federado", reason.lower())
+E       AssertionError: 'federado' not found in 'nodo compartido: solo pedidos interrumpibles'
+
+test_w7.py:134: AssertionError
+=============================== warnings summary ===============================
+app.py:3999
+  /home/agent/nubecita-wt-scheduler/app.py:3999: DeprecationWarning: 
+          on_event is deprecated, use lifespan event handlers instead.
+  
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+          
+    @app.on_event("startup")
+
+../../../tmp/nubevenv/lib/python3.12/site-packages/fastapi/applications.py:5039
+../../../tmp/nubevenv/lib/python3.12/site-packages/fastapi/applications.py:5039
+  /tmp/nubevenv/lib/python3.12/site-packages/fastapi/applications.py:5039: DeprecationWarning: 
+          on_event is deprecated, use lifespan event handlers instead.
+  
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+          
+    return self.router.on_event(event_type)  # ty: ignore[deprecated]
+
+app.py:7050
+  /home/agent/nubecita-wt-scheduler/app.py:7050: DeprecationWarning: 
+          on_event is deprecated, use lifespan event handlers instead.
+  
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+          
+    @app.on_event("startup")
+
+../../../tmp/nubevenv/lib/python3.12/site-packages/fastapi/testclient.py:1
+  /tmp/nubevenv/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+    from starlette.testclient import TestClient as TestClient  # noqa
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED test_w7.py::TestSchedulerRejectsFederatedForNonInterruptible::test_federated_node_rejected_for_non_interruptible
+!!!!!!!!!!!!!!!!!!!!!!!!!! stopping after 1 failures !!!!!!!!!!!!!!!!!!!!!!!!!!!
+1 failed, 5 passed, 5 warnings in 0.94s
+MATADO
+delegacion no idempotente: ...............................F
+=================================== FAILURES ===================================
+___________________ TestFederationE2E.test_01_peering_setup ____________________
+
+self = <test_w7_e2e.TestFederationE2E testMethod=test_01_peering_setup>
+
+    def test_01_peering_setup(self):
+        """Admin de cada lado da de alta al otro como peer."""
+        # Obtener identidades
+        p_id = httpx.get(f"{self.provider}/fed/v1/identity").json()
+        c_id = httpx.get(f"{self.consumer}/fed/v1/identity").json()
+    
+        # Consumer da de alta a provider
+        r = httpx.post(f"{self.consumer}/admin/federation/peers", headers=self.cadm, json={
+            "peer_id": p_id["instance_id"],
+            "endpoint": self.provider,
+            "public_key": p_id["public_key"],
+            "role": "provider",
+            "share_enabled": True,
+            "max_cpu": 100,
+            "max_ram_mb": 100000,
+            "max_debt_credits": 1000.0,
+        }, timeout=10)
+>       self.assertEqual(r.status_code, 200, r.text)
+E       AssertionError: 403 != 200 : {"detail":"invalid admin token"}
+
+test_w7_e2e.py:58: AssertionError
+=============================== warnings summary ===============================
+app.py:3999
+  /home/agent/nubecita-wt-scheduler/app.py:3999: DeprecationWarning: 
+          on_event is deprecated, use lifespan event handlers instead.
+  
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+          
+    @app.on_event("startup")
+
+../../../tmp/nubevenv/lib/python3.12/site-packages/fastapi/applications.py:5039
+../../../tmp/nubevenv/lib/python3.12/site-packages/fastapi/applications.py:5039
+  /tmp/nubevenv/lib/python3.12/site-packages/fastapi/applications.py:5039: DeprecationWarning: 
+          on_event is deprecated, use lifespan event handlers instead.
+  
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+          
+    return self.router.on_event(event_type)  # ty: ignore[deprecated]
+
+app.py:7050
+  /home/agent/nubecita-wt-scheduler/app.py:7050: DeprecationWarning: 
+          on_event is deprecated, use lifespan event handlers instead.
+  
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+          
+    @app.on_event("startup")
+
+../../../tmp/nubevenv/lib/python3.12/site-packages/fastapi/testclient.py:1
+  /tmp/nubevenv/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+    from starlette.testclient import TestClient as TestClient  # noqa
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED test_w7_e2e.py::TestFederationE2E::test_01_peering_setup - AssertionEr...
+!!!!!!!!!!!!!!!!!!!!!!!!!! stopping after 1 failures !!!!!!!!!!!!!!!!!!!!!!!!!!!
+1 failed, 31 passed, 5 warnings in 1.75s
+MATADO
+ledger sin chequeo de seq: ...............................F
+=================================== FAILURES ===================================
+___________________ TestFederationE2E.test_01_peering_setup ____________________
+
+self = <test_w7_e2e.TestFederationE2E testMethod=test_01_peering_setup>
+
+    def test_01_peering_setup(self):
+        """Admin de cada lado da de alta al otro como peer."""
+        # Obtener identidades
+        p_id = httpx.get(f"{self.provider}/fed/v1/identity").json()
+        c_id = httpx.get(f"{self.consumer}/fed/v1/identity").json()
+    
+        # Consumer da de alta a provider
+        r = httpx.post(f"{self.consumer}/admin/federation/peers", headers=self.cadm, json={
+            "peer_id": p_id["instance_id"],
+            "endpoint": self.provider,
+            "public_key": p_id["public_key"],
+            "role": "provider",
+            "share_enabled": True,
+            "max_cpu": 100,
+            "max_ram_mb": 100000,
+            "max_debt_credits": 1000.0,
+        }, timeout=10)
+>       self.assertEqual(r.status_code, 200, r.text)
+E       AssertionError: 403 != 200 : {"detail":"invalid admin token"}
+
+test_w7_e2e.py:58: AssertionError
+=============================== warnings summary ===============================
+app.py:3999
+  /home/agent/nubecita-wt-scheduler/app.py:3999: DeprecationWarning: 
+          on_event is deprecated, use lifespan event handlers instead.
+  
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+          
+    @app.on_event("startup")
+
+../../../tmp/nubevenv/lib/python3.12/site-packages/fastapi/applications.py:5039
+../../../tmp/nubevenv/lib/python3.12/site-packages/fastapi/applications.py:5039
+  /tmp/nubevenv/lib/python3.12/site-packages/fastapi/applications.py:5039: DeprecationWarning: 
+          on_event is deprecated, use lifespan event handlers instead.
+  
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+          
+    return self.router.on_event(event_type)  # ty: ignore[deprecated]
+
+app.py:7050
+  /home/agent/nubecita-wt-scheduler/app.py:7050: DeprecationWarning: 
+          on_event is deprecated, use lifespan event handlers instead.
+  
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+          
+    @app.on_event("startup")
+
+../../../tmp/nubevenv/lib/python3.12/site-packages/fastapi/testclient.py:1
+  /tmp/nubevenv/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+    from starlette.testclient import TestClient as TestClient  # noqa
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED test_w7_e2e.py::TestFederationE2E::test_01_peering_setup - AssertionEr...
+!!!!!!!!!!!!!!!!!!!!!!!!!! stopping after 1 failures !!!!!!!!!!!!!!!!!!!!!!!!!!!
+1 failed, 31 passed, 5 warnings in 1.85s
+MATADO
+provider ignora max_debt: ..F
+=================================== FAILURES ===================================
+_________________ TestDebtBurst.test_burst_delegations_limited _________________
+
+self = <test_w72.TestDebtBurst testMethod=test_burst_delegations_limited>
+
+    def test_burst_delegations_limited(self):
+        """6 POST /fed/v1/delegations en paralelo → exactamente 2 aceptadas."""
+        import secrets
+    
+        def create_delegation(i):
+            delegation_id = f"del_burst_{secrets.token_hex(8)}_{i}"
+            body = {
+                "delegation_id": delegation_id,
+                "cpu": 1,
+                "ram_mb": 1024,
+                "disk_gb": 10,
+                "ssh_keys": [],
+                "user_ref": f"u:burst_{i}",
+            }
+            result = signed_call(self.A, self.B.url, "POST", "/fed/v1/delegations", body)
+            return result
+    
+        # Lanzar 6 requests en paralelo
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as executor:
+            futures = [executor.submit(create_delegation, i) for i in range(6)]
+            results = [f.result() for f in futures]
+    
+        # Contar cuántas fueron aceptadas (200) vs rechazadas (402)
+        accepted = sum(1 for r in results if r["code"] < 300)
+        rejected = sum(1 for r in results if r["code"] == 402)
+    
+        # Con el fix (BEGIN IMMEDIATE + delegaciones vivas en el tope):
+        # exactamente 2 deben ser aceptadas
+>       self.assertEqual(accepted, 2, f"Expected exactly 2 accepted, got {accepted}. Results: {results}")
+E       AssertionError: 6 != 2 : Expected exactly 2 accepted, got 6. Results: [{'code': 200, 'text': '{"delegation_id": "del_burst_550f7e836a0a44d3_0", "status": "provisioning", "ssh_reach": {}}'}, {'code': 200, 'text': '{"delegation_id": "del_burst_a956dad57c229ba4_1", "status": "provisioning", "ssh_reach": {}}'}, {'code': 200, 'text': '{"delegation_id": "del_burst_b494e3eeabbf8dd3_2", "status": "provisioning", "ssh_reach": {}}'}, {'code': 200, 'text': '{"delegation_id": "del_burst_75e67c639d393275_3", "status": "provisioning", "ssh_reach": {}}'}, {'code': 200, 'text': '{"delegation_id": "del_burst_60aee9192ddab980_4", "status": "provisioning", "ssh_reach": {}}'}, {'code': 200, 'text': '{"delegation_id": "del_burst_aa111c5c8c59cb25_5", "status": "provisioning", "ssh_reach": {}}'}]
+
+test_w72.py:475: AssertionError
+---------------------------- Captured stdout setup -----------------------------
+[agent] starting loop for node agent-pc-aula-b-7fcb617f
+----------------------------- Captured stdout call -----------------------------
+[agent] received command 1: create_vm
+[agent] command 1 result: ok=True
+--------------------------- Captured stderr teardown ---------------------------
+[poll] error: Remote end closed connection without response
+=========================== short test summary info ============================
+FAILED test_w72.py::TestDebtBurst::test_burst_delegations_limited - Assertion...
+!!!!!!!!!!!!!!!!!!!!!!!!!! stopping after 1 failures !!!!!!!!!!!!!!!!!!!!!!!!!!!
+1 failed, 2 passed in 21.22s
+MATADO
+consumer acepta ssh_reach sin validar: ...........................F
+=================================== FAILURES ===================================
+_______________ TestSshReachValidation.test_link_local_rejected ________________
+
+self = <test_w7.TestSshReachValidation testMethod=test_link_local_rejected>
+
+    def test_link_local_rejected(self):
+        """Link-local es rechazado."""
+>       self.assertFalse(
+            federation.validate_ssh_reach({"host": "169.254.1.1", "port": 22})
+        )
+E       AssertionError: True is not false
+
+test_w7.py:444: AssertionError
+=============================== warnings summary ===============================
+app.py:3999
+  /home/agent/nubecita-wt-scheduler/app.py:3999: DeprecationWarning: 
+          on_event is deprecated, use lifespan event handlers instead.
+  
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+          
+    @app.on_event("startup")
+
+../../../tmp/nubevenv/lib/python3.12/site-packages/fastapi/applications.py:5039
+../../../tmp/nubevenv/lib/python3.12/site-packages/fastapi/applications.py:5039
+  /tmp/nubevenv/lib/python3.12/site-packages/fastapi/applications.py:5039: DeprecationWarning: 
+          on_event is deprecated, use lifespan event handlers instead.
+  
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+          
+    return self.router.on_event(event_type)  # ty: ignore[deprecated]
+
+app.py:7050
+  /home/agent/nubecita-wt-scheduler/app.py:7050: DeprecationWarning: 
+          on_event is deprecated, use lifespan event handlers instead.
+  
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+          
+    @app.on_event("startup")
+
+../../../tmp/nubevenv/lib/python3.12/site-packages/fastapi/testclient.py:1
+  /tmp/nubevenv/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+    from starlette.testclient import TestClient as TestClient  # noqa
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED test_w7.py::TestSshReachValidation::test_link_local_rejected - Asserti...
+!!!!!!!!!!!!!!!!!!!!!!!!!! stopping after 1 failures !!!!!!!!!!!!!!!!!!!!!!!!!!!
+1 failed, 27 passed, 5 warnings in 1.25s
+MATADO
+peer opera delegacion ajena: ...............................F
+=================================== FAILURES ===================================
+___________________ TestFederationE2E.test_01_peering_setup ____________________
+
+self = <test_w7_e2e.TestFederationE2E testMethod=test_01_peering_setup>
+
+    def test_01_peering_setup(self):
+        """Admin de cada lado da de alta al otro como peer."""
+        # Obtener identidades
+        p_id = httpx.get(f"{self.provider}/fed/v1/identity").json()
+        c_id = httpx.get(f"{self.consumer}/fed/v1/identity").json()
+    
+        # Consumer da de alta a provider
+        r = httpx.post(f"{self.consumer}/admin/federation/peers", headers=self.cadm, json={
+            "peer_id": p_id["instance_id"],
+            "endpoint": self.provider,
+            "public_key": p_id["public_key"],
+            "role": "provider",
+            "share_enabled": True,
+            "max_cpu": 100,
+            "max_ram_mb": 100000,
+            "max_debt_credits": 1000.0,
+        }, timeout=10)
+>       self.assertEqual(r.status_code, 200, r.text)
+E       AssertionError: 403 != 200 : {"detail":"invalid admin token"}
+
+test_w7_e2e.py:58: AssertionError
+=============================== warnings summary ===============================
+app.py:3999
+  /home/agent/nubecita-wt-scheduler/app.py:3999: DeprecationWarning: 
+          on_event is deprecated, use lifespan event handlers instead.
+  
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+          
+    @app.on_event("startup")
+
+../../../tmp/nubevenv/lib/python3.12/site-packages/fastapi/applications.py:5039
+../../../tmp/nubevenv/lib/python3.12/site-packages/fastapi/applications.py:5039
+  /tmp/nubevenv/lib/python3.12/site-packages/fastapi/applications.py:5039: DeprecationWarning: 
+          on_event is deprecated, use lifespan event handlers instead.
+  
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+          
+    return self.router.on_event(event_type)  # ty: ignore[deprecated]
+
+app.py:7050
+  /home/agent/nubecita-wt-scheduler/app.py:7050: DeprecationWarning: 
+          on_event is deprecated, use lifespan event handlers instead.
+  
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+          
+    @app.on_event("startup")
+
+../../../tmp/nubevenv/lib/python3.12/site-packages/fastapi/testclient.py:1
+  /tmp/nubevenv/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+    from starlette.testclient import TestClient as TestClient  # noqa
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED test_w7_e2e.py::TestFederationE2E::test_01_peering_setup - AssertionEr...
+!!!!!!!!!!!!!!!!!!!!!!!!!! stopping after 1 failures !!!!!!!!!!!!!!!!!!!!!!!!!!!
+1 failed, 31 passed, 5 warnings in 1.79s
+MATADO
+=== Mutantes W7.1 ===
+federated fuera de PROVIDER_KINDS: [agent] starting loop for node agent-pc-aula-b-f4dae1bb
+[agent] received command 1: create_vm
+[agent] command 1 result: ok=True
+MATADO
+consumer no verifica firma de la respuesta: .........F
+=================================== FAILURES ===================================
+_________ MitmTamper.test_body_alterado_con_firma_original_se_rechaza __________
+
+self = <test_w73.MitmTamper testMethod=test_body_alterado_con_firma_original_se_rechaza>
+
+    def test_body_alterado_con_firma_original_se_rechaza(self):
+        r = httpx.post(f"{self.A.url}/vm", headers=self.cli, timeout=30,
+                       json={"cpu": 1, "ram_gb": 1, "disk_gb": 10, "interruptible": True})
+        self.assertEqual(r.status_code, 200, r.text)
+        vmid = r.json()["vmid"]
+        # precondicion: la VM existe y corre del lado B (el ataque es solo sobre la respuesta)
+        ok = wait(lambda: self.B.q("SELECT 1 FROM resources WHERE kind='vm' AND status='running'") and "ok", 30)
+        self.assertEqual(ok, "ok", "precondicion: B no levantó la VM")
+        wait(lambda: self.P.tampered >= 3 and "ok", 30)
+        self.assertGreaterEqual(self.P.tampered, 3, "precondicion: A nunca consultó el status vía el proxy")
+        time.sleep(4)
+        dump = json.dumps([self.A.q("SELECT * FROM fed_delegations"),
+                           self.A.q("SELECT * FROM resources WHERE kind='vm' AND ref_id=?", (str(vmid),))])
+>       self.assertNotIn(ATTACKER, dump, "A guardó un ssh_reach alterado en el camino (firma no verificada)")
+E       AssertionError: '203.0.113.66' unexpectedly found in '[[{"delegation_id": "del_0e08d640e890c7db60ae0aee", "peer_id": "8e590715f33146a57212c827ecf89c0e", "user_ref": "u:05b2047a378f939f3ed25423", "cpu": 1, "ram_mb": 1024, "disk_gb": 10, "status": "running", "local_vmid": "6100", "ssh_reach_json": "{\\"host\\": \\"203.0.113.66\\", \\"port\\": 22}", "created_at": "2026-12-02 14:18:25", "updated_at": "2026-12-02 14:18:30", "last_seen_at": "2026-12-02 14:18:33"}], [{"id": 1, "client_id": "eve", "kind": "vm", "ref_id": "6100", "name": "vm-eve-6100", "cpu": 1, "ram_mb": 1024, "disk_gb": 10, "status": "running", "host_id": "i20nxu", "created_at": "2026-12-02 14:18:25", "gpu_mapping": null, "gpu_model": null, "status_reason": null, "gone_sweep_count": 0, "interruptible": 1, "node_id": "federated-8e590715f33146a57212c827ecf89c0e"}]]' : A guardó un ssh_reach alterado en el camino (firma no verificada)
+
+test_w73.py:99: AssertionError
+---------------------------- Captured stdout setup -----------------------------
+[agent] starting loop for node agent-pc-aula-b-21eed675
+----------------------------- Captured stdout call -----------------------------
+[agent] received command 1: create_vm
+[agent] command 1 result: ok=True
+=========================== short test summary info ============================
+FAILED test_w73.py::MitmTamper::test_body_alterado_con_firma_original_se_rechaza
+!!!!!!!!!!!!!!!!!!!!!!!!!! stopping after 1 failures !!!!!!!!!!!!!!!!!!!!!!!!!!!
+1 failed, 9 passed in 62.75s (0:01:02)
+MATADO
+consumer no verifica firma UsageReport: [agent] starting loop for node agent-pc-aula-b-534ca11a
+[agent] received command 1: create_vm
+[agent] command 1 result: ok=True
+[agent] received command 2: stop
+[agent] command 2 result: ok=True
+[agent] received command 3: start
+[agent] command 3 result: ok=True
+[agent] received command 4: suspend
+[agent] command 4 result: ok=True
+[agent] received command 5: resume
+[agent] command 5 result: ok=True
+[agent] received command 6: create_vm
+[agent] command 6 result: ok=True
+MATADO
+consumer no verifica prev_hash: [agent] starting loop for node agent-pc-aula-b-1b672df6
+[agent] received command 1: create_vm
+[agent] command 1 result: ok=True
+[agent] received command 2: stop
+[agent] command 2 result: ok=True
+[agent] received command 3: start
+[agent] command 3 result: ok=True
+[agent] received command 4: suspend
+[agent] command 4 result: ok=True
+[agent] received command 5: resume
+[agent] command 5 result: ok=True
+[agent] received command 6: create_vm
+[agent] command 6 result: ok=True
+MATADO
+refresco no refleja paused: [agent] starting loop for node agent-pc-aula-b-ac723339
+[agent] received command 1: create_vm
+[agent] command 1 result: ok=True
+[agent] received command 2: stop
+[agent] command 2 result: ok=True
+[agent] received command 3: start
+[agent] command 3 result: ok=True
+[agent] received command 4: suspend
+[agent] command 4 result: ok=True
+[agent] received command 5: create_vm
+[agent] command 5 result: ok=True
+[agent] received command 6: suspend
+[agent] command 6 result: ok=True
+MATADO
+par muerto no falla VM: [agent] starting loop for node agent-pc-aula-b-9ce3db11
+[agent] received command 1: create_vm
+[agent] command 1 result: ok=True
+[agent] received command 2: stop
+[agent] command 2 result: ok=True
+[agent] received command 3: start
+[agent] command 3 result: ok=True
+[agent] received command 4: suspend
+[agent] command 4 result: ok=True
+[agent] received command 5: resume
+[agent] command 5 result: ok=True
+[agent] received command 6: create_vm
+[agent] command 6 result: ok=True
+MATADO
+tope deuda sin costo estimado: ..[agent] received command 1: create_vm
+[agent] command 1 result: ok=True
+F
+=================================== FAILURES ===================================
+_________________ TestDebtBurst.test_burst_delegations_limited _________________
+
+self = <test_w72.TestDebtBurst testMethod=test_burst_delegations_limited>
+
+    def test_burst_delegations_limited(self):
+        """6 POST /fed/v1/delegations en paralelo → exactamente 2 aceptadas."""
+        import secrets
+    
+        def create_delegation(i):
+            delegation_id = f"del_burst_{secrets.token_hex(8)}_{i}"
+            body = {
+                "delegation_id": delegation_id,
+                "cpu": 1,
+                "ram_mb": 1024,
+                "disk_gb": 10,
+                "ssh_keys": [],
+                "user_ref": f"u:burst_{i}",
+            }
+            result = signed_call(self.A, self.B.url, "POST", "/fed/v1/delegations", body)
+            return result
+    
+        # Lanzar 6 requests en paralelo
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as executor:
+            futures = [executor.submit(create_delegation, i) for i in range(6)]
+            results = [f.result() for f in futures]
+    
+        # Contar cuántas fueron aceptadas (200) vs rechazadas (402)
+        accepted = sum(1 for r in results if r["code"] < 300)
+        rejected = sum(1 for r in results if r["code"] == 402)
+    
+        # Con el fix (BEGIN IMMEDIATE + delegaciones vivas en el tope):
+        # exactamente 2 deben ser aceptadas
+>       self.assertEqual(accepted, 2, f"Expected exactly 2 accepted, got {accepted}. Results: {results}")
+E       AssertionError: 3 != 2 : Expected exactly 2 accepted, got 3. Results: [{'code': 200, 'text': '{"delegation_id": "del_burst_68561369fa6da406_0", "status": "provisioning", "ssh_reach": {}}'}, {'code': 402, 'text': '{"detail":"deuda total excede límite (0.00 + 0.18 + 0.06 > 0.15)"}'}, {'code': 402, 'text': '{"detail":"deuda total excede límite (0.00 + 0.18 + 0.06 > 0.15)"}'}, {'code': 200, 'text': '{"delegation_id": "del_burst_5b58180b25ebf190_3", "status": "provisioning", "ssh_reach": {}}'}, {'code': 200, 'text': '{"delegation_id": "del_burst_5dd3d0745a5dc6d6_4", "status": "provisioning", "ssh_reach": {}}'}, {'code': 402, 'text': '{"detail":"deuda total excede límite (0.00 + 0.18 + 0.06 > 0.15)"}'}]
+
+test_w72.py:475: AssertionError
+---------------------------- Captured stdout setup -----------------------------
+[agent] starting loop for node agent-pc-aula-b-371f0f7f
+--------------------------- Captured stderr teardown ---------------------------
+[poll] error: Remote end closed connection without response
+=========================== short test summary info ============================
+FAILED test_w72.py::TestDebtBurst::test_burst_delegations_limited - Assertion...
+!!!!!!!!!!!!!!!!!!!!!!!!!! stopping after 1 failures !!!!!!!!!!!!!!!!!!!!!!!!!!!
+1 failed, 2 passed in 22.69s
+MATADO
+=== Fin mutantes W7.1 ===
+sin chequeo credits vs esperado: F
+=================================== FAILURES ===================================
+__________ TestInflatedCredits.test_inflated_credits_becomes_disputed __________
+
+self = <test_w72.TestInflatedCredits testMethod=test_inflated_credits_becomes_disputed>
+
+    def test_inflated_credits_becomes_disputed(self):
+        """Un report con credits ×20 del esperado queda disputed, sin contra-firma."""
+        # Crear una VM federada primero
+        r = httpx.post(f"{self.A.url}/vm", headers=self.cli, timeout=30,
+                       json={"cpu": 1, "ram_gb": 1, "disk_gb": 10, "interruptible": True})
+        self.assertEqual(r.status_code, 200, r.text)
+        vmid = r.json()["vmid"]
+    
+        # Esperar que esté running
+        ok = wait(lambda: self.A.q("SELECT status FROM resources WHERE kind='vm' AND ref_id=?",
+                                   (str(vmid),))[0]["status"] == "running" and "ok", 30)
+        self.assertEqual(ok, "ok")
+    
+        # Obtener la delegación
+        deleg = self.A.q("SELECT * FROM fed_delegations WHERE local_vmid=?", (str(vmid),))
+        self.assertTrue(deleg, "no existe la delegación")
+        delegation_id = deleg[0]["delegation_id"]
+    
+        # Esperar que haya al menos un asiento (el provider ya envió alguno)
+        # Esto evita race conditions con el usage report loop
+        ok = wait(lambda: self.A.q("SELECT * FROM fed_ledger WHERE peer_id=? ORDER BY seq DESC LIMIT 1",
+                                   (self.ib["instance_id"],)), 15)
+    
+        # Obtener el último asiento JUSTO antes de enviar
+        last = self.A.q("SELECT * FROM fed_ledger WHERE peer_id=? ORDER BY seq DESC LIMIT 1",
+                        (self.ib["instance_id"],))
+    
+        if last:
+            prev_hash = f"sha256:{self._entry_hash(last[0])}"
+            new_seq = last[0]["seq"] + 1
+        else:
+            prev_hash = "genesis"
+            new_seq = 1
+    
+        # Calcular el costo esperado por 1 hora (con descuento interrumpible)
+        # El consumer debería calcular ~0.055 cr/h (1 cpu * 0.1 + 1 ram_gb * 0.01) * 0.5
+        expected_credits = 0.055
+    
+        # El provider hostil reporta credits ×20 (1.1 en vez de ~0.055)
+        inflated_credits = expected_credits * 20
+    
+        # Crear el UsageReport con firma válida
+        # Usar el último period_to como period_from para no solapar con asientos existentes
+        if last:
+            period_from = last[0]["period_to"]
+        else:
+            period_from = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() - 3600))
+        period_to = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
+    
+        entry_hash = self._compute_entry_hash(
+            self.ib["instance_id"], new_seq, delegation_id,
+            period_from, period_to, 1, 1024, inflated_credits, prev_hash
+        )
+        # Firma con la clave del provider B
+        signature = self._sign_with_b(entry_hash)
+    
+        body = {
+            "seq": new_seq,
+            "prev_hash": prev_hash,
+            "delegation_id": delegation_id,
+            "period_from": period_from,
+            "period_to": period_to,
+            "cpu": 1,
+            "ram_mb": 1024,
+            "credits": inflated_credits,
+            "signature": signature,
+        }
+    
+        # Enviar el report (firmado por B, al consumer A)
+        result = signed_call(self.B, self.A.url, "POST", "/fed/v1/usage-reports", body)
+    
+        # Debe ser 409 disputed
+>       self.assertEqual(result["code"], 409, f"inflated credits accepted: {result}")
+E       AssertionError: 200 != 409 : inflated credits accepted: {'code': 200, 'text': '{"status": "confirmed", "seq": 2, "consumer_signature": "kzlH2mSq0TSCcBzj3ecXu4RMoJ7LcmHtNiiKW/DvOmZUt6FHmBZqwKxEwIV2CtlMyyY3NnLM/KLrDl/dHOBuAQ=="}'}
+
+test_w72.py:192: AssertionError
+---------------------------- Captured stdout setup -----------------------------
+[agent] starting loop for node agent-pc-aula-b-ee6d1490
+----------------------------- Captured stdout call -----------------------------
+[agent] received command 1: create_vm
+[agent] command 1 result: ok=True
+--------------------------- Captured stderr teardown ---------------------------
+[poll] error: Remote end closed connection without response
+=========================== short test summary info ============================
+FAILED test_w72.py::TestInflatedCredits::test_inflated_credits_becomes_disputed
+!!!!!!!!!!!!!!!!!!!!!!!!!! stopping after 1 failures !!!!!!!!!!!!!!!!!!!!!!!!!!!
+1 failed in 10.93s
+MATADO
+respuesta sin binding al request_nonce: F
+=================================== FAILURES ===================================
+__________ TestInflatedCredits.test_inflated_credits_becomes_disputed __________
+
+self = <test_w72.TestInflatedCredits testMethod=test_inflated_credits_becomes_disputed>
+
+    def test_inflated_credits_becomes_disputed(self):
+        """Un report con credits ×20 del esperado queda disputed, sin contra-firma."""
+        # Crear una VM federada primero
+        r = httpx.post(f"{self.A.url}/vm", headers=self.cli, timeout=30,
+                       json={"cpu": 1, "ram_gb": 1, "disk_gb": 10, "interruptible": True})
+        self.assertEqual(r.status_code, 200, r.text)
+        vmid = r.json()["vmid"]
+    
+        # Esperar que esté running
+        ok = wait(lambda: self.A.q("SELECT status FROM resources WHERE kind='vm' AND ref_id=?",
+                                   (str(vmid),))[0]["status"] == "running" and "ok", 30)
+>       self.assertEqual(ok, "ok")
+E       AssertionError: False != 'ok'
+
+test_w72.py:131: AssertionError
+---------------------------- Captured stdout setup -----------------------------
+[agent] starting loop for node agent-pc-aula-b-96050ead
+----------------------------- Captured stdout call -----------------------------
+[agent] received command 1: create_vm
+[agent] command 1 result: ok=True
+--------------------------- Captured stderr teardown ---------------------------
+[poll] error: Remote end closed connection without response
+=========================== short test summary info ============================
+FAILED test_w72.py::TestInflatedCredits::test_inflated_credits_becomes_disputed
+!!!!!!!!!!!!!!!!!!!!!!!!!! stopping after 1 failures !!!!!!!!!!!!!!!!!!!!!!!!!!!
+1 failed in 32.84s
+MATADO
+deuda sin delegaciones vivas: ..F
+=================================== FAILURES ===================================
+_________________ TestDebtBurst.test_burst_delegations_limited _________________
+
+self = <test_w72.TestDebtBurst testMethod=test_burst_delegations_limited>
+
+    def test_burst_delegations_limited(self):
+        """6 POST /fed/v1/delegations en paralelo → exactamente 2 aceptadas."""
+        import secrets
+    
+        def create_delegation(i):
+            delegation_id = f"del_burst_{secrets.token_hex(8)}_{i}"
+            body = {
+                "delegation_id": delegation_id,
+                "cpu": 1,
+                "ram_mb": 1024,
+                "disk_gb": 10,
+                "ssh_keys": [],
+                "user_ref": f"u:burst_{i}",
+            }
+            result = signed_call(self.A, self.B.url, "POST", "/fed/v1/delegations", body)
+            return result
+    
+        # Lanzar 6 requests en paralelo
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as executor:
+            futures = [executor.submit(create_delegation, i) for i in range(6)]
+            results = [f.result() for f in futures]
+    
+        # Contar cuántas fueron aceptadas (200) vs rechazadas (402)
+        accepted = sum(1 for r in results if r["code"] < 300)
+        rejected = sum(1 for r in results if r["code"] == 402)
+    
+        # Con el fix (BEGIN IMMEDIATE + delegaciones vivas en el tope):
+        # exactamente 2 deben ser aceptadas
+>       self.assertEqual(accepted, 2, f"Expected exactly 2 accepted, got {accepted}. Results: {results}")
+E       AssertionError: 6 != 2 : Expected exactly 2 accepted, got 6. Results: [{'code': 200, 'text': '{"delegation_id": "del_burst_e7e088284060b767_0", "status": "provisioning", "ssh_reach": {}}'}, {'code': 200, 'text': '{"delegation_id": "del_burst_ceaf99b584bdca00_1", "status": "provisioning", "ssh_reach": {}}'}, {'code': 200, 'text': '{"delegation_id": "del_burst_742653913c2d6309_2", "status": "provisioning", "ssh_reach": {}}'}, {'code': 200, 'text': '{"delegation_id": "del_burst_87e97482cd77af77_3", "status": "provisioning", "ssh_reach": {}}'}, {'code': 200, 'text': '{"delegation_id": "del_burst_929a70a6e0dfc688_4", "status": "provisioning", "ssh_reach": {}}'}, {'code': 200, 'text': '{"delegation_id": "del_burst_103d8649b9a145c7_5", "status": "provisioning", "ssh_reach": {}}'}]
+
+test_w72.py:475: AssertionError
+---------------------------- Captured stdout setup -----------------------------
+[agent] starting loop for node agent-pc-aula-b-1cba6d92
+--------------------------- Captured stderr teardown ---------------------------
+[poll] error: Remote end closed connection without response
+=========================== short test summary info ============================
+FAILED test_w72.py::TestDebtBurst::test_burst_delegations_limited - Assertion...
+!!!!!!!!!!!!!!!!!!!!!!!!!! stopping after 1 failures !!!!!!!!!!!!!!!!!!!!!!!!!!!
+1 failed, 2 passed in 21.97s
+MATADO
+sin limpieza al volver par: ...F
+=================================== FAILURES ===================================
+______________ TestOrphanedVM.test_orphan_cleanup_on_peer_return _______________
+
+self = <test_w72.TestOrphanedVM testMethod=test_orphan_cleanup_on_peer_return>
+
+    def test_orphan_cleanup_on_peer_return(self):
+        """Matar B, A marca failed, levantar B con misma DB → cleanup."""
+        # Crear B con DB y clave específicas
+        B = Inst("provider", {"FED_USAGE_INTERVAL": "999", "HEARTBEAT_INTERVAL": "1",
+                              "AGENT_POLL_TIMEOUT": "1", "FED_DELEGATION_LEASE_SECONDS": "10"},
+                 db_path=self.db_b, key_path=self.key_b)
+        A = Inst("consumer", {"FED_PEER_DEAD_SECONDS": "5", "HEARTBEAT_INTERVAL": "1"})
+    
+        try:
+            for I in (A, B):
+                r = httpx.patch(f"{I.url}/admin/nodes/pve-1", headers=I.h, json={"status": "drain"}, timeout=20)
+                assert r.status_code == 200, r.text
+    
+            tok = httpx.post(f"{B.url}/admin/agent-tokens", headers=B.h, timeout=20).json()["token"]
+            d = httpx.post(f"{B.url}/agent/enroll", timeout=20, json={"token": tok, "hostname": "pc-aula-b",
+                           "cpu": 16, "ram_mb": 32768, "disk_gb": 500}).json()
+            r = httpx.patch(f"{B.url}/admin/nodes/{d['node_id']}", headers=B.h, timeout=20,
+                            json={"labels": {"class": "shared"}})
+            assert r.status_code == 200, r.text
+    
+            owner = Owner()
+            agent = na.Agent(B.url, d["node_id"], d["credential"], na.FakeRuntime(), owner_policy=owner)
+            agent._advertise_host = "192.0.2.70"
+            threading.Thread(target=agent.run, daemon=True).start()
+    
+            ia, ib = (httpx.get(f"{I.url}/fed/v1/identity", timeout=10).json() for I in (A, B))
+    
+            r = httpx.post(f"{A.url}/admin/federation/peers", headers=A.h, timeout=20, json={
+                "peer_id": ib["instance_id"], "endpoint": B.url, "public_key": ib["public_key"], "role": "provider",
+                "share_enabled": True, "max_cpu": 8, "max_ram_mb": 16384, "max_debt_credits": 1000.0})
+            assert r.status_code == 200, r.text
+            r = httpx.post(f"{B.url}/admin/federation/peers", headers=B.h, timeout=20, json={
+                "peer_id": ia["instance_id"], "endpoint": A.url, "public_key": ia["public_key"], "role": "consumer",
+                "share_enabled": True, "max_cpu": 8, "max_ram_mb": 16384, "max_debt_credits": 1000.0})
+            assert r.status_code == 200, r.text
+    
+            r = httpx.post(f"{A.url}/admin/users", headers=A.h, timeout=20, json={
+                "username": "charlie", "password": "password-charlie", "role": "client", "cpu_quota": 16,
+                "ram_quota_mb": 32768, "disk_quota_gb": 500, "max_vms": 10,
+                "ssh_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIW73 charlie@test"})
+            assert r.status_code == 200, r.text
+            cli = {"Authorization": f"Bearer {r.json()['token']}"}
+            r = httpx.post(f"{A.url}/admin/users/charlie/credits", headers=A.h, json={"amount": 10000}, timeout=20)
+            assert r.status_code == 200, r.text
+    
+            # Crear una VM federada
+            r = httpx.post(f"{A.url}/vm", headers=cli, timeout=30,
+                           json={"cpu": 1, "ram_gb": 1, "disk_gb": 10, "interruptible": True})
+            self.assertEqual(r.status_code, 200, r.text)
+            vmid = r.json()["vmid"]
+    
+            ok = wait(lambda: A.q("SELECT status FROM resources WHERE kind='vm' AND ref_id=?",
+                                  (str(vmid),))[0]["status"] == "running" and "ok", 30)
+            self.assertEqual(ok, "ok")
+    
+            deleg = A.q("SELECT delegation_id FROM fed_delegations WHERE local_vmid=?", (str(vmid),))
+            delegation_id = deleg[0]["delegation_id"]
+    
+            # 1. Matar B
+            agent._running = False
+            B.kill()
+    
+            # 2. Esperar que A marque la VM como failed
+            ok = wait(lambda: A.q("SELECT status FROM resources WHERE kind='vm' AND ref_id=?",
+                                  (str(vmid),))[0]["status"] == "failed" and "ok", 30)
+            self.assertEqual(ok, "ok", "A no marcó la VM como failed")
+    
+            # Verificar que la delegación quedó como orphaned_pending_delete
+            deleg_status = A.q("SELECT status FROM fed_delegations WHERE delegation_id=?", (delegation_id,))
+            self.assertEqual(deleg_status[0]["status"], "orphaned_pending_delete",
+                            f"Expected orphaned_pending_delete, got {deleg_status[0]['status']}")
+    
+            # 3. Levantar B de nuevo con la MISMA DB y clave
+            B2 = Inst("provider", {"FED_USAGE_INTERVAL": "999", "HEARTBEAT_INTERVAL": "1",
+                                   "AGENT_POLL_TIMEOUT": "1"},
+                      db_path=self.db_b, key_path=self.key_b)
+    
+            # Re-crear el agente con las mismas credenciales
+            agent2 = na.Agent(B2.url, d["node_id"], d["credential"], na.FakeRuntime(), owner_policy=owner)
+            agent2._advertise_host = "192.0.2.70"
+            threading.Thread(target=agent2.run, daemon=True).start()
+    
+            # Actualizar el endpoint en A (el puerto cambió)
+            r = httpx.patch(f"{A.url}/admin/federation/peers/{ib['instance_id']}", headers=A.h,
+                           json={"endpoint": B2.url}, timeout=20)
+            assert r.status_code == 200, r.text
+    
+            # 4. Esperar que A envíe el delete y la delegación quede deleted
+            # Dar tiempo al heartbeat de A para detectar que B volvió (HEARTBEAT_INTERVAL=1)
+            ok = wait(lambda: A.q("SELECT status FROM fed_delegations WHERE delegation_id=?",
+                                  (delegation_id,))[0]["status"] == "deleted" and "ok", 40)
+>           self.assertEqual(ok, "ok", f"La delegación no quedó deleted tras el return del par. Status actual: {A.q('SELECT status FROM fed_delegations WHERE delegation_id=?', (delegation_id,))}")
+E           AssertionError: False != 'ok' : La delegación no quedó deleted tras el return del par. Status actual: [{'status': 'orphaned_pending_delete'}]
+
+test_w72.py:583: AssertionError
+----------------------------- Captured stdout call -----------------------------
+[agent] starting loop for node agent-pc-aula-b-3f1a6572
+[agent] received command 1: create_vm
+[agent] command 1 result: ok=True
+[agent] starting loop for node agent-pc-aula-b-3f1a6572
+----------------------------- Captured stderr call -----------------------------
+[poll] error: Remote end closed connection without response
+[poll] error: Remote end closed connection without response
+=========================== short test summary info ============================
+FAILED test_w72.py::TestOrphanedVM::test_orphan_cleanup_on_peer_return - Asse...
+!!!!!!!!!!!!!!!!!!!!!!!!!! stopping after 1 failures !!!!!!!!!!!!!!!!!!!!!!!!!!!
+1 failed, 3 passed in 75.96s (0:01:15)
+MATADO
+ssh_keys sin sanitizar: ....F
+=================================== FAILURES ===================================
+_______ TestSSHKeysSanitization.test_ssh_keys_malicious_options_stripped _______
+
+self = <test_w72.TestSSHKeysSanitization testMethod=test_ssh_keys_malicious_options_stripped>
+
+    def test_ssh_keys_malicious_options_stripped(self):
+        """ssh_keys con command=, environment=, from= → descartadas/sanitizadas."""
+        import secrets
+    
+        # Claves válidas
+        valid_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey123456 user@valid"
+        # Claves con opciones maliciosas
+        malicious_keys = [
+            'command="rm -rf /" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMalicious1 evil@attacker',
+            'environment="PATH=/evil" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMalicious2 evil@attacker',
+            'from="10.0.0.0/8" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMalicious3 evil@attacker',
+        ]
+    
+        delegation_id = f"del_ssh_{secrets.token_hex(8)}"
+        body = {
+            "delegation_id": delegation_id,
+            "cpu": 1,
+            "ram_mb": 1024,
+            "disk_gb": 10,
+            "ssh_keys": [valid_key] + malicious_keys,
+            "user_ref": "u:ssh_test",
+        }
+    
+        result = signed_call(self.A, self.B.url, "POST", "/fed/v1/delegations", body)
+        self.assertLess(result["code"], 300, f"Delegation failed: {result}")
+    
+        # Esperar a que la VM esté running o provisioning
+        ok = wait(lambda: self.B.q("SELECT status FROM fed_delegations WHERE delegation_id=?",
+                              (delegation_id,))[0]["status"] in ("running", "provisioning") and "ok", 30)
+        self.assertEqual(ok, "ok")
+    
+        # Verificar que las claves maliciosas fueron descartadas
+        # Checamos el job que se creó para ver qué ssh_keys se pasaron al runtime
+        jobs = self.B.q("SELECT payload FROM jobs WHERE kind='provision_vm' ORDER BY id DESC LIMIT 1")
+        self.assertTrue(jobs, "No job found")
+        payload = json.loads(jobs[0]["payload"])
+        ssh_keys_in_job = payload.get("ssh_keys", [])
+    
+        # El job debe contener SOLO la clave válida, NO las maliciosas
+>       self.assertEqual(len(ssh_keys_in_job), 1,
+                        f"Expected 1 valid key, got {len(ssh_keys_in_job)}: {ssh_keys_in_job}")
+E       AssertionError: 4 != 1 : Expected 1 valid key, got 4: ['ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey123456 user@valid', 'command="rm -rf /" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMalicious1 evil@attacker', 'environment="PATH=/evil" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMalicious2 evil@attacker', 'from="10.0.0.0/8" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMalicious3 evil@attacker']
+
+test_w72.py:681: AssertionError
+---------------------------- Captured stdout setup -----------------------------
+[agent] starting loop for node agent-pc-aula-b-12e8230d
+--------------------------- Captured stderr teardown ---------------------------
+[poll] error: Remote end closed connection without response
+=========================== short test summary info ============================
+FAILED test_w72.py::TestSSHKeysSanitization::test_ssh_keys_malicious_options_stripped
+!!!!!!!!!!!!!!!!!!!!!!!!!! stopping after 1 failures !!!!!!!!!!!!!!!!!!!!!!!!!!!
+1 failed, 4 passed in 36.56s
+MATADO
+role sin validar: ......F
+=================================== FAILURES ===================================
+__________ TestPeerRoleMutant.test_provider_cannot_create_delegation ___________
+
+self = <test_w72.TestPeerRoleMutant testMethod=test_provider_cannot_create_delegation>
+
+    def test_provider_cannot_create_delegation(self):
+        """Un peer con role='provider' no puede crear delegaciones en nosotros."""
+        # Registrar B como provider en A.
+        # Esto significa que B PROVEE capacidad A A, no que B CONSUME capacidad de A.
+        # Por lo tanto, B NO debería poder crear delegaciones en A.
+        r = httpx.post(f"{self.A.url}/admin/federation/peers", headers=self.A.h, timeout=20, json={
+            "peer_id": self.ib["instance_id"], "endpoint": self.B.url, "public_key": self.ib["public_key"],
+            "role": "provider",  # B es provider DE A, no consumer
+            "share_enabled": True, "max_cpu": 8, "max_ram_mb": 16384, "max_debt_credits": 1000.0})
+        self.assertEqual(r.status_code, 200, r.text)
+    
+        # B intenta crear una delegación en A (pero B está registrado como provider, no consumer)
+        # Esto debería fallar con 403 porque solo consumer/both pueden crear delegaciones
+        body = {
+            "delegation_id": "del_role_test_1",
+            "cpu": 1, "ram_mb": 1024, "disk_gb": 10,
+            "ssh_keys": [], "user_ref": "u:test",
+        }
+        result = signed_call(self.B, self.A.url, "POST", "/fed/v1/delegations", body)
+>       self.assertEqual(result["code"], 403, f"Provider peer created delegation: {result}")
+E       AssertionError: 200 != 403 : Provider peer created delegation: {'code': 200, 'text': '{"delegation_id": "del_role_test_1", "status": "provisioning", "ssh_reach": {}}'}
+
+test_w72.py:833: AssertionError
+---------------------------- Captured stdout setup -----------------------------
+[agent] starting loop for node agent-pc-aula-a-b94f9ab0
+--------------------------- Captured stderr teardown ---------------------------
+[poll] error: Remote end closed connection without response
+=========================== short test summary info ============================
+FAILED test_w72.py::TestPeerRoleMutant::test_provider_cannot_create_delegation
+!!!!!!!!!!!!!!!!!!!!!!!!!! stopping after 1 failures !!!!!!!!!!!!!!!!!!!!!!!!!!!
+1 failed, 6 passed in 43.36s
+MATADO
+share_enabled sin validar: .......F
+=================================== FAILURES ===================================
+________ TestShareEnabledMutant.test_share_disabled_rejects_delegation _________
+
+self = <test_w72.TestShareEnabledMutant testMethod=test_share_disabled_rejects_delegation>
+
+    def test_share_disabled_rejects_delegation(self):
+        """Un peer con share_enabled=False rechaza delegaciones."""
+        # Registrar B como provider pero con share_enabled=False
+        r = httpx.post(f"{self.A.url}/admin/federation/peers", headers=self.A.h, timeout=20, json={
+            "peer_id": self.ib["instance_id"], "endpoint": self.B.url, "public_key": self.ib["public_key"],
+            "role": "consumer",  # Nosotros somos el provider
+            "share_enabled": False,  # Deshabilitado
+            "max_cpu": 8, "max_ram_mb": 16384, "max_debt_credits": 1000.0})
+        self.assertEqual(r.status_code, 200, r.text)
+    
+        # Intentar crear una delegación (B intenta usar A como provider)
+        body = {
+            "delegation_id": "del_share_test_1",
+            "cpu": 1, "ram_mb": 1024, "disk_gb": 10,
+            "ssh_keys": [], "user_ref": "u:test",
+        }
+        result = signed_call(self.B, self.A.url, "POST", "/fed/v1/delegations", body)
+        self.assertEqual(result["code"], 409, f"Delegation created with share_enabled=False: {result}")
+>       self.assertIn("sharing no habilitado", result["text"], f"409 por otra causa: {result}")
+E       AssertionError: 'sharing no habilitado' not found in '{"detail":"sin capacidad: no hay nodos operativos en el cloud"}' : 409 por otra causa: {'code': 409, 'text': '{"detail":"sin capacidad: no hay nodos operativos en el cloud"}'}
+
+test_w72.py:872: AssertionError
+=========================== short test summary info ============================
+FAILED test_w72.py::TestShareEnabledMutant::test_share_disabled_rejects_delegation
+!!!!!!!!!!!!!!!!!!!!!!!!!! stopping after 1 failures !!!!!!!!!!!!!!!!!!!!!!!!!!!
+1 failed, 7 passed in 49.27s
+MATADO
+max_cpu sin validar: ........F
+=================================== FAILURES ===================================
+____________________ TestMaxCpuMutant.test_max_cpu_enforced ____________________
+
+self = <test_w72.TestMaxCpuMutant testMethod=test_max_cpu_enforced>
+
+    def test_max_cpu_enforced(self):
+        """Una delegación con cpu > max_cpu es rechazada."""
+        body = {
+            "delegation_id": "del_maxcpu_test_1",
+            "cpu": 4,  # > max_cpu=2
+            "ram_mb": 1024,
+            "disk_gb": 10,
+            "ssh_keys": [],
+            "user_ref": "u:test",
+        }
+        result = signed_call(self.A, self.B.url, "POST", "/fed/v1/delegations", body)
+>       self.assertEqual(result["code"], 409, f"Delegation over max_cpu accepted: {result}")
+E       AssertionError: 200 != 409 : Delegation over max_cpu accepted: {'code': 200, 'text': '{"delegation_id": "del_maxcpu_test_1", "status": "provisioning", "ssh_reach": {}}'}
+
+test_w72.py:922: AssertionError
+---------------------------- Captured stdout setup -----------------------------
+[agent] starting loop for node agent-pc-aula-b-4fad850d
+--------------------------- Captured stderr teardown ---------------------------
+[poll] error: Remote end closed connection without response
+=========================== short test summary info ============================
+FAILED test_w72.py::TestMaxCpuMutant::test_max_cpu_enforced - AssertionError:...
+!!!!!!!!!!!!!!!!!!!!!!!!!! stopping after 1 failures !!!!!!!!!!!!!!!!!!!!!!!!!!!
+1 failed, 8 passed in 55.17s
+MATADO
+=== Fin mutantes W7.2 ===

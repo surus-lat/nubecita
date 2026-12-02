@@ -39,6 +39,7 @@ Event = Literal[
     'force_delete',      # any (not deleted) -> deleted
     'gone_from_backend', # running -> deleted (VM desapareció de PVE)
     'cleanup_failed',    # deleted -> deleting (re-abrir para reintento de cleanup)
+    'peer_lost',         # W7.1: running/paused/stopped -> failed (par federado no responde)
 ]
 EVENTS: tuple[str, ...] = get_args(Event)
 
@@ -80,6 +81,12 @@ TRANSITIONS: dict[tuple[str, str], str] = {
     ('force_delete', 'stopped'): 'deleted',
     ('force_delete', 'paused'): 'deleted',  # W6
     ('force_delete', 'deleting'): 'deleted',
+
+    # W7.1: peer_lost - el par federado no responde
+    ('peer_lost', 'provisioning'): 'failed',
+    ('peer_lost', 'running'): 'failed',
+    ('peer_lost', 'stopped'): 'failed',
+    ('peer_lost', 'paused'): 'failed',
 }
 
 # ─────────────────────────────────────────────────────────────────────────────

@@ -80,6 +80,9 @@ def hard_filter(c: Candidate, req: Request) -> Optional[str]:
         return f"status {n.get('status')}"
     if not c.implemented:
         return f"provider {n.get('kind')} no operativo"
+    # W7: nodos federados (origin=federated) solo reciben pedidos interrumpibles
+    if c.labels.get("origin") == "federated" and not req.interruptible:
+        return "nodo federado: solo pedidos interrumpibles"
     if c.labels.get("class", "dedicated") == "shared" and not req.interruptible:
         return "nodo compartido: solo pedidos interrumpibles"
     for key, cap_col, label in _CAP_FIELDS:

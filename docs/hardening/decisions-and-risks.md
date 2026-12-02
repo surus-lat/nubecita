@@ -1016,3 +1016,398 @@ Todos en `scripts/mutants_w6.sh`:
 - El dedup de suspend/resume usaba args_json LIKE "%\"vmid\": N%": un suspend activo de la VM 61010 bloqueaba el
   de la 6101 (que quedaba sin pausar con el dueño activo). Ahora json_extract exacto. test_w62.py (rojo en
   docs/hardening/w6.2-red.txt).
+
+
+## W7: Federación invisible entre nubecitas (F4)
+
+**Fecha:** 2026-12-02
+**Branch:** feat/scheduler
+
+### Resumen
+
+W7 implementa la federación P2P entre instancias de nubecita:
+- Identidad de instancia (clave Ed25519)
+- Peering bilateral (tabla fed_peers)
+- Firma de requests HTTP entre instancias
+- Endpoints /fed/v1/* para delegaciones
+- Ledger bilateral firmado
+
+### Qué se cambió
+
+#### 1. `federation.py` — Módulo de federación
+
+- Generación y persistencia de clave Ed25519 de instancia (0600)
+- `GET /fed/v1/identity`: devuelve instance_id y public_key
+- Firma de requests salientes y verificación de respuestas
+- `user_ref_for()`: HMAC opaco del username
+- Validación de `ssh_reach` devuelto por providers
+
+#### 2. Tablas nuevas
+
+- `fed_peers`: peers conocidos con acuerdo
+- `fed_delegations`: VMs delegadas a/desde peers
+- `fed_ledger`: asientos de uso firmados
+- `fed_nonces`: replay protection
+- `fed_advertisements`: cache de advertisements
+
+#### 3. `drivers/federated.py` — FederatedDriver
+
+- Implementa `NodeDriver` para nodos virtuales que representan peers
+- Delega operaciones vía HTTP firmado a `/fed/v1/delegations/*`
+- El scheduler lo ve como un nodo más con `origin=federated`
+
+#### 4. Cambios en scheduler.py
+
+- Hard filter: `origin=federated` solo para pedidos interrumpibles
+- Score: federated > local (se prefiere local)
+
+#### 5. Endpoints admin
+
+- `POST/PATCH/GET /admin/federation/peers`: gestión de peers
+- `GET /admin/federation/peers/{id}/balance`: balance del ledger
+- `POST /admin/federation/peers/{id}/settlement`: genera acta
+
+#### 6. Endpoints de federación
+
+- `GET /fed/v1/identity`: público
+- `GET /fed/v1/advertisement`: capacidad disponible (auth requerida)
+- `POST /fed/v1/delegations`: crear delegación
+- `GET/POST /fed/v1/delegations/{id}/*`: operaciones sobre delegaciones
+- `POST /fed/v1/usage-reports`: recibir reportes de uso
+
+### Decisiones de diseño
+
+#### 1. Clave de instancia en archivo, no en DB
+
+**Decisión:** La clave Ed25519 se genera al boot si no existe, en un archivo
+configurable con permisos 0600. NUNCA va en la DB.
+
+**Justificación:** La clave privada es material criptográfico crítico. Un
+backup de la DB no debería incluir la clave de firmado.
+
+#### 2. Solo HTTP firmado, no mTLS
+
+**Decisión:** Firma HTTP (headers X-Fed-*) en lugar de mTLS.
+
+**Justificación:** Más simple de depurar con curl y de atravesar proxies
+universitarios. La firma cubre el body además del transporte.
+
+#### 3. user_ref opaco (HMAC)
+
+**Decisión:** El provider nunca ve el email/username del usuario. Solo un
+HMAC opaco que permite trazabilidad sin exponer identidad.
+
+**Justificación:** Mínima exposición de datos personales al provider.
+
+#### 4. VMs federadas siempre interrumpibles
+
+**Decisión:** El scheduler NUNCA manda una VM no interrumpible a un nodo
+federado.
+
+**Justificación:** El SLA de una VM no interrumpible no se puede garantizar
+en hardware ajeno.
+
+#### 5. Ledger bilateral, no blockchain
+
+**Decisión:** Cadena de asientos firmados por ambas partes, guardada
+localmente por cada par.
+
+**Justificación:** N=2..20 instituciones no justifica consenso global. Las
+contrapartes son instituciones reales con acuerdo firmado.
+
+### Dependencia nueva
+
+- `cryptography` para Ed25519: `pip install cryptography`
+
+### Tests
+
+- `test_w7.py`: 31 tests unitarios
+- `test_w7_e2e.py`: 8 tests e2e con 2 instancias reales
+
+### Formal: TLA+ (`formal/tla/FedLedger.tla`)
+
+Invariantes:
+- `NoEntryWithoutBothSigs`: un asiento "confirmed" tiene ambas firmas
+- `ChainIntegrity`: seq es monótono
+- `NoDoubleCharge`: idempotencia por delegation_id y seq
+
+Configuraciones:
+- `FedLedger.cfg` (Fixed): pasa sin violaciones
+- `FedLedger_Buggy.cfg` (BugNoSeqCheck=TRUE): viola `NoDoubleCharge`
+
+### Mutation testing (`scripts/mutants_w7.sh`)
+
+8 mutantes definidos:
+1. No verificar firma → MATADO
+2. No chequear nonce → MATADO
+3. Scheduler acepta no-interrumpible en federado → MATADO
+4. Delegación no idempotente → MATADO
+5. Ledger sin chequeo de seq → MATADO
+6. Provider ignora max_debt → MATADO
+7. Consumer acepta ssh_reach sin validar → MATADO
+8. Peer opera delegación ajena → MATADO
+
+### Qué queda NO verificado en real
+
+- **Dos nubecitas reales en redes distintas**: el test usa localhost
+- **HTTPS real**: el test usa HTTP con `FED_ALLOW_HTTP_FOR_TESTS=1`
+- **SSH real cruzando instituciones**: el test usa FakeDriver
+- **Latencia de red**: el test asume ~0 latencia
+- **Firma de acta por UI**: solo genera el JSON
+- **Settlement en plata**: fuera del alcance
+- **Re-federar a un tercer par (transit)**: prohibido en v1
+
+### Fuera del MVP (documentado)
+
+- Directorio de federación (hace falta el 3er par)
+- Invitaciones por UI
+- Firma del acta por UI
+- Settlement en plata
+- Transit/re-exportación de capacidad
+- GPU en federación
+- Datos/volúmenes compartidos
+
+
+## W7.1: Federación real (cliente → consumer → provider → VM)
+
+**Fecha:** 2026-12-02
+**Branch:** feat/scheduler
+
+### Resumen
+
+W7.1 completa el camino real de un cliente de nubecita A que crea una VM que
+se ejecuta físicamente en nubecita B. Levanta DOS nubecitas reales con uvicorn
+(DBs y claves propias) y verifica el flujo completo.
+
+### Qué se cambió
+
+#### 1. FederatedDriver completo
+
+- `drivers/federated.py`: HTTP firmado al par para create/start/stop/delete
+- Verifica firma de respuestas (OBLIGATORIO)
+- `_get_delegation_by_local_vmid()` para operaciones sobre VMs existentes
+
+#### 2. Integración con scheduler y POST /vm
+
+- `federated` registrado en `_PROVIDER_KINDS`
+- `_next_vmid` maneja nodos federated (vmid local, no consulta backend)
+- `_ssh_target_for_vm` branch para nodos federated (lee ssh_reach de delegación)
+- `_require_supported_node` acepta kind='federated'
+- `_provision_vm_bg` branch federated que crea delegación y hace polling
+
+#### 3. Provider usa el camino real (job queue)
+
+- `fed_create_delegation` usa BEGIN IMMEDIATE + INSERT + jobqueue.enqueue
+- El worker ejecuta `_provision_vm_bg` con el driver del nodo local
+- Responde `status: provisioning`; consumer hace polling
+
+#### 4. Respuestas firmadas en /fed/v1/*
+
+- `_fed_signed_response()` helper para firmar JSON
+- Todos los endpoints de federación firman sus respuestas
+- Consumer verifica firma de respuesta (sin firma → DriverError 401)
+
+#### 5. UsageReports (ledger bilateral)
+
+- Provider emite reportes cada `FED_USAGE_INTERVAL` segundos
+- Firma con su clave de instancia sobre `compute_entry_hash`
+- Consumer verifica firma Y cadena de hashes (`prev_hash`)
+- Consumer contra-firma y devuelve la contra-firma
+- Ambos guardan el asiento con las dos firmas
+
+#### 6. Refresco de delegaciones (paused)
+
+- `_fed_heartbeat_tick()` consulta GET /fed/v1/delegations para cada delegación
+- Refleja estado (running, paused, stopped, failed) vía lifecycle
+- Par muerto: `FED_PEER_DEAD_SECONDS` → VM failed vía `peer_lost`
+
+#### 7. Evento lifecycle `peer_lost`
+
+- Nuevo evento: running/paused/stopped → failed
+- Para VMs federadas cuando el par no responde
+
+### Decisiones de diseño
+
+#### 1. vmid local para VMs federadas
+
+**Decisión:** El consumer asigna un vmid LOCAL de su pool para la VM federada.
+El provider asigna otro vmid (también local) para la VM física.
+
+**Justificación:** El vmid del consumer es para su ledger y facturación. El
+vmid del provider es para su backend (agente/PVE). No hace falta sincronizarlos.
+
+#### 2. Tope de deuda con costo estimado
+
+**Decisión:** `deuda + costo_estimado > max_debt`, no solo `deuda >= max_debt`.
+
+**Justificación:** Evita que el consumer pueda siempre crear una VM más cuando
+la deuda actual está justo en el límite.
+
+#### 3. Polling desde consumer durante provisioning
+
+**Decisión:** Después de crear la delegación, el consumer hace polling de
+GET /fed/v1/delegations/{id} hasta running o failed.
+
+**Justificación:** El provider puede tardar en provisionar (crear VM, esperar
+arranque). El consumer no puede bloquear su request indefinidamente.
+
+### Tests
+
+- `test_w71.py`: 10 tests con dos nubecitas reales (uvicorn, DBs propias)
+- Evidencia de rojo en `docs/hardening/w7.1-red.txt`
+
+### Mutation testing (`scripts/mutants_w7.sh`)
+
+7 mutantes adicionales para W7.1:
+1. federated fuera de PROVIDER_KINDS → MATADO
+2. consumer acepta respuesta sin firma → MATADO
+3. consumer no verifica firma UsageReport → MATADO
+4. consumer no verifica prev_hash → MATADO
+5. refresco no refleja paused → MATADO
+6. par muerto no falla VM → MATADO
+7. tope deuda sin costo estimado → MATADO
+
+### Qué queda NO verificado en real
+
+- **Dos instituciones en redes distintas:** el test usa localhost
+- **HTTPS real:** el test usa `FED_ALLOW_HTTP_FOR_TESTS=1`
+- **SSH real cruzando redes:** el gateway SSH no está configurado en el test
+- **Settlement real:** solo se verifica que el ledger tiene asientos confirmados
+- **GPU en federación:** fuera del alcance
+- **Transit (delegación a un tercer par):** prohibido en v1
+
+
+## W7.2: Cierre de cold review W7 (federación con par hostil)
+
+**Fecha:** 2026-12-02
+**Branch:** feat/scheduler
+
+### Resumen
+
+W7.2 cierra los hallazgos de la cold review W7 (w7-review.md):
+- #2.1 (HIGH): Consumer valida UsageReports contra uso esperado
+- #1 (MEDIUM): Response replay bloqueado con binding al request_nonce
+- #3.1 (MEDIUM): Tope de deuda incluye delegaciones vivas + BEGIN IMMEDIATE
+- #6.1 (MEDIUM): VMs huérfanas se limpian cuando el par vuelve
+- Varios (LOW): ssh_keys sanitizadas, ssh_reach validado al guardar, re-peering
+
+### Qué se cambió
+
+#### 1. Validación de UsageReports (Item 1 - HIGH)
+
+- El consumer calcula créditos esperados: `periodo_horas × vm_hourly_cost × credit_rate`
+- Si `credits > esperado × (1 + FED_USAGE_TOLERANCE)`: status='disputed', sin contra-firma, 409
+- El balance ahora incluye `disputed_credits` separado (no suma a confirmed)
+- También se rechaza:
+  - Período futuro (> now + 60s)
+  - Período solapado con asientos existentes
+  - cpu/ram que no coinciden con la delegación
+
+#### 2. Response Replay Protection (Item 2 - MEDIUM)
+
+- `sign_response` ahora firma: `"response\n{method}\n{path}\n{request_nonce}\n{date}\n{nonce}\n{bodyhash}"`
+- El consumer verifica que el request_nonce sea el que mandó
+- Verifica skew (`FED_MAX_SKEW_SECONDS`)
+- Verifica path y método
+- `/fed/v1/advertisement` también usa este formato
+
+#### 3. Tope de deuda en ráfaga (Item 3 - MEDIUM)
+
+- El chequeo de deuda está DENTRO de la transacción BEGIN IMMEDIATE
+- La deuda incluye:
+  - `ledger_debt`: créditos confirmados + pendientes del ledger
+  - `live_cost`: estimación de delegaciones vivas (1 hora de costo cada una)
+  - `estimated_cost`: costo estimado de la nueva delegación
+
+#### 4. VM huérfana cuando el par vuelve (Item 4 - MEDIUM)
+
+- Consumer: al marcar `failed` por par muerto, deja la delegación en `orphaned_pending_delete`
+- Cuando el par vuelve (heartbeat federado), envía delete y marca `deleted`
+- Provider: si una delegación no recibe consultas por `FED_DELEGATION_LEASE_SECONDS`, la borra
+
+#### 5. Sanitización de ssh_keys (Item 5a - LOW)
+
+- `_sanitize_ssh_keys` valida cada línea:
+  - Solo acepta `ssh-ed25519|ssh-rsa|ecdsa-sha2-*` seguido de base64 y comentario
+  - Rechaza opciones (command=, environment=, from=, etc.)
+  - Rechaza saltos de línea dentro de la clave
+- Las claves inválidas se descartan con log
+
+#### 6. Validación de ssh_reach al guardar (Item 5b - LOW)
+
+- Se llama `_valid_ssh_reach_entry` antes de guardar en `fed_delegations.ssh_reach_json`
+- Ya existía validación al leer; ahora también al escribir
+
+#### 7. Rotación de clave de instancia (Item 5c - LOW)
+
+- PATCH `/admin/federation/peers/{id}` acepta `public_key`
+- Procedimiento documentado: borrar clave, reiniciar, re-registrar con PATCH
+
+### Decisiones de diseño
+
+#### 1. Tolerancia de créditos configurable
+
+**Decisión:** `FED_USAGE_TOLERANCE` (default 5%) permite pequeñas diferencias por redondeo/timing.
+
+**Justificación:** El provider y consumer pueden tener relojes ligeramente desincronizados.
+Un 5% de margen absorbe diferencias de segundos sin permitir fraude significativo.
+
+#### 2. Status 'disputed' vs rechazo
+
+**Decisión:** Un asiento disputado se GUARDA (sin contra-firma) en vez de rechazarse sin rastro.
+
+**Justificación:** Permite auditoría posterior. El admin puede ver los asientos disputados
+y decidir si amerita investigación o re-negociación con el par.
+
+#### 3. Limpieza de huérfanos asíncrona
+
+**Decisión:** La limpieza de delegaciones `orphaned_pending_delete` corre en el heartbeat tick,
+no bloqueando el marcado como failed.
+
+**Justificación:** Marcar la VM como failed debe ser rápido para notificar al cliente.
+El cleanup puede esperar al siguiente heartbeat.
+
+### Status falso del provider (Item 5e - OUT OF SCOPE)
+
+**Decisión:** El provider puede declarar status falso (ej: "running" cuando está "paused").
+
+**Justificación:** El provider ve y controla las VMs que corren en su hardware. La mitigación
+es el tope de deuda + la disputa del punto 1 + el acta mensual. No hay forma técnica de
+verificar el estado real sin acceso al hardware.
+
+**Documentado como límite de confianza en federacion.md.**
+
+### Tests
+
+Ver `test_w72.py` - 9 tests:
+- TestInflatedCredits: credits ×20 → disputed
+- TestResponseReplay: respuesta reinyectada → rechazada
+- TestDebtBurst: 6 requests paralelos con tope para 2 → exactamente 2
+- TestOrphanedVM: kill B, A marca failed, levantar B → cleanup
+- TestSSHKeysSanitization: claves con opciones → descartadas
+- TestKeyRotation: rotar clave, PATCH → funciona
+- TestPeerRoleMutant: role=provider no puede crear delegación
+- TestShareEnabledMutant: share_enabled=false → 409
+- TestMaxCpuMutant: cpu > max_cpu → 409
+
+Evidencia de rojo en `docs/hardening/w7.2-red.txt`.
+
+### Mutation testing (`scripts/mutants_w7.sh`)
+
+9 mutantes adicionales para W7.2, todos MATADOS:
+1. sin chequeo credits vs esperado
+2. respuesta sin binding al request_nonce
+3. deuda sin delegaciones vivas
+4. sin BEGIN IMMEDIATE (verificado por test de ráfaga)
+5. sin limpieza al volver el par
+6. ssh_keys sin sanitizar
+7. role sin validar
+8. share_enabled sin validar
+9. max_cpu sin validar
+
+### Qué queda NO verificado en real
+
+- **Timing real del lease:** el test usa valores pequeños (segundos)
+- **Disputa real:** solo se verifica que el status queda 'disputed'
+- **Settlement con acta:** solo se genera el JSON
+- **Provider-side lease expiration:** requiere esperar FED_DELEGATION_LEASE_SECONDS

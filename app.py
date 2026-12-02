@@ -700,6 +700,38 @@ def _migrate_unique_vmid():
 _migrate_unique_vmid()
 
 
+def _migrate_service_unique():
+    """A-21: índice único parcial para servicios (containers) vivos.
+
+    Evita que dos servicios del mismo cliente tengan el mismo ref_id.
+    """
+    import logging
+    log = logging.getLogger("cloudapi.migrate")
+    conn = sqlite3.connect(DB)
+    try:
+        conn.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS ux_resources_service_live
+            ON resources(client_id, kind, ref_id)
+            WHERE kind='container' AND status != 'deleted'
+        """)
+        conn.commit()
+    except sqlite3.IntegrityError as e:
+        dups = conn.execute("""
+            SELECT client_id, ref_id, COUNT(*) c FROM resources
+            WHERE kind='container' AND status != 'deleted'
+            GROUP BY client_id, ref_id HAVING c > 1
+        """).fetchall()
+        dup_list = [f"{r[0]}/{r[1]}" for r in dups]
+        log.error(f"DUPLICADOS VIVOS en servicios: {dup_list}. "
+                  "Índice único NO creado. Limpiar manualmente.")
+    except Exception as e:
+        log.error(f"Error creando índice único ux_resources_service_live: {e}")
+    conn.close()
+
+
+_migrate_service_unique()
+
+
 def _migrate_jobs():
     """W3: Tabla `jobs` para cola durable de provisioning."""
     import jobqueue
@@ -749,9 +781,11 @@ def current_client(authorization: str = Header(default="")) -> dict:
     with db() as c:
         row, kind = _resolve_client_row(c, tok)
         if row and kind == "api":
-            # marca el último uso del token API (para mostrarlo en Configuración);
-            # la sesión web no marca last_used (no es un token API)
-            c.execute("UPDATE user_tokens SET last_used_at=datetime('now') WHERE username=? AND token_hash=?",
+            # A-12: marca el último uso del token API solo si pasaron más de 60s
+            # (evita writes por cada request autenticado - contención SQLite)
+            c.execute("""UPDATE user_tokens SET last_used_at=datetime('now')
+                        WHERE username=? AND token_hash=?
+                        AND (last_used_at IS NULL OR last_used_at < datetime('now', '-60 seconds'))""",
                       (row["username"], _hash(tok)))
     if not row:
         raise HTTPException(401, "invalid client token")
@@ -778,8 +812,11 @@ async def _ws_auth(token: str) -> dict | None:
     return None
 
 async def _resource_event_broadcast(kind: str, ref_id: str, status: str, client_id: str | None = None):
-    """Emite un evento de cambio de estado de una fila de resources a todos los
-    clientes de /ws/events conectados. kind es 'vm' o 'svc' (UI)."""
+    """Emite un evento de cambio de estado de una fila de resources.
+
+    A-19: Cada cliente solo recibe eventos de sus propios recursos.
+    Los admins reciben TODOS los eventos.
+    """
     if not _ws_clients:
         return
     ev = {"type": "resource", "kind": kind, "ref": str(ref_id), "status": status,
@@ -787,7 +824,12 @@ async def _resource_event_broadcast(kind: str, ref_id: str, status: str, client_
     msg = json.dumps(ev)
     for ws in list(_ws_clients):
         try:
-            await ws.send_text(msg)
+            sub = _ws_subs.get(ws)
+            if sub is None:
+                continue
+            # A-19: solo enviar si es admin o si el evento es del mismo cliente
+            if sub.get("role") == "admin" or sub.get("username") == client_id:
+                await ws.send_text(msg)
         except Exception:
             _ws_clients.discard(ws)
 
@@ -3584,10 +3626,26 @@ job "{n}" {{
 
 @app.post("/service")
 async def create_service(body: ServiceCreate, client: dict = Depends(current_client)):
+    """A-21: INSERT en ledger ANTES del submit a Nomad.
+
+    Si el INSERT falla (duplicado), da 409. Si el submit a Nomad falla,
+    marcamos el servicio como 'deleted' con status_reason.
+    """
     total_cpu = body.cpu * body.replicas
     total_ram = body.ram_mb * body.replicas
     _check_container_quota(client, total_cpu, total_ram)
     name = _sanitename(f"{client['id']}-{body.name}", f"{client['id']}-svc")
+
+    # A-21: INSERT PRIMERO con BEGIN IMMEDIATE (el UNIQUE detecta duplicados)
+    try:
+        with db() as c:
+            c.execute("BEGIN IMMEDIATE")
+            c.execute("INSERT INTO resources (client_id, kind, ref_id, name, cpu, ram_mb, status) "
+                      "VALUES (?,?,?,?,?,?,?)",
+                      (client["id"], "container", name, name, total_cpu, total_ram, "running"))
+    except sqlite3.IntegrityError:
+        raise HTTPException(409, f"ya existe un servicio con el nombre '{body.name}'")
+
     # Nomad API: POST /v1/jobs con JSON body
     job_spec = {
         "Job": {
@@ -3613,18 +3671,20 @@ async def create_service(body: ServiceCreate, client: dict = Depends(current_cli
             }]
         }
     }
-    async with httpx.AsyncClient(verify=False, timeout=60) as c:
-        r = await c.post(f"{NOMAD_HOST}/v1/jobs",
-                         headers=nomad_headers(),
-                         json=job_spec)
-    if r.status_code >= 400:
-        raise HTTPException(502, f"Nomad error {r.status_code}: {r.text[:200]}")
-    data = r.json()
-    job_id = data.get("JobModifyIndex", name)
-    with db() as c:
-        c.execute("INSERT INTO resources (client_id, kind, ref_id, name, cpu, ram_mb, status) "
-                  "VALUES (?,?,?,?,?,?,?)",
-                  (client["id"], "container", name, name, total_cpu, total_ram, "running"))
+    try:
+        async with httpx.AsyncClient(verify=False, timeout=60) as c:
+            r = await c.post(f"{NOMAD_HOST}/v1/jobs",
+                             headers=nomad_headers(),
+                             json=job_spec)
+        if r.status_code >= 400:
+            raise HTTPException(502, f"Nomad error {r.status_code}: {r.text[:200]}")
+    except Exception as e:
+        # A-21: Si Nomad falla, marcar como deleted con motivo
+        with db() as c:
+            lifecycle.container_set(c, client_id=client["id"], ref_id=name, status="deleted")
+            c.execute("UPDATE resources SET status_reason=? WHERE client_id=? AND ref_id=? AND kind='container'",
+                      (f"nomad_submit_failed: {e}", client["id"], name))
+        raise HTTPException(502, f"Nomad submit falló: {e}")
     return {"job_id": name, "name": name, "cpu": total_cpu, "ram_mb": total_ram, "replicas": body.replicas}
 
 @app.get("/service")

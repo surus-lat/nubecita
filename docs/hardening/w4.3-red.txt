@@ -1,0 +1,34 @@
+FAIL: test_recovery_uses_cas_on_health (__main__.TestHeartbeatCAS.test_recovery_uses_cas_on_health)
+----------------------------------------------------------------------
+  File "/home/agent/nubecita-wt-scheduler/test_w43.py", line 345, in test_recovery_uses_cas_on_health
+AssertionError: 'probe_ok' != 'admin_disabled'
+FAIL: test_each_node_uses_its_own_token (__main__.TestMultinodoHeadersViaFakeServer.test_each_node_uses_its_own_token)
+----------------------------------------------------------------------
+  File "/home/agent/nubecita-wt-scheduler/test_w43.py", line 232, in test_each_node_uses_its_own_token
+AssertionError: 'uuid1111' not found in 'PVEAPIToken=root@pam!cloud-api=' : node1 debería usar su token uuid1111: PVEAPIToken=root@pam!cloud-api=
+FAIL: test_no_token_ref_for_non_pve1_fails (__main__.TestTokenMultinodo.test_no_token_ref_for_non_pve1_fails)
+----------------------------------------------------------------------
+  File "/home/agent/nubecita-wt-scheduler/test_w43.py", line 76, in test_no_token_ref_for_non_pve1_fails
+AssertionError: DriverError not raised
+FAIL: test_pve_node_from_row (__main__.TestTokenMultinodo.test_pve_node_from_row)
+----------------------------------------------------------------------
+  File "/home/agent/nubecita-wt-scheduler/test_w43.py", line 126, in test_pve_node_from_row
+AssertionError: 'proxmox' != 'myhost'
+FAIL: test_token_ref_missing_env_fails_clearly (__main__.TestTokenMultinodo.test_token_ref_missing_env_fails_clearly)
+----------------------------------------------------------------------
+  File "/home/agent/nubecita-wt-scheduler/test_w43.py", line 61, in test_token_ref_missing_env_fails_clearly
+AssertionError: DriverError not raised
+FAIL: test_token_ref_resolved_from_env (__main__.TestTokenMultinodo.test_token_ref_resolved_from_env)
+----------------------------------------------------------------------
+  File "/home/agent/nubecita-wt-scheduler/test_w43.py", line 48, in test_token_ref_resolved_from_env
+AssertionError: 'admin@pam!mytoken=abc123' not found in 'PVEAPIToken=root@pam!cloud-api=' : El header debe usar el token del env, no el global
+FAIL: test_token_ref_restricted_pattern (__main__.TestTokenMultinodo.test_token_ref_restricted_pattern)
+----------------------------------------------------------------------
+  File "/home/agent/nubecita-wt-scheduler/test_w43.py", line 104, in test_token_ref_restricted_pattern
+AssertionError: DriverError not raised
+FAIL: test_invalid_token_ref_rejected_400 (__main__.TestTokenRefValidationInNodeCreate.test_invalid_token_ref_rejected_400)
+----------------------------------------------------------------------
+  File "/home/agent/nubecita-wt-scheduler/test_w43.py", line 166, in test_invalid_token_ref_rejected_400
+AssertionError: 200 != 400 : Debería rechazar token_ref inválido: {"id":"pve-2","kind":"fake","endpoint":"","token_ref":"ADMIN_TOKEN","capacity_cpu":null,"capacity_ram_mb":null,"capacity_disk_gb":null,"gpus":0,"status":"online","last_seen":null,"created_at":"2026-12-02 06:50:01","labels_json":"{}","net_bridge":"vmbr-cloud","net_gw":"10.20.1.1","net_prefix":"10.20.1","health":"probe_ok","probe_fail_count":0}
+----------------------------------------------------------------------
+FAILED (failures=8)

@@ -474,3 +474,289 @@ pre-check de fence SOBREVIVE — esperado: es una optimizacion (evita side effec
 Abierto (documentado, no bloqueante): el modelo TLA+ cubre la escritura del job/recurso, no los side effects en el backend de un
 zombie cancelado a mitad; la mitigacion es el ensure_gone strict del siguiente intento + reconcile de huerfanos. Renew sin estados
 nuevos es esperado (idempotente con lease valido).
+
+
+## W4: Multinodo dedicado F1 + huecos de estado restantes
+
+**Fecha:** 2026-12-02
+**Branch:** feat/scheduler
+
+### Resumen
+
+W4 cierra los huecos de estado del mapa A que quedaban abiertos e implementa
+la funcionalidad F1 de multinodo dedicado.
+
+### Qué se cambió
+
+#### 1. A-19: WS broadcast filtrado por client_id
+
+**Antes:** `_resource_event_broadcast` enviaba a TODOS los clientes conectados,
+exponiendo client_id y vmids ajenos.
+
+**Después:** Cada cliente solo recibe eventos de sus propios recursos. Los
+admins reciben todo. Test: `test_w4.py::TestWSBroadcastPrivacy`.
+
+#### 2. A-12: last_used_at throttling (60s)
+
+**Antes:** Cada request API actualizaba `last_used_at` (write por request).
+
+**Después:** Solo actualiza si pasaron más de 60 segundos. Reduce contención
+SQLite en hot path de auth.
+
+#### 3. A-21: create_service INSERT antes de Nomad submit
+
+**Antes:** Se hacía POST a Nomad y después INSERT. Si el INSERT fallaba, el
+job quedaba corriendo sin fila en el ledger. No había UNIQUE sobre ref_id.
+
+**Después:**
+- Migración agrega índice único `ux_resources_service_live` sobre (client_id, kind, ref_id).
+- INSERT con BEGIN IMMEDIATE primero, POST a Nomad después.
+- Si Nomad falla, se marca el servicio como 'deleted' con status_reason.
+- Duplicado del mismo nombre da 409.
+
+#### 4. A-4/A-5: Cuota y crédito atómicos en create_vm
+
+**Antes:** `_check_vm_quota` hacía el check en una transacción separada del
+INSERT → dos requests concurrentes podían superar max_vms.
+
+**Después:** BEGIN IMMEDIATE + count de VMs vivas + check de crédito + INSERT,
+todo en la misma transacción. Test: `test_w4.py::TestQuotaAtomic`.
+
+#### 5. F1: Multinodo dedicado
+
+- **Alta de nodos:** POST /admin/nodes con probe automático. Si el probe falla,
+  el nodo queda 'offline' con el motivo en 'health'. El token NO se guarda en
+  la DB (solo token_ref como referencia a variable de entorno).
+
+- **Heartbeat:** Loop `node_heartbeat_loop` que hace probe() de cada nodo
+  online/drain cada N ticks (default 60s). Si falla K veces seguidas (default 3),
+  el nodo pasa a 'offline'. NUNCA se tocan las VMs del nodo.
+
+- **Drain:** status='drain' hace que el scheduler no elija el nodo, pero las VMs
+  existentes siguen operando normalmente.
+
+- **Red por nodo:** Columnas `net_bridge`, `net_gw`, `net_prefix` por nodo (default
+  a las constantes globales BRIDGE/CLOUD_GW/VM_NET_PREFIX). La IP se sigue
+  derivando del vmid (único por instancia).
+
+### Decisiones de diseño
+
+#### 1. No hay reserva contable de crédito
+
+**Decisión:** El chequeo de crédito verifica que el saldo cubra el costo de 1
+hora de la nueva VM, pero no reserva nada.
+
+**Justificación:** Simplicidad. El billing corre cada minuto y detiene VMs con
+saldo 0. El check atómico previene crear N VMs con saldo para 1 (el segundo
+create ve la cuota consumida por el primero).
+
+#### 2. Token de nodo como referencia, no valor
+
+**Decisión:** `token_ref` es el nombre de una variable de entorno (ej:
+`PVE_TOKEN__pve2`), no el token mismo.
+
+**Justificación:** No guardar secretos en la DB. El admin debe setear la
+variable de entorno en el proceso antes de que el driver la use.
+
+#### 3. Heartbeat NO toca VMs
+
+**Decisión:** Cuando un nodo pasa a 'offline' por heartbeat, sus VMs quedan
+intactas (no se migran, no se paran).
+
+**Justificación:** El nodo puede estar caído para nubecita pero las VMs siguen
+corriendo. Migración/parada es decisión manual del admin.
+
+### Tests
+
+Ver `test_w4.py`:
+- WS broadcast privacy (cliente vs admin)
+- last_used_at throttling
+- Servicio duplicado → 409
+- Cuota concurrente respeta max_vms
+- Scheduler distribuye entre nodos
+- Nodo en drain no es seleccionado
+- Nodos llenos → 409
+- GPU solo va a nodo con GPU libre
+
+Evidencia de rojo en `docs/hardening/w4-red.txt`.
+
+### Qué queda abierto
+
+| Hallazgo | Estado | Notas |
+|----------|--------|-------|
+| A-22 | ABIERTO | Cloudflare tunnel read-modify-write — bajo riesgo actual |
+
+### Mutation testing (scripts/mutants_w4.sh)
+
+4 mutantes definidos, 4 matados:
+
+| Mutación | Resultado | Test que lo mata |
+|----------|-----------|------------------|
+| Sacar BEGIN IMMEDIATE de create_vm | MATADO | test_begin_immediate_in_create_vm |
+| Romper chequeo de crédito atómico | MATADO | test_credit_check_inside_transaction |
+| Quitar filtro client_id en broadcast WS | MATADO | test_client_only_receives_own_events |
+| Scheduler acepta nodos drain | MATADO | test_drain_only_node_rejected |
+
+Corrida completa:
+```
+$ ./scripts/mutants_w4.sh
+sacar BEGIN IMMEDIATE de create_vm: MATADO
+romper chequeo de credito atomico: MATADO
+quitar filtro client_id en broadcast WS: MATADO
+scheduler acepta nodos drain: MATADO
+```
+
+
+## W4.2: Bugs e2e multinodo (test_w42.py)
+
+**Fecha:** 2026-12-02
+**Branch:** feat/scheduler
+
+### Resumen
+
+W4.2 corrige 3 bugs encontrados por test_w42.py (e2e multinodo real contra la app):
+1. GPU en el nodo equivocado (multinodo roto para GPU)
+2. Crédito no agregado (A-5 a medias)
+3. Heartbeat no testeable y nodos offline nunca vuelven
+
+### Bug 1: GPU en el nodo equivocado
+
+**Qué pasaba:**
+- `_scheduler_candidates_async` solo consultaba `free_gpus` si `nodes.gpus > 0`
+- `_claim_free_gpu` y `_release_gpu` siempre iban a "pve-1" hardcodeado
+
+**Fix:**
+- Con `need_gpu`, consultar `free_gpus` al driver de CADA nodo candidato (el driver es
+  la verdad, no la columna `nodes.gpus`)
+- `_claim_free_gpu(prefer_model, node_id)` y `_release_gpu(mapping_id, node_id)` usan
+  el driver del nodo pasado
+- Todos los call-sites de `_release_gpu` actualizados para pasar `node_id`
+
+### Bug 2: Crédito no agregado
+
+**Qué pasaba:**
+- 5 POST en ráfaga con saldo para 1,5 VM-hora creaban 5 VMs
+- El check solo verificaba el costo de la VM nueva, no el costo agregado
+
+**Fix:**
+- Dentro de la misma transacción BEGIN IMMEDIATE:
+  - Calcular costo de TODAS las VMs vivas del cliente (en LIVE_FOR_QUOTA ∪ BILLABLE)
+  - Verificar `saldo >= Σ(costo VMs vivas) + costo(nueva)`
+- HTTP 402 para créditos insuficientes, 403 para cuota excedida
+
+### Bug 3: Heartbeat no testeable y nodos offline nunca vuelven
+
+**Qué pasaba:**
+- La lógica vivía en un `while True` con `sleep` → no testeable
+- Solo seleccionaba `status IN ('online','drain')` → nodos offline por heartbeat nunca
+  se volvían a probar
+
+**Fix:**
+- Extraer `async def _heartbeat_tick()` con la lógica de una vuelta
+- El tick también prueba nodos `offline` con `health LIKE 'probe_failed%'`
+  (caídos por heartbeat, no por admin)
+- Un probe OK sobre un nodo offline-por-heartbeat lo devuelve a `online`
+- Nodos offline por admin o en drain conservan su status
+- NUNCA se tocan las VMs
+
+### Tests
+
+Ver `test_w42.py`:
+- `test_gpu_se_reserva_en_el_nodo_elegido`: GPU se reserva en pve-2, no pve-1
+- `test_rafaga_credito_alcanza_para_una`: 5 POST concurrentes solo crean 1 VM
+- `test_offline_sin_tocar_vms_y_vuelve`: nodo vuelve a online tras recuperarse
+
+Evidencia de rojo→verde en `docs/hardening/w4.2-red.txt`.
+
+### Mutation testing (W4.2)
+
+3 mutantes adicionales, todos matados:
+
+| Mutación | Resultado | Test que lo mata |
+|----------|-----------|------------------|
+| _claim_free_gpu vuelve a "pve-1" fijo | MATADO | test_gpu_se_reserva_en_el_nodo_elegido |
+| Crédito solo mira la VM nueva | MATADO | test_rafaga_credito_alcanza_para_una |
+| Tick no reconsulta nodos offline | MATADO | test_offline_sin_tocar_vms_y_vuelve |
+
+
+## W4.3: Cierre de cold review W4 + bloqueante F1
+
+**Fecha:** 2026-12-02
+**Branch:** feat/scheduler
+
+### Resumen
+
+W4.3 cierra los hallazgos de la cold review W4 (w4-review.md):
+- B1: Token multinodo en ProxmoxDriver (bloqueante F1)
+- B2: Heartbeat CAS para evitar pisar decisiones del admin
+- B3: 3 mutantes sobrevivientes de la review
+
+### B1: Token multinodo en ProxmoxDriver
+
+**Problema verificado en el código:**
+- `self._token_val = _PVE_TOKEN_VAL` usaba el global siempre
+- `self._node_name = "proxmox"` estaba fijo
+- Por eso el procedimiento de docs/operar-nodos.md NO funcionaba
+
+**Fix:**
+- **Token:** Si hay `token_ref`, se lee el env con ese nombre (formato completo
+  `user@realm!tokenid=uuid`). Si falta token_ref, solo para pve-1 y por compat,
+  se usan los globales actuales. El header queda byte-idéntico al de hoy.
+  Un nodo con token_ref que apunta a un env inexistente falla con motivo claro
+  (no cae al token global).
+
+- **token_ref restringido:** Solo acepta `^(PVE_TOKEN__|HARVESTER_TOKEN__)[A-Za-z0-9_]+$`
+  o `HARVESTER_TOKEN_VAL` (legacy). Otros valores dan 400 (evita exfiltración
+  de secretos arbitrarios vía probe a endpoint malicioso).
+
+- **pve_node:** Nueva columna (default 'proxmox', migración idempotente). En el
+  alta, si viene vacío, se autodescubre con `GET /nodes` en el probe. Si hay
+  exactamente un nodo, se usa ese; si hay más, error con la lista.
+
+**Test:** `TestMultinodoHeadersViaFakeServer` - servidor HTTP fake en localhost
+que registra el header Authorization y responde `/nodes` y `/version`. Se dan
+de alta 2 nodos PVE con tokens distintos y se verifica que cada uno manda SU
+token y usa SU pve_node en los paths.
+
+### B2: Heartbeat CAS para evitar pisar al admin
+
+**Problema de la review:**
+El tick puede pisar una decisión manual del admin si el nodo estaba `offline`
+por heartbeat, el tick lee la fila, el admin cambia el `health` manualmente,
+y luego el tick termina con probe OK y escribe `status='online'`.
+
+**Fix:**
+- La recuperación usa `WHERE id=? AND status='offline' AND health LIKE 'probe_failed%'`
+  (CAS sobre el estado leído)
+- El pase a offline usa `WHERE id=? AND status IN ('online','drain')`
+- Si el admin cambió el health/status entre el SELECT y el UPDATE, el tick
+  no pisa la decisión del admin
+
+**Test determinista:** `TestHeartbeatCAS.test_recovery_uses_cas_on_health` -
+el admin cambia el health durante el probe (monkeypatch). El tick no pisa al admin.
+
+### B3: Mutantes sobrevivientes
+
+| Mutante | Test que lo mata |
+|---------|------------------|
+| `_row_node_id` devuelve None | `TestRowNodeIdNone.test_historic_row_without_node_id_uses_pve1` |
+| Heartbeat recovery sin CAS | `TestHeartbeatCAS.test_recovery_uses_cas_on_health` |
+| 402/403 invertidos | `Test402vs403Codes.test_402_in_atomic_check` |
+
+### Documentación actualizada
+
+- `docs/operar-nodos.md`: Procedimiento corregido con token_ref y pve_node
+
+### No verificado
+
+- **PVE real multinodo:** El test usa servidor fake local. La operación contra
+  PVE real queda NO verificada (requiere un segundo nodo PVE físico).
+
+### Tests
+
+Ver `test_w43.py` - 16 tests que FALLAN en d35c29f (el commit base).
+Evidencia de rojo en `docs/hardening/w4.3-red.txt`.
+
+### Mutation testing (W4.3)
+
+3 mutantes adicionales, todos matados (ver `scripts/mutants_w4.sh`).

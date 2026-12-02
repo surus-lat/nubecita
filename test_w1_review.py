@@ -135,8 +135,8 @@ async def fake_create(vmid, client, body, name, ip, mapping_id, node_id="pve-1")
     return "stopped"
 
 
-async def fake_release(m):
-    calls.append(("release", m))
+async def fake_release(m, node_id=""):
+    calls.append(("release", m, node_id))
 
 
 async def fake_local(vmid, host_id):
@@ -171,7 +171,8 @@ try:
 finally:
     for n, f in saved.items():
         setattr(app, n, f)
-check("F-3 GPU liberada al no llegar a running", ("release", "gpu-a") in calls)
+# W4.2: _release_gpu ahora recibe node_id
+check("F-3 GPU liberada al no llegar a running", any(c[:2] == ("release", "gpu-a") for c in calls))
 # W2.5/W2.6: el rollback llama stop Y destroy (ambos obligatorios, no solo uno u otro)
 # F2-3: separar aserciones para stop (opcional, puede fallar) y destroy (obligatorio)
 has_stop = any(c[0] == "stop" and c[1] == 777 for c in calls)

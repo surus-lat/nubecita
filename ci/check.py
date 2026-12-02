@@ -343,6 +343,9 @@ def main():
         ("test_sync0212.py", "test_sync0212"),  # sync 02/12: vmid reciclado no destruye la VM nueva
         ("test_drivers.py", "test_drivers"),
         ("test_jobqueue.py", "test_jobqueue"),  # W3
+        ("test_w4.py", "test_w4"),  # W4
+        ("test_w42.py", "test_w42"),  # W4.2
+        ("test_w43.py", "test_w43"),  # W4.3
         ("test_harvester.py", "test_harvester"),
         ("test_tickets.py", "test_tickets"),
     ]

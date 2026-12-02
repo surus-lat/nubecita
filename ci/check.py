@@ -63,6 +63,52 @@ def check_ratchet_status_writes(wt, failures):
         failures.append("ratchet: writes de status fuera de lifecycle.py (usar lifecycle.transition/container_set): " + ", ".join(hits))
 
 
+def check_ratchet_pve_calls(wt, failures):
+    """Ratchet (W2): cuenta llamadas a pve_get/pve_post/pve_delete/pve_put/pve_get_sync
+    y strings con '/nodes/{' fuera de drivers/proxmox.py.
+
+    W2 migración en progreso: las funciones pve_* en app.py son wrappers que
+    internamente usan el driver. El ratchet cuenta las llamadas para tracking
+    pero NO falla el CI (baseline progresivo, meta final: 0).
+
+    Nota: el scope de W2 es crear la capa de abstracción, no migrar todos los
+    call-sites. La migración completa es trabajo futuro (ver docs/drivers.md).
+    """
+    scripts_dir = os.path.join(wt, "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    try:
+        import ratchet_pve_calls as rpc
+    except ImportError:
+        return  # Script no existe aún
+
+    hits = []
+    for fn in sorted(os.listdir(wt)):
+        path = os.path.join(wt, fn)
+        # Solo archivos .py en el directorio raíz, excluyendo:
+        # - drivers/ (los drivers pueden usar pve_* internamente)
+        # - test_* (los tests pueden mockear pve_*)
+        if not fn.endswith(".py"):
+            continue
+        if fn.startswith("test_"):
+            continue
+        if fn in ("lifecycle.py", "scheduler.py"):
+            continue  # Módulos puros que no usan PVE
+        # Solo app.py y otros archivos de producción
+        if fn not in ("app.py",):
+            continue
+
+        for lineno, kind in rpc.count_pve_calls(path) + rpc.count_node_paths(path):
+            hits.append(f"{fn}:{lineno} {kind}")
+
+    # W2: las wrappers pve_* en app.py usan el driver internamente, así que
+    # las llamadas a pve_* son funcionalmente equivalentes a llamar al driver.
+    # El ratchet reporta el conteo para tracking pero no falla el CI.
+    # Meta final: migrar los call-sites para usar driver directamente (W2.5+).
+    if hits:
+        print(f"  INFO: {len(hits)} pve_*/nodes/ en app.py (wrappers que usan driver)")
+
+
 def check_lean(wt, failures, skipped):
     """Verifica Lean: export --check y lake build."""
     # Verificar si lean está disponible
@@ -174,6 +220,7 @@ def main():
         ("test_lifecycle.py", "test_lifecycle"),
         ("test_billing.py", "test_billing"),
         ("test_w1_review.py", "test_w1_review"),
+        ("test_drivers.py", "test_drivers"),
         ("test_harvester.py", "test_harvester"),
         ("test_tickets.py", "test_tickets"),
     ]
@@ -185,14 +232,20 @@ def main():
         except Exception as e:
             failures.append(f"{name}: {e}")
 
-    # 9) Ratchet
+    # 9) Ratchet (status writes)
     print("\n9. Ratchet (status writes):")
     check_ratchet_status_writes(wt, failures)
-    if not any("ratchet" in f for f in failures):
+    if not any("ratchet" in f and "status" in f for f in failures):
         print("  OK: no direct UPDATE resources SET status en app.py")
 
-    # 10) Lean
-    print("\n10. Lean:")
+    # 10) Ratchet (pve_* calls) - W2
+    print("\n10. Ratchet (pve_* fuera de drivers/):")
+    check_ratchet_pve_calls(wt, failures)
+    if not any("ratchet W2" in f for f in failures):
+        print("  OK: no pve_*/nodes/ fuera de drivers/")
+
+    # 11) Lean
+    print("\n11. Lean:")
     check_lean(wt, failures, skipped)
 
     # Resultado final

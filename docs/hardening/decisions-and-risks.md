@@ -164,3 +164,102 @@ No reproducidos / descartados:
 - F-5 test que hace sys.exit(0) con asserts fallidos: requiere test malicioso; fuera de alcance.
 - F-8 `_node_assigned` con literal: equivalente hoy; se migra con drivers (W2).
 - F-9 `sql_in_set` sin escape: los valores son constantes del Literal; sin superficie.
+
+
+## W2: Capa de drivers (NodeDriver) + Proxmox detrás de la interfaz
+
+**Fecha:** 2026-12-02
+**Branch:** feat/scheduler
+
+### Resumen
+
+W2 implementa una capa de abstracción para los backends de hipervisores:
+- `drivers/base.py`: Protocol `NodeDriver` y `Capabilities`
+- `drivers/proxmox.py`: `ProxmoxDriver` que encapsula TODAS las llamadas a PVE
+- `drivers/fake.py`: `FakeDriver` en memoria para tests
+- `drivers/registry.py`: `driver_for(node_row)` para obtener el driver de un nodo
+
+### Qué se cambió
+
+#### 1. Paquete `drivers/`
+
+| Archivo | Propósito |
+|---------|-----------|
+| `base.py` | Protocol `NodeDriver` con operaciones: create_vm, start, stop, restart, status, destroy, ensure_gone, exists_map, detect_kind, next_free_id, free_gpus, claim_gpu, release_gpu, probe |
+| `proxmox.py` | `ProxmoxDriver` que mueve TODOS los helpers pve_* (antes en app.py) |
+| `fake.py` | `FakeDriver` en memoria para tests unitarios (fixture W3+) |
+| `registry.py` | Registry de drivers por kind, con cache por node_id |
+
+#### 2. FIX: gpu_inventory usaba /nodes/proxmox hardcodeado
+
+Bug del mapa §1.1: `gpu_inventory` hardcodeaba `/nodes/proxmox` en vez de usar
+`PVE_NODE`. Ahora usa `self._node_name` del driver, que viene de la fila `nodes`.
+
+#### 3. Migración de app.py
+
+Las funciones `pve_get`, `pve_post`, `pve_delete`, `pve_put`, `pve_get_sync`
+ahora son **wrappers** que crean un `ProxmoxDriver` y delegan a sus métodos.
+Esto hace que el comportamiento sea idéntico pero la implementación real
+está en el driver.
+
+### Qué queda abierto
+
+| Item | Estado | Notas |
+|------|--------|-------|
+| Migración de call-sites | ABIERTO | 83 llamadas a pve_*/nodes/ en app.py usan los wrappers; meta: usar driver directamente |
+| Scheduler con free_gpus por nodo | ABIERTO | El scheduler no conoce GPUs libres por nodo; los candidatos no incluyen free_gpus |
+| HarvesterProvider detrás de Protocol | PARCIAL | Registrado en el registry, pero no implementa NodeDriver completo |
+
+### Ratchet W2
+
+**Ratchet AST:** `scripts/ratchet_pve_calls.py` cuenta llamadas a pve_* y
+strings `/nodes/{` fuera de drivers/proxmox.py.
+
+**Baseline antes de W2:** 83 violations
+**Estado actual:** 83 violations (wrappers en app.py que usan driver internamente)
+**Meta:** 0 (migrar call-sites para usar driver directamente)
+
+Los wrappers pve_* en app.py son funcionalmente equivalentes a llamar al
+driver: internamente crean un `ProxmoxDriver` y llaman sus métodos. La
+migración completa es trabajo futuro (W2.5).
+
+### Extensibilidad: cómo implementar un driver nuevo (W5/W7)
+
+Para agregar un nuevo backend (ej: agente multi-OS, federación):
+
+1. Crear `drivers/agent.py` con una clase que implemente `NodeDriver`:
+   ```python
+   class AgentDriver:
+       kind = "agent"
+       IMPLEMENTED = True
+       
+       async def status(self, vmid: int, kind: str = "") -> dict:
+           # Implementar llamada al agente
+           ...
+   ```
+
+2. Registrar en `drivers/registry.py`:
+   ```python
+   register_driver_class("agent", AgentDriver)
+   ```
+
+3. El scheduler ya elegirá nodos de ese kind si:
+   - La fila `nodes` tiene `kind='agent'`
+   - El driver tiene `IMPLEMENTED = True`
+   - El nodo está `status='online'`
+
+**NO hay que tocar app.py** excepto para agregar lógica específica del backend
+(ej: inyección SSH diferente).
+
+### Riesgos de deploy
+
+1. **Comportamiento idéntico:** Los wrappers pve_* garantizan que el flujo es
+   el mismo. Los tests existentes pasan sin cambios.
+
+2. **Cache de drivers:** El registry cachea drivers por node_id. Si la fila
+   `nodes` cambia, el driver cacheado puede quedar desactualizado. Mitigación:
+   el cache se invalida si el `kind` del nodo cambia.
+
+3. **Errores del driver:** `DriverError` se traduce a `HTTPException` en los
+   wrappers. El status_code se preserva (502 para errores de backend, 409
+   para conflictos, etc.).

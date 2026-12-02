@@ -81,7 +81,11 @@ def _init_drivers():
     from .fake import FakeDriver
     register_driver_class("fake", FakeDriver)
 
+    # W5: AgentDriver para nodos tipo 'agent'
+    from .agent import AgentDriver
+    register_driver_class("agent", AgentDriver)
+
     # HarvesterProvider se registra desde app.py (tiene IMPLEMENTED=False)
-    # AgentDriver (W5) y FederatedDriver (W7) se registrarán en sus módulos
+    # FederatedDriver (W7) se registrará en su módulo
 
 _init_drivers()

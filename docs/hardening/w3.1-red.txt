@@ -100,3 +100,23 @@ Coherencia verificada:
 Off-by-one: NO hay off-by-one. Con MAX_ATTEMPTS=3, hay exactamente 3 ejecuciones
 reales (attempts 1,2,3). La 4ta claim devuelve state='failed' sin ejecutar.
 
+
+================================================================================
+H4: Modelo TLA+ vacuo (12b8df9)
+================================================================================
+Problemas en el modelo original:
+1. AtMostOneExecutor: cardinalidad de un valor único (siempre ≤1 trivialmente)
+2. OnlyHolderWrites: tautología (finished => jobState ∈ {done,failed})
+3. Renew/RenewFails: 0 coverage (nunca se ejecutan)
+4. Buggy_NoOwnerCheck: spec separada, no CONSTANT flag
+
+FIX:
+- Una sola spec con CONSTANTS BugNoFence y BugNoCAS
+- Variables por worker: believes[w], executing[w], wrote[w], stalled[w], alive[w]
+- Invariantes con sentido:
+  - NoZombieWrite: writer=NULL o jobOwner=writer
+  - AtMostOneWrite: |{w: wrote[w]}| ≤ 1
+  - DoneIsTerminal: done => ningún worker ejecutando
+- Coverage verificado: ClaimAtomic, RenewFails, Stall, LeaseExpires, BlindWrite, Crash, Abort, StartExecuting
+- Buggy configs violan NoZombieWrite como esperado
+

@@ -460,3 +460,17 @@ Ver `test_jobqueue.py`:
 - create_vm response igual que antes
 
 Evidencia de rojo en `docs/hardening/w3-red.txt`.
+
+
+## W3.3 — cold review W3 (Claude Code, sesion fresca)
+
+Veredicto revisor: NO sin fixes. Verificado OK por el revisor: claim concurrente (gana uno), zombie no puede finish,
+fence dentro de la transaccion, reconcile no toca jobs queued, MAX_ATTEMPTS = 3 ejecuciones exactas, huerfano con backend caido no se toca.
+Mutantes sobrevivientes del revisor -> matados con test_w33.py:
+- sacar strict=True del reintento: ahora MATADO (backend caido en reintento no crea).
+- sacar provision_task.cancel(): ahora MATADO (perder el lease cancela la ejecucion).
+Corrida de mutantes propia (~/nubecita-hardening/w33-mutants.txt): strict MATADO, cancel MATADO, fence-en-transaccion MATADO,
+pre-check de fence SOBREVIVE — esperado: es una optimizacion (evita side effects de mas); la garantia la da el fence en transaccion.
+Abierto (documentado, no bloqueante): el modelo TLA+ cubre la escritura del job/recurso, no los side effects en el backend de un
+zombie cancelado a mitad; la mitigacion es el ensure_gone strict del siguiente intento + reconcile de huerfanos. Renew sin estados
+nuevos es esperado (idempotente con lease valido).

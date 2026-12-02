@@ -274,7 +274,7 @@ class Component extends DCLogic {
     window.addEventListener('scroll', this.onScroll, { passive: true });
     window.addEventListener('resize', this.onResize);
     this.onResize();
-    this.pv = setInterval(() => this.setState(s => ({ pulse: s.pulse + 1 })), 220);
+    
     this.iv = setInterval(() => this.setState(s => ({ tick: s.tick + 1 })), 1400);
     import('https://cdn.jsdelivr.net/npm/@lucasmarkes/hairline@0.5.1/+esm').then(H => {
       if (this.dead) return;
@@ -301,10 +301,7 @@ class Component extends DCLogic {
   }
   rng(seed) { let s = seed; return () => (s = (s * 9301 + 49297) % 233280) / 233280; }
   robot() {
-    const { pulse, happy, tick } = this.state;
-    const sp = happy ? 1.1 : 0.55, amp = happy ? 4 : 2.2;
-    const b = [0, 1, 2].map(i => +(Math.sin(pulse * sp - i * 1.1) * amp).toFixed(2));
-    return { b, breath: tick % 2 ? 1.03 : 1, bob: tick % 2 ? -3 : 0, shadow: tick % 2 ? 58 : 70 };
+    return { b: [0, 0, 0], breath: 1, bob: 0, shadow: 64 };
   }
   renderVals() {
     const t = this.state.tick;

@@ -93,6 +93,7 @@ tr.rowdead td:first-child b{font-weight:400;text-decoration:line-through}
 .pill.running{background:#12301f;color:var(--ok)}
 .pill.stopped{background:#3a2c14;color:var(--warn)}
 .pill.deleted,.pill.absent{background:#33181c;color:var(--bad)}
+.pill.paused{background:#3a2c14;color:var(--warn);animation:blink 1.2s ease-in-out infinite}
 .pill.pending,.pill.other,.pill.unknown{background:#232c40;color:var(--mut)}
 .pill.drift{background:#42320f;color:var(--warn);margin-left:6px}
 .pill.provisioning{background:#12301f;color:var(--acc);animation:blink 1.2s ease-in-out infinite}
@@ -160,6 +161,7 @@ footer.colab{padding:26px 20px 30px;text-align:center}
 .colab img.unrn{height:20px;display:block}
 .colab .cw,.colab .sw{font:600 13px var(--disp);letter-spacing:.14em;color:var(--mut);text-transform:uppercase}
 .colab svg.nabla{height:26px;width:auto;display:block}
+.buildline{display:block;margin-top:10px;font:400 11px/1.4 var(--disp);letter-spacing:.02em;color:var(--mut);opacity:.75}
 
 /* ── modal ── */
 .modal{position:fixed;inset:0;background:rgba(0,12,14,.72);z-index:50;display:none;animation:fadein .15s ease-out}
@@ -306,6 +308,7 @@ pre.codebox{background:var(--panel2);padding:10px 12px;border-radius:8px;overflo
     <span class="cw">×</span>
     <svg class="nabla" viewBox="0 0 66 64" role="img" aria-label="SURUS"><use href="#nabla"></use></svg><span class="sw">surus</span>
   </div>
+  <div class="buildline" id="commitid" title="commit desplegado"></div>
 </footer>
 
 <div id="toasts"></div>
@@ -382,14 +385,19 @@ async function cachedApi(path,ttl=15000,opts){
 }
 function cacheBust(prefix){for(const k of _cache.keys())if(k.startsWith(prefix))_cache.delete(k);}
 /* ═══ UI Kit Cloud — Web Components (light DOM: el CSS global .pill/.bar sigue aplicando) ═══ */
-const NC_STAT=["running","stopped","deleted","absent","provisioning","deleting"];
+const NC_STAT=["running","stopped","deleted","absent","provisioning","deleting","paused"];
+// W6.1: mapping de status a texto para la UI
+const STAT_TEXT={
+  "paused":"Pausada: la máquina donde corre la está usando su dueño; vuelve sola"
+};
 customElements.define("nc-pill",class extends HTMLElement{
   static get observedAttributes(){return ["status"];}
   connectedCallback(){this._draw();}
   attributeChangedCallback(){this._draw();}
   _draw(){const st=this.getAttribute("status")||"";
     const k=NC_STAT.includes(st)?st:"other";
-    this.innerHTML=`<span class="pill ${k}">${esc(st||"unknown")}</span>`;}
+    const txt=STAT_TEXT[st]||st||"unknown";
+    this.innerHTML=`<span class="pill ${k}" title="${esc(txt)}">${esc(st||"unknown")}</span>`;}
 });
 customElements.define("nc-quota-bar",class extends HTMLElement{
   static get observedAttributes(){return ["used","quota"];}
@@ -1005,7 +1013,14 @@ async function openCreate(kind){
       </div>
       <div class="fld"><label>GPU (opcional)</label>
         <select id="cGpu" style="margin-top:0"><option value="">Sin GPU (contenedor LXC)</option></select>
-        <p class="hint" style="margin:6px 0 0">Con GPU: VM QEMU passthrough, disco mínimo 8 GB. Puede tardar 2-3 min.</p>`
+        <p class="hint" style="margin:6px 0 0">Con GPU: VM QEMU passthrough, disco mínimo 8 GB. Puede tardar 2-3 min.</p>
+      </div>
+      <div class="fld" style="margin-top:14px">
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
+          <input type="checkbox" id="cInterruptible" style="width:auto">
+          <span>Interrumpible (más barato: se puede pausar si el dueño de la máquina la necesita)</span>
+        </label>
+      </div>`
       :`
       <div class="fld"><label>Nombre</label><input id="cName" placeholder="mi-svc" style="margin-top:0" oninput="namePreview()"></div>
       <div id="cNameOut"></div>
@@ -1139,7 +1154,8 @@ async function submitCreate(kind,btn){
       const gpuModel=$("#cGpu").value||"";
       const r=await api("/vm","POST",{name:$("#cName").value.trim()||null,
         cpu:+$("#cCpu").value,ram_gb:+$("#cRam").value,disk_gb:+$("#cDisk").value,
-        gpu:!!gpuModel,gpu_model:gpuModel});
+        gpu:!!gpuModel,gpu_model:gpuModel,
+        interruptible:!!$("#cInterruptible")?.checked});
       // Fila optimista en el cache local: la VM sale en pantalla de inmediato,
       // con status='provisioning' y los campos que ya conocemos. El WS /ws/events
       // la actualiza a 'running' cuando termina el background (polling 30s de
@@ -1528,6 +1544,7 @@ async function sendBugReply(tid,btn){
 /* ── boot ── */
 (async()=>{
   try{const b=await fetch("/api/brand");const d=await b.json();if(d&&d.domain)brand=d;}catch(e){}
+  const _ci=document.getElementById("commitid");if(_ci&&brand.commit_id)_ci.textContent="#"+String(brand.commit_id).slice(0,7);
 })();
 const saved=sessionStorage.getItem("nubecita");
 if(saved){try{session=JSON.parse(saved);enterApp();}catch(e){}}

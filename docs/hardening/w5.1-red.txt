@@ -1,0 +1,81 @@
+# W5.1 — Rojo real (pre-fix)
+
+## Salida de test_w51.py ANTES de los fixes
+
+```
+test_cliente_crea_opera_y_borra_vm_en_agente (__main__.ClientToAgentE2E.test_cliente_crea_opera_y_borra_vm_en_agente) ... provision vm 6100 falló: AttributeError: 'AgentDriver' object has no attribute 'create_lxc'
+FAIL
+test_ssh_del_usuario_apunta_al_agente (__main__.ClientToAgentE2E.test_ssh_del_usuario_apunta_al_agente) ... provision vm 6100 falló: AttributeError: 'AgentDriver' object has no attribute 'create_lxc'
+FAIL
+
+======================================================================
+FAIL: test_cliente_crea_opera_y_borra_vm_en_agente (__main__.ClientToAgentE2E.test_cliente_crea_opera_y_borra_vm_en_agente)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/home/agent/nubecita-wt-scheduler/test_w51.py", line 102, in test_cliente_crea_opera_y_borra_vm_en_agente
+    self.assertEqual(self._row(vmid)["status"], "running")
+AssertionError: 'failed' != 'running'
+- failed
++ running
+
+
+======================================================================
+FAIL: test_ssh_del_usuario_apunta_al_agente (__main__.ClientToAgentE2E.test_ssh_del_usuario_apunta_al_agente)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/home/agent/nubecita-wt-scheduler/test_w51.py", line 123, in test_ssh_del_usuario_apunta_al_agente
+    self.assertIsNotNone(tgt, "falta _ssh_target_for_vm: el gateway SSH no sabe llegar a VMs de nodos agent")
+AssertionError: unexpectedly None : falta _ssh_target_for_vm: el gateway SSH no sabe llegar a VMs de nodos agent
+
+----------------------------------------------------------------------
+Ran 2 tests in 13.282s
+
+FAILED (failures=2)
+```
+
+## Bugs identificados
+
+### Bug 1 — el provisioning no sabe crear en un agente
+`POST /vm` con pve-1 lleno elige bien el nodo agent. El worker llama `_provision_vm_bg`,
+que es Proxmox-céntrico: `drv.create_lxc(data)`. Con un agente falla con
+`AttributeError: 'AgentDriver' object has no attribute 'create_lxc'` y la VM queda `failed`.
+
+### Bug 2 — el usuario no puede entrar por SSH
+El agente reporta `ssh_reach = {"host": "127.0.0.1", ...}` fijo, y nada en el server
+consume `ssh_reach_json`. El gateway SSH no sabe cómo llegar a VMs en nodos agent.
+
+### Bug 3 — verificar secretos en comandos
+El poll devuelve `args` del comando. Verificar que NO incluya secretos de otros
+clientes ni el token de admin: solo los datos de la VM y la ssh_key pública del dueño.
+
+---
+
+# W5.1 — Verde (post-fix)
+
+```
+test_cliente_crea_opera_y_borra_vm_en_agente (__main__.ClientToAgentE2E.test_cliente_crea_opera_y_borra_vm_en_agente) ... ok
+test_ssh_del_usuario_apunta_al_agente (__main__.ClientToAgentE2E.test_ssh_del_usuario_apunta_al_agente) ... ok
+
+----------------------------------------------------------------------
+Ran 2 tests in 24.308s
+
+OK
+```
+
+## Fixes aplicados
+
+### Fix Bug 1
+- `_provision_vm_bg` ahora detecta `drv.kind == "agent"` y usa `drv.create_vm(spec)` en vez de `create_lxc()`
+- El spec para agentes incluye: vmid, name, cpu, ram_mb, disk_gb, ssh_key (pública), image, ip
+- `_require_pve_row` → `_require_supported_node` permite nodos agent
+- `delete_vm` usa `drv.ensure_gone()` del driver del nodo (no hardcodeado a PVE)
+
+### Fix Bug 2
+- Agente: `_detect_outbound_ip()` usa el truco del socket UDP connect para detectar IP de salida real
+- Agente: soporta `--advertise-host` para override manual de la IP
+- Server: `_ssh_target_for_vm(vmid)` lee `ssh_reach` del heartbeat para nodos agent
+- Rechazo explícito de loopback: si el agente reporta 127.0.0.1, se rechaza
+
+### Fix Bug 3
+- Tests en test_w5.py verifican que el poll NO contiene ADMIN_TOKEN ni credenciales de agente
+- El spec solo contiene datos de la VM del cliente (vmid, name, etc.) y su ssh_key pública

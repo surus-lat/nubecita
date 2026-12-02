@@ -1,0 +1,29 @@
+--- rojo (81d5946 + test_w53.py) ---
+FAIL: test_host_hostil_no_ejecuta_ssh (__main__.GwsshGuard.test_host_hostil_no_ejecuta_ssh) (host='-oProxyCommand=id')
+FAIL: test_host_hostil_no_ejecuta_ssh (__main__.GwsshGuard.test_host_hostil_no_ejecuta_ssh) (host='1.2.3.4;id')
+FAIL: test_host_hostil_no_ejecuta_ssh (__main__.GwsshGuard.test_host_hostil_no_ejecuta_ssh) (host='a b')
+FAIL: test_host_valido_usa_separador_y_puerto (__main__.GwsshGuard.test_host_valido_usa_separador_y_puerto)
+FAIL: test_fila_vieja_hostil_se_revalida_al_leer (__main__.HostileAgent.test_fila_vieja_hostil_se_revalida_al_leer)
+FAIL: test_hosts_hostiles_no_se_guardan_ni_resuelven (__main__.HostileAgent.test_hosts_hostiles_no_se_guardan_ni_resuelven) (host='-oProxyCommand=curl x|sh')
+FAIL: test_hosts_hostiles_no_se_guardan_ni_resuelven (__main__.HostileAgent.test_hosts_hostiles_no_se_guardan_ni_resuelven) (host='127.0.0.1')
+FAIL: test_hosts_hostiles_no_se_guardan_ni_resuelven (__main__.HostileAgent.test_hosts_hostiles_no_se_guardan_ni_resuelven) (host='localhost')
+FAIL: test_hosts_hostiles_no_se_guardan_ni_resuelven (__main__.HostileAgent.test_hosts_hostiles_no_se_guardan_ni_resuelven) (host='::1')
+FAIL: test_hosts_hostiles_no_se_guardan_ni_resuelven (__main__.HostileAgent.test_hosts_hostiles_no_se_guardan_ni_resuelven) (host='0.0.0.0')
+FAIL: test_hosts_hostiles_no_se_guardan_ni_resuelven (__main__.HostileAgent.test_hosts_hostiles_no_se_guardan_ni_resuelven) (host='169.254.169.254')
+FAIL: test_hosts_hostiles_no_se_guardan_ni_resuelven (__main__.HostileAgent.test_hosts_hostiles_no_se_guardan_ni_resuelven) (host='10.20.1.7')
+FAIL: test_hosts_hostiles_no_se_guardan_ni_resuelven (__main__.HostileAgent.test_hosts_hostiles_no_se_guardan_ni_resuelven) (host='evil.example.com')
+FAIL: test_hosts_hostiles_no_se_guardan_ni_resuelven (__main__.HostileAgent.test_hosts_hostiles_no_se_guardan_ni_resuelven) (host='1.2.3.4 -oX=y')
+FAIL: test_hosts_hostiles_no_se_guardan_ni_resuelven (__main__.HostileAgent.test_hosts_hostiles_no_se_guardan_ni_resuelven) (host='1.2.3.4;id')
+FAIL: test_hosts_hostiles_no_se_guardan_ni_resuelven (__main__.HostileAgent.test_hosts_hostiles_no_se_guardan_ni_resuelven) (host='')
+FAIL: test_puertos_invalidos (__main__.HostileAgent.test_puertos_invalidos) (port=0)
+FAIL: test_puertos_invalidos (__main__.HostileAgent.test_puertos_invalidos) (port=70000)
+FAIL: test_puertos_invalidos (__main__.HostileAgent.test_puertos_invalidos) (port='22')
+FAIL: test_puertos_invalidos (__main__.HostileAgent.test_puertos_invalidos) (port=True)
+FAIL: test_puertos_invalidos (__main__.HostileAgent.test_puertos_invalidos) (port=-1)
+FAIL: test_vmid_ajeno_en_ssh_reach_ignorado (__main__.HostileAgent.test_vmid_ajeno_en_ssh_reach_ignorado)
+Ran 8 tests in 0.905s
+FAILED (failures=22)
+--- verde ---
+Ran 8 tests in 0.790s
+
+OK

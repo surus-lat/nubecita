@@ -14,13 +14,16 @@ Quotas por cliente:
   - cpu_quota (cores), ram_quota_mb, disk_quota_gb, max_vms, max_containers
 """
 
+import hashlib
 import os
+import sys
 import json
 import re
 import uuid
 import sqlite3
 import secrets
 import asyncio
+import pathlib
 import time
 import string
 import subprocess
@@ -34,6 +37,13 @@ import httpx
 from fastapi import FastAPI, HTTPException, Depends, Header, WebSocket, WebSocketDisconnect, Request
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, StrictInt
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import scheduler  # placement de recursos (modulo puro, test_scheduler.py)
+import lifecycle  # máquina de estados del ciclo de vida (lifecycle.py)
+import drivers    # abstracción de backends (W2)
+import jobqueue   # cola durable de provisioning (W3)
+import federation # federación P2P entre nubecitas (W7)
 
 # ─── Config ────────────────────────────────────────────────────────────
 DB = os.environ.get("CLOUDAPI_DB", "/opt/cloudapi/cloud.db")
@@ -191,13 +201,18 @@ def _gpu_rate(gpu_model: str = "") -> float:
 
 
 def vm_hourly_cost(cpu: int, ram_mb: int, disk_gb: int, gpu: int = 0,
-                   gpu_model: str = "") -> float:
+                   gpu_model: str = "", interruptible: bool = False) -> float:
     """Creditos/hora segun lo asignado (tasas en CREDIT_RATES). gpu_model
-    permite override por modelo: gpu:<modelo> (plan harvester 8.4)."""
-    return ((cpu or 0) * CREDIT_RATES["cpu"]
+    permite override por modelo: gpu:<modelo> (plan harvester 8.4).
+    W6: interruptible=True aplica descuento configurable (default 50%)."""
+    base = ((cpu or 0) * CREDIT_RATES["cpu"]
             + (ram_mb or 0) / 1024 * CREDIT_RATES["ram_gb"]
             + (disk_gb or 0) * CREDIT_RATES["disk_gb"]
             + (gpu or 0) * _gpu_rate(gpu_model))
+    if interruptible:
+        discount = CREDIT_RATES.get("interruptible_discount", 0.5)
+        return base * discount
+    return base
 
 def _gpu_units(r) -> int:
     """GPU facturable de una fila de resources: 1 si tiene gpu_mapping activo.
@@ -228,10 +243,82 @@ def _set_user_credits(username: str, amount: float) -> None:
     with db() as c:
         c.execute("UPDATE users SET credits=? WHERE username=?", (amount, username))
 
+
+def credit_drift(username: str = None) -> dict:
+    """Chequeo de consistencia: users.credits vs SUM(credit_events.delta).
+
+    Si hay diferencia (drift), los valores están desincronizados por un lost-update
+    pasado (A-1/A-2). NO se corrige automáticamente — devuelve el drift para auditoría.
+
+    Args:
+        username: Si se pasa, solo chequea ese usuario. Si None, chequea todos.
+
+    Returns:
+        dict con {username: {"credits": float, "events_sum": float, "drift": float}}
+        Solo incluye usuarios con drift != 0 (tolerancia de 0.0001 por redondeo).
+    """
+    with db() as c:
+        if username:
+            rows = c.execute("""
+                SELECT u.username, u.credits, COALESCE(SUM(e.delta), 0) as event_sum
+                FROM users u
+                LEFT JOIN credit_events e ON e.username = u.username
+                WHERE u.username = ? AND u.role = 'client'
+                GROUP BY u.username
+            """, (username,)).fetchall()
+        else:
+            rows = c.execute("""
+                SELECT u.username, u.credits, COALESCE(SUM(e.delta), 0) as event_sum
+                FROM users u
+                LEFT JOIN credit_events e ON e.username = u.username
+                WHERE u.role = 'client'
+                GROUP BY u.username
+            """).fetchall()
+    out = {}
+    for r in rows:
+        credits = float(r["credits"]) if r["credits"] is not None else 0.0
+        event_sum = float(r["event_sum"]) if r["event_sum"] is not None else 0.0
+        drift = credits - event_sum
+        if abs(drift) > 0.0001:  # tolerancia por redondeo float
+            out[r["username"]] = {
+                "credits": credits,
+                "events_sum": event_sum,
+                "drift": drift
+            }
+    return out
+
+# ─── W3: Worker de provisioning ───────────────────────────────────────
+# Event para despertar al worker cuando hay jobs nuevos
+_provision_worker_event: asyncio.Event | None = None
+_provision_worker_owner: str | None = None
+
+def _get_worker_owner() -> str:
+    """Genera un identificador único para este proceso (hostname:pid:uuid)."""
+    global _provision_worker_owner
+    if _provision_worker_owner is None:
+        import socket
+        _provision_worker_owner = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
+    return _provision_worker_owner
+
+def _wake_provision_worker() -> None:
+    """Despierta al worker de provisioning si está dormido."""
+    global _provision_worker_event
+    if _provision_worker_event is not None:
+        _provision_worker_event.set()
+
+
 async def credit_billing_loop():
     """Factura solo VMs running cada BILL_INTERVAL; si el saldo llega a 0, detiene la VM.
     El estado (ref_key, last_billed_at) vive en credit_billing, fuera de la tabla resources
-    (no se pisa con el trabajo de integración de GPUs)."""
+    (no se pisa con el trabajo de integración de GPUs).
+
+    Fixes aplicados:
+    - A-13: detecta kind real (qemu/lxc) antes de llamar al endpoint de stop
+    - A-14: stop físico ANTES de la transición; si falla, el ledger queda running
+    - A-1/A-2: débito atómico con UPDATE ... SET credits = MAX(credits - ?, 0)
+    - A-23: parsea created_at como UTC (no mktime local)
+    - A-15: reconcile running-vs-PVE (gone_from_backend tras 3 sweeps)
+    """
     import logging
     log = logging.getLogger("credits")
     tick = 0
@@ -240,9 +327,6 @@ async def credit_billing_loop():
         try:
             now = time.time()
             # FIX caos 29/11: sweep periodico de filas 'deleting' huérfanas
-            # (bg task muerto o limpieza fallida en PVE). Sin esto, la unica
-            # reconciliacion era el arranque / POST admin manual y una VM
-            # quedaba viva facturando con la fila cerrada.
             tick += 1
             if tick % 10 == 0:
                 with db() as c:
@@ -254,6 +338,18 @@ async def credit_billing_loop():
                             log.info(f"sweep deleting ({n_deleting}): {rr['borradas']}")
                     except Exception as e:
                         log.error(f"sweep deleting falló: {e}")
+            # A-15: reconcile running-vs-PVE (cada 10 ticks = ~10 minutos)
+            if tick % 10 == 0:
+                try:
+                    await _reconcile_running_vs_pve(log)
+                except Exception as e:
+                    log.error(f"reconcile running-vs-PVE falló: {e}")
+            # W3: reconcile de huérfanos de provisioning (cada 10 ticks)
+            if tick % 10 == 0:
+                try:
+                    await _reconcile_orphan_provisioning(log)
+                except Exception as e:
+                    log.error(f"reconcile orphan provisioning falló: {e}")
             with db() as c:
                 rows = c.execute("SELECT * FROM resources WHERE kind='vm' AND status='running'").fetchall()
             for r in rows:
@@ -262,45 +358,374 @@ async def credit_billing_loop():
                     last = c.execute("SELECT last_billed_at FROM credit_billing WHERE ref_key=?", (ref_key,)).fetchone()
                 last_ts = last[0] if last else None
                 if last_ts is None:
-                    # primera factura: desde la creación (con piso de ahora - catchup)
+                    # A-23: primera factura desde la creación, parseando como UTC
                     try:
-                        created = time.mktime(time.strptime(r["created_at"], "%Y-%m-%d %H:%M:%S"))
+                        created = lifecycle.parse_utc_datetime(r["created_at"])
                     except Exception:
                         created = now - 1
                     last_ts = max(created, now - BILL_MAX_CATCHUP)
                 dt = min(max(now - last_ts, 0.0), BILL_MAX_CATCHUP)
+                # W6: leer interruptible de la fila (default 0 para filas viejas)
+                is_interruptible = bool(r["interruptible"]) if "interruptible" in r.keys() else False
                 cost = vm_hourly_cost(r["cpu"], r["ram_mb"], r["disk_gb"],
                                       _gpu_units(r),
-                                      r["gpu_model"] if "gpu_model" in r.keys() else "") * dt / 3600
+                                      r["gpu_model"] if "gpu_model" in r.keys() else "",
+                                      interruptible=is_interruptible) * dt / 3600
                 if cost <= 0:
                     continue
                 username = r["client_id"]
-                bal = _user_credits(username) - cost
-                stopped = None
+                # A-1/A-2: débito atómico — saldo nunca baja de 0
                 with db() as c:
+                    cur = c.execute(
+                        "UPDATE users SET credits = MAX(credits - ?, 0) WHERE username=? RETURNING credits",
+                        (cost, username))
+                    row = cur.fetchone()
+                    bal = row[0] if row else 0.0
+                    # Upsert del timestamp de billing
                     c.execute("INSERT INTO credit_billing (ref_key, last_billed_at) VALUES (?,?) "
                               "ON CONFLICT(ref_key) DO UPDATE SET last_billed_at=excluded.last_billed_at",
                               (ref_key, now))
-                if bal <= 0:
-                    bal = 0.0
-                    stopped = r["ref_id"]
-                    with db() as c:
-                        c.execute("UPDATE resources SET status='stopped' WHERE kind='vm' AND ref_id=? AND status='running'",
-                                  (r["ref_id"],))
-                    asyncio.create_task(_resource_event_broadcast("vm", r["ref_id"], "stopped", r["client_id"]))
-                _set_user_credits(username, bal)
-                with db() as c:
+                    # Registrar el evento de débito en la MISMA transacción
                     c.execute("INSERT INTO credit_events (username, delta, reason) VALUES (?,?,?)",
                               (username, -cost, f"billing vm:{r['ref_id']} {int(dt)}s"))
-                if stopped:
-                    log.warning(f"saldo agotado para {username}: deteniendo VM {stopped}")
+                # A-14: si saldo agotado, primero stop FÍSICO, después transición
+                if bal <= 0:
+                    vmid = int(r['ref_id'])
+                    # W2.5: usar driver del nodo del recurso
+                    drv = _driver_for_resource(r)
+                    # A-13: detectar kind real (qemu si tiene gpu_mapping, sino detectar)
+                    gmap = r["gpu_mapping"] if "gpu_mapping" in r.keys() else None
+                    api = "qemu" if gmap else await drv.detect_kind(vmid, "lxc")
+                    if api == "ninguno":
+                        api = "lxc"  # fallback
+                    log.warning(f"saldo agotado para {username}: deteniendo VM {vmid} ({api})")
                     try:
-                        await pve_post(f"/nodes/{PVE_NODE}/lxc/{int(r['ref_id'])}/status/stop", {})
-                    except HTTPException as e:
-                        log.error(f"no se pudo detener VM {stopped}: {e}")
+                        # PRIMERO: stop físico en el backend
+                        await drv.stop(vmid, api)
+                        # DESPUÉS: transición en el ledger (CAS: solo si sigue running)
+                        with db() as c:
+                            ok = lifecycle.transition(
+                                c, client_id=username, kind="vm", ref_id=str(vmid),
+                                event="billing_stop", expected="running")
+                        if ok:
+                            asyncio.create_task(_resource_event_broadcast("vm", str(vmid), "stopped", username))
+                    except (HTTPException, drivers.DriverError) as e:
+                        # A-14: si el stop falla, el ledger queda running (se reintenta en el próximo tick)
+                        log.error(f"no se pudo detener VM {vmid}: {e}")
         except Exception as e:
             import traceback
             log.error(f"credit_billing_loop: {e}\n{traceback.format_exc()}")
+
+
+async def _reconcile_running_vs_pve(log):
+    """A-15: VMs running en el ledger que no existen en su backend.
+
+    Si una VM 'running' no existe en su nodo en 3 sweeps consecutivos, se marca
+    'deleted' con status_reason='gone_from_backend'. Nunca destruye nada.
+    Si el driver falla (backend caído), NO cuenta como ausencia (F-2 W1).
+
+    W2.5: soporta múltiples nodos — agrupa VMs por node_id y consulta cada
+    driver. Un nodo caído NO afecta las VMs de otros nodos.
+    """
+    with db() as c:
+        rows = c.execute("""SELECT client_id, ref_id, gone_sweep_count, node_id
+                           FROM resources WHERE kind='vm' AND status='running'""").fetchall()
+    if not rows:
+        return
+
+    # Agrupar por node_id
+    by_node: dict = {}
+    for r in rows:
+        nid = _row_node_id(r)
+        by_node.setdefault(nid, []).append(r)
+
+    # Para cada nodo, consultar el driver
+    for node_id, node_rows in by_node.items():
+        try:
+            drv = _driver_for_node(node_id)
+            existing = await drv.exists_map(strict=True)
+        except (HTTPException, drivers.DriverError) as e:
+            # F-2: backend caído NO cuenta como ausencia
+            log.warning(f"reconcile running-vs-{node_id}: backend caído ({e}), saltando sweep para este nodo")
+            continue
+
+        if not existing and node_rows:
+            # Lista vacía con VMs running en el ledger = casi seguro permisos/token
+            # del API recortados, no "se borraron todas". No contar ausencias.
+            log.warning(f"reconcile running-vs-{node_id}: devolvió 0 recursos con VMs running; saltando sweep")
+            continue
+
+        for r in node_rows:
+            vmid = r["ref_id"]
+            if str(vmid) in existing:
+                # VM existe: resetear contador
+                if r["gone_sweep_count"] > 0:
+                    with db() as c:
+                        c.execute("UPDATE resources SET gone_sweep_count=0 WHERE kind='vm' AND ref_id=?", (vmid,))
+            else:
+                # VM no existe: incrementar contador
+                with db() as c:
+                    c.execute("UPDATE resources SET gone_sweep_count=gone_sweep_count+1 WHERE kind='vm' AND ref_id=?", (vmid,))
+                    row = c.execute("SELECT gone_sweep_count FROM resources WHERE kind='vm' AND ref_id=?", (vmid,)).fetchone()
+                    if row and row[0] >= 3:
+                        ok = lifecycle.transition(
+                            c, client_id=r["client_id"], kind="vm", ref_id=str(vmid),
+                            event="gone_from_backend", expected="running",
+                            extra_set={"status_reason": "gone_from_backend", "gone_sweep_count": 0})
+                        if ok:
+                            log.warning(f"VM {vmid} desapareció de {node_id} tras 3 sweeps: marcada deleted")
+
+
+# ─── F1: Heartbeat loop para nodos ────────────────────────────────────────
+# Cada N ticks hace probe() de cada nodo online y actualiza last_seen/health.
+# Si falla K veces seguidas, el nodo pasa a 'offline'. Nunca toca las VMs.
+HEARTBEAT_INTERVAL = int(os.environ.get("HEARTBEAT_INTERVAL", "60"))  # segundos
+HEARTBEAT_FAIL_THRESHOLD = int(os.environ.get("HEARTBEAT_FAIL_THRESHOLD", "3"))
+
+
+async def _heartbeat_tick():
+    """W4.2: Una vuelta del heartbeat, extraída para tests.
+
+    Prueba:
+    - Nodos 'online' y 'drain': si el probe falla K veces, pasan a 'offline'
+    - Nodos 'offline' con health LIKE 'probe_failed%' (caídos por heartbeat):
+      si el probe OK, vuelven a 'online'
+    - Nodos 'offline' por admin (health no empieza con 'probe_failed'): no se tocan
+    - NUNCA se tocan las VMs
+
+    W4.3 B2: CAS para evitar pisar decisiones del admin:
+    - La recuperación usa WHERE health LIKE 'probe_failed%' (CAS).
+    - El pase a offline usa WHERE status IN ('online','drain').
+    - Si el admin cambia el health/status entre el SELECT y el UPDATE,
+      el tick no pisa la decisión del admin.
+    """
+    import logging
+    log = logging.getLogger("heartbeat")
+
+    with db() as c:
+        # W4.2: también probar nodos offline que cayeron por heartbeat (pueden recuperarse)
+        rows = c.execute("""SELECT * FROM nodes WHERE status IN ('online', 'drain')
+                           OR (status = 'offline' AND health LIKE 'probe_failed%')""").fetchall()
+
+    for row in rows:
+        node_id = row["id"]
+        cur_status = row["status"]
+        cur_health = row["health"] or ""
+        is_offline_by_heartbeat = (cur_status == "offline" and cur_health.startswith("probe_failed"))
+
+        try:
+            drv = _driver_for_node(node_id)
+            if hasattr(drv, "probe"):
+                await drv.probe()
+            # Probe OK: resetear contador de fallos, actualizar last_seen
+            with db() as c:
+                if is_offline_by_heartbeat:
+                    # W4.3 B2: CAS - solo recuperar si health sigue siendo probe_failed%
+                    # Si el admin cambió health entre el SELECT y aquí, no pisamos su decisión
+                    result = c.execute("""UPDATE nodes SET last_seen=datetime('now'),
+                                 probe_fail_count=0, health='probe_ok', status='online'
+                                 WHERE id=? AND status='offline' AND health LIKE 'probe_failed%'""", (node_id,))
+                    if result.rowcount > 0:
+                        log.info(f"nodo {node_id} volvió a online tras recuperarse")
+                else:
+                    c.execute("""UPDATE nodes SET last_seen=datetime('now'),
+                                 probe_fail_count=0, health='probe_ok' WHERE id=?""", (node_id,))
+        except Exception as e:
+            # Probe falló: incrementar contador
+            with db() as c:
+                c.execute("UPDATE nodes SET probe_fail_count=probe_fail_count+1 WHERE id=?", (node_id,))
+                r = c.execute("SELECT probe_fail_count, status FROM nodes WHERE id=?", (node_id,)).fetchone()
+                fail_count = r["probe_fail_count"] if r else 0
+                new_status = r["status"] if r else "online"
+                if fail_count >= HEARTBEAT_FAIL_THRESHOLD and new_status != "offline":
+                    # W4.3 B2: CAS - solo pasar a offline si el status sigue siendo online/drain
+                    # Si el admin ya lo puso offline manualmente, no pisamos su decisión
+                    result = c.execute("""UPDATE nodes SET status='offline', health=?
+                                 WHERE id=? AND status IN ('online', 'drain')""",
+                              (f"probe_failed_{fail_count}x: {str(e)[:80]}", node_id))
+                    if result.rowcount > 0:
+                        log.warning(f"nodo {node_id} pasó a offline tras {fail_count} probes fallidos")
+
+
+async def node_heartbeat_loop():
+    """F1: Heartbeat de nodos — probe periódico y failover automático."""
+    import logging
+    log = logging.getLogger("heartbeat")
+    while True:
+        await asyncio.sleep(HEARTBEAT_INTERVAL)
+        try:
+            await _heartbeat_tick()
+            # W7.1: refrescar delegaciones federadas
+            await _fed_heartbeat_tick()
+        except Exception as e:
+            import traceback
+            log.error(f"node_heartbeat_loop: {e}\n{traceback.format_exc()}")
+
+
+# W7.1: Intervalo en segundos antes de marcar un par como muerto
+FED_PEER_DEAD_SECONDS = int(os.environ.get("FED_PEER_DEAD_SECONDS", "300"))
+
+
+async def _fed_heartbeat_tick():
+    """W7.1: Refresca el estado de delegaciones federadas desde los pares.
+
+    - Consulta GET /fed/v1/delegations/{id} para cada delegación activa
+    - Refleja el estado (running, paused, stopped, failed) en el ledger local
+    - Si el par no responde por FED_PEER_DEAD_SECONDS, marca las VMs como failed
+    """
+    import logging
+    log = logging.getLogger("fed_heartbeat")
+
+    with db() as c:
+        # Solo delegaciones que somos CONSUMER (nuestro peer_id en fed_peers es 'provider')
+        # W7.2: excluir orphaned_pending_delete (se manejan por separado en cleanup)
+        delegs = c.execute("""
+            SELECT d.*, p.endpoint, p.public_key
+            FROM fed_delegations d
+            JOIN fed_peers p ON p.peer_id = d.peer_id
+            WHERE d.status NOT IN ('deleted', 'failed', 'orphaned_pending_delete')
+              AND p.role IN ('provider', 'both')
+              AND p.enabled = 1
+        """).fetchall()
+
+    for deleg in delegs:
+        peer_id = deleg["peer_id"]
+        delegation_id = deleg["delegation_id"]
+        local_vmid = deleg["local_vmid"]
+
+        try:
+            # Consultar estado al par
+            drv = FederatedDriver({"id": f"federated-{peer_id}", "endpoint": deleg["endpoint"]})
+            status_resp = await drv._request("GET", f"/fed/v1/delegations/{delegation_id}", None)
+            remote_status = status_resp.get("status", "unknown")
+            ssh_reach = status_resp.get("ssh_reach", {})
+
+            # Actualizar last_seen
+            with db() as c:
+                c.execute(
+                    "UPDATE fed_delegations SET last_seen_at=datetime('now') WHERE delegation_id=?",
+                    (delegation_id,)
+                )
+
+            # Reflejar estado en el ledger local
+            with db() as c:
+                res = c.execute(
+                    "SELECT status, client_id FROM resources WHERE kind='vm' AND ref_id=?",
+                    (local_vmid,)
+                ).fetchone()
+                if not res:
+                    continue
+
+                local_status = res["status"]
+                client_id = res["client_id"]
+
+                # Mapear status del par a evento lifecycle
+                if remote_status == "running" and local_status == "paused":
+                    lifecycle.transition(c, client_id=client_id, kind="vm", ref_id=local_vmid,
+                                        event="resume", expected="paused")
+                    c.execute("UPDATE fed_delegations SET status='running' WHERE delegation_id=?",
+                              (delegation_id,))
+                elif remote_status == "paused" and local_status == "running":
+                    lifecycle.transition(c, client_id=client_id, kind="vm", ref_id=local_vmid,
+                                        event="suspend", expected="running")
+                    c.execute("UPDATE fed_delegations SET status='paused' WHERE delegation_id=?",
+                              (delegation_id,))
+                elif remote_status == "stopped" and local_status == "running":
+                    lifecycle.transition(c, client_id=client_id, kind="vm", ref_id=local_vmid,
+                                        event="stop", expected="running")
+                    c.execute("UPDATE fed_delegations SET status='stopped' WHERE delegation_id=?",
+                              (delegation_id,))
+                elif remote_status == "failed" and local_status not in ("failed", "deleted"):
+                    lifecycle.transition(c, client_id=client_id, kind="vm", ref_id=local_vmid,
+                                        event="provision_fail", expected="provisioning")
+                    c.execute("UPDATE fed_delegations SET status='failed' WHERE delegation_id=?",
+                              (delegation_id,))
+
+                # W7.2: Actualizar ssh_reach si cambió Y es válido
+                if ssh_reach:
+                    validated = _valid_ssh_reach_entry(ssh_reach)
+                    if validated:
+                        c.execute(
+                            "UPDATE fed_delegations SET ssh_reach_json=? WHERE delegation_id=?",
+                            (json.dumps(validated), delegation_id)
+                        )
+
+        except Exception as e:
+            # El par no responde - verificar si está muerto
+            log.warning(f"fed_heartbeat: error consultando delegación {delegation_id}: {e}")
+
+            with db() as c:
+                row = c.execute(
+                    "SELECT last_seen_at FROM fed_delegations WHERE delegation_id=?",
+                    (delegation_id,)
+                ).fetchone()
+                if row and row["last_seen_at"]:
+                    last_seen = lifecycle.parse_utc_datetime(row["last_seen_at"])
+                    age = time.time() - last_seen
+                    if age > FED_PEER_DEAD_SECONDS:
+                        # Par muerto: marcar la VM como failed
+                        log.error(f"fed_heartbeat: par {peer_id} muerto ({age:.0f}s), fallando VM {local_vmid}")
+                        res = c.execute(
+                            "SELECT client_id, status FROM resources WHERE kind='vm' AND ref_id=?",
+                            (local_vmid,)
+                        ).fetchone()
+                        if res and res["status"] not in ("failed", "deleted"):
+                            # W7.1: usar peer_lost (-> failed) para VMs federadas con par muerto
+                            lifecycle.transition_any_client(
+                                c, kind="vm", ref_id=local_vmid,
+                                event="peer_lost"
+                            )
+                            # W7.2: marcar como orphaned_pending_delete (no como failed)
+                            c.execute(
+                                "UPDATE fed_delegations SET status='orphaned_pending_delete' WHERE delegation_id=?",
+                                (delegation_id,)
+                            )
+                            # Marcar nodo como offline
+                            c.execute(
+                                "UPDATE nodes SET status='offline', health='peer_dead' WHERE id=?",
+                                (f"federated-{peer_id}",)
+                            )
+
+    # W7.2: Limpiar delegaciones orphaned_pending_delete cuando el par vuelve
+    await _cleanup_orphaned_delegations(log)
+
+
+async def _cleanup_orphaned_delegations(log):
+    """W7.2: Envía delete a delegaciones orphaned cuando el par vuelve a responder."""
+    with db() as c:
+        orphans = c.execute("""
+            SELECT d.*, p.endpoint, p.public_key
+            FROM fed_delegations d
+            JOIN fed_peers p ON p.peer_id = d.peer_id
+            WHERE d.status = 'orphaned_pending_delete'
+              AND p.enabled = 1
+        """).fetchall()
+
+    for orphan in orphans:
+        peer_id = orphan["peer_id"]
+        delegation_id = orphan["delegation_id"]
+
+        try:
+            # Intentar enviar delete al par
+            drv = FederatedDriver({"id": f"federated-{peer_id}", "endpoint": orphan["endpoint"]})
+            await drv._request("POST", f"/fed/v1/delegations/{delegation_id}/delete", {})
+
+            # Si responde OK, marcar como deleted
+            with db() as c:
+                c.execute(
+                    "UPDATE fed_delegations SET status='deleted', updated_at=datetime('now') WHERE delegation_id=?",
+                    (delegation_id,)
+                )
+                # También marcar el nodo como online si estaba offline por peer_dead
+                c.execute(
+                    "UPDATE nodes SET status='online', health='peer_online' WHERE id=? AND health='peer_dead'",
+                    (f"federated-{peer_id}",)
+                )
+            log.info(f"fed_heartbeat: orphaned delegation {delegation_id} deleted successfully")
+        except Exception as e:
+            # El par sigue sin responder, dejar como orphaned
+            log.debug(f"fed_heartbeat: cannot cleanup orphan {delegation_id}: {e}")
+
 
 # ─── DB ────────────────────────────────────────────────────────────────
 def _init_db():
@@ -338,6 +763,13 @@ def _init_db():
         conn.execute("ALTER TABLE resources ADD COLUMN gpu_mapping TEXT")
     if "gpu_model" not in cols:
         conn.execute("ALTER TABLE resources ADD COLUMN gpu_model TEXT")
+    if "status_reason" not in cols:
+        conn.execute("ALTER TABLE resources ADD COLUMN status_reason TEXT")
+    if "gone_sweep_count" not in cols:
+        conn.execute("ALTER TABLE resources ADD COLUMN gone_sweep_count INTEGER DEFAULT 0")
+    # W6: columna interruptible (default 0 = False)
+    if "interruptible" not in cols:
+        conn.execute("ALTER TABLE resources ADD COLUMN interruptible INTEGER NOT NULL DEFAULT 0")
     conn.commit()
     conn.close()
 
@@ -487,12 +919,185 @@ def _migrate_nodes():
     cols = [r[1] for r in conn.execute("PRAGMA table_info(resources)").fetchall()]
     if "node_id" not in cols:
         conn.execute("ALTER TABLE resources ADD COLUMN node_id TEXT DEFAULT 'pve-1'")
+    ncols = [r[1] for r in conn.execute("PRAGMA table_info(nodes)").fetchall()]
+    if "labels_json" not in ncols:
+        # labels del scheduler: class=dedicated|shared, origin=local|federated
+        conn.execute("ALTER TABLE nodes ADD COLUMN labels_json TEXT NOT NULL DEFAULT '{}'")
+    # F1: columnas de red por nodo (bridge, gateway, prefix)
+    if "net_bridge" not in ncols:
+        conn.execute(f"ALTER TABLE nodes ADD COLUMN net_bridge TEXT NOT NULL DEFAULT '{BRIDGE}'")
+    if "net_gw" not in ncols:
+        conn.execute(f"ALTER TABLE nodes ADD COLUMN net_gw TEXT NOT NULL DEFAULT '{CLOUD_GW}'")
+    if "net_prefix" not in ncols:
+        conn.execute(f"ALTER TABLE nodes ADD COLUMN net_prefix TEXT NOT NULL DEFAULT '{VM_NET_PREFIX}'")
+    # F1: health y probe_fail_count para heartbeat automático
+    if "health" not in ncols:
+        conn.execute("ALTER TABLE nodes ADD COLUMN health TEXT NOT NULL DEFAULT ''")
+    if "probe_fail_count" not in ncols:
+        conn.execute("ALTER TABLE nodes ADD COLUMN probe_fail_count INTEGER NOT NULL DEFAULT 0")
+    # W4.3 B1: pve_node - nombre del nodo en PVE (default 'proxmox')
+    if "pve_node" not in ncols:
+        conn.execute("ALTER TABLE nodes ADD COLUMN pve_node TEXT NOT NULL DEFAULT 'proxmox'")
     conn.execute("INSERT OR IGNORE INTO nodes (id, kind, endpoint) VALUES ('pve-1','pve',?)",
                  (PVE_HOST,))
     conn.commit()
     conn.close()
 
 _migrate_nodes()
+
+
+def _migrate_unique_vmid():
+    """F2-1/F2-2: índice único parcial para vmids vivos.
+
+    El vmid es único por instancia de nubecita (no (node_id, ref_id)).
+    Si prod tiene duplicados vivos, el CREATE falla → logear error y seguir
+    (no romper el boot).
+    """
+    import logging
+    log = logging.getLogger("cloudapi.migrate")
+    conn = sqlite3.connect(DB)
+    try:
+        conn.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS ux_resources_vm_live
+            ON resources(ref_id)
+            WHERE kind='vm' AND status NOT IN ('deleted','failed')
+        """)
+        conn.commit()
+    except sqlite3.IntegrityError as e:
+        # Duplicados vivos: logear y seguir (no romper el boot)
+        dups = conn.execute("""
+            SELECT ref_id, COUNT(*) c FROM resources
+            WHERE kind='vm' AND status NOT IN ('deleted','failed')
+            GROUP BY ref_id HAVING c > 1
+        """).fetchall()
+        dup_list = [str(r[0]) for r in dups]
+        log.error(f"DUPLICADOS VIVOS en resources.ref_id: {dup_list}. "
+                  "Índice único NO creado. Limpiar manualmente.")
+    except Exception as e:
+        log.error(f"Error creando índice único ux_resources_vm_live: {e}")
+    conn.close()
+
+
+_migrate_unique_vmid()
+
+
+def _migrate_service_unique():
+    """A-21: índice único parcial para servicios (containers) vivos.
+
+    Evita que dos servicios del mismo cliente tengan el mismo ref_id.
+    """
+    import logging
+    log = logging.getLogger("cloudapi.migrate")
+    conn = sqlite3.connect(DB)
+    try:
+        conn.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS ux_resources_service_live
+            ON resources(client_id, kind, ref_id)
+            WHERE kind='container' AND status != 'deleted'
+        """)
+        conn.commit()
+    except sqlite3.IntegrityError as e:
+        dups = conn.execute("""
+            SELECT client_id, ref_id, COUNT(*) c FROM resources
+            WHERE kind='container' AND status != 'deleted'
+            GROUP BY client_id, ref_id HAVING c > 1
+        """).fetchall()
+        dup_list = [f"{r[0]}/{r[1]}" for r in dups]
+        log.error(f"DUPLICADOS VIVOS en servicios: {dup_list}. "
+                  "Índice único NO creado. Limpiar manualmente.")
+    except Exception as e:
+        log.error(f"Error creando índice único ux_resources_service_live: {e}")
+    conn.close()
+
+
+_migrate_service_unique()
+
+
+def _migrate_jobs():
+    """W3: Tabla `jobs` para cola durable de provisioning."""
+    import jobqueue
+    conn = sqlite3.connect(DB)
+    jobqueue.migrate(conn)
+    conn.commit()
+    conn.close()
+
+
+_migrate_jobs()
+
+
+def _migrate_agent_tables():
+    """W5: Tablas para agentes (enroll tokens, credentials, commands, inventory)."""
+    conn = sqlite3.connect(DB)
+
+    # Tokens de enrolamiento (un solo uso, TTL 1h por defecto)
+    conn.execute("""CREATE TABLE IF NOT EXISTS agent_enroll_tokens (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        token_hash TEXT NOT NULL UNIQUE,
+        created_at TEXT DEFAULT (datetime('now')),
+        expires_at TEXT NOT NULL,
+        used_at TEXT,
+        used_by_node TEXT
+    )""")
+
+    # Credenciales de agentes (el secreto largo; solo el hash en DB)
+    conn.execute("""CREATE TABLE IF NOT EXISTS agent_credentials (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        node_id TEXT NOT NULL UNIQUE,
+        credential_hash TEXT NOT NULL,
+        created_at TEXT DEFAULT (datetime('now'))
+    )""")
+
+    # Cola de comandos para agentes (create_vm, start, stop, delete, etc.)
+    conn.execute("""CREATE TABLE IF NOT EXISTS agent_commands (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        node_id TEXT NOT NULL,
+        op TEXT NOT NULL,
+        args_json TEXT NOT NULL DEFAULT '{}',
+        state TEXT NOT NULL DEFAULT 'pending',
+        lease_until REAL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        result_json TEXT,
+        created_at TEXT DEFAULT (datetime('now')),
+        updated_at TEXT
+    )""")
+
+    # Inventario reportado por heartbeat del agente
+    conn.execute("""CREATE TABLE IF NOT EXISTS agent_inventory (
+        node_id TEXT PRIMARY KEY,
+        last_seen TEXT,
+        inventory_json TEXT NOT NULL DEFAULT '{}',
+        free_capacity_json TEXT NOT NULL DEFAULT '{}',
+        ssh_reach_json TEXT NOT NULL DEFAULT '{}'
+    )""")
+
+    # W6: columnas para owner_active (migración idempotente)
+    inv_cols = [r[1] for r in conn.execute("PRAGMA table_info(agent_inventory)").fetchall()]
+    if "owner_active" not in inv_cols:
+        conn.execute("ALTER TABLE agent_inventory ADD COLUMN owner_active INTEGER NOT NULL DEFAULT 0")
+    if "owner_reason" not in inv_cols:
+        conn.execute("ALTER TABLE agent_inventory ADD COLUMN owner_reason TEXT NOT NULL DEFAULT ''")
+    if "owner_active_since" not in inv_cols:
+        conn.execute("ALTER TABLE agent_inventory ADD COLUMN owner_active_since TEXT")
+    # W6.1: contador de heartbeats inactivos consecutivos para antiflapping
+    if "inactive_heartbeat_count" not in inv_cols:
+        conn.execute("ALTER TABLE agent_inventory ADD COLUMN inactive_heartbeat_count INTEGER NOT NULL DEFAULT 0")
+
+    conn.commit()
+    conn.close()
+
+
+_migrate_agent_tables()
+
+
+def _migrate_federation():
+    """W7: Tablas de federación (peers, delegaciones, ledger)."""
+    conn = sqlite3.connect(DB)
+    federation.migrate(conn)
+    conn.close()
+
+
+_migrate_federation()
+
 
 @contextmanager
 def db():
@@ -531,9 +1136,11 @@ def current_client(authorization: str = Header(default="")) -> dict:
     with db() as c:
         row, kind = _resolve_client_row(c, tok)
         if row and kind == "api":
-            # marca el último uso del token API (para mostrarlo en Configuración);
-            # la sesión web no marca last_used (no es un token API)
-            c.execute("UPDATE user_tokens SET last_used_at=datetime('now') WHERE username=? AND token_hash=?",
+            # A-12: marca el último uso del token API solo si pasaron más de 60s
+            # (evita writes por cada request autenticado - contención SQLite)
+            c.execute("""UPDATE user_tokens SET last_used_at=datetime('now')
+                        WHERE username=? AND token_hash=?
+                        AND (last_used_at IS NULL OR last_used_at < datetime('now', '-60 seconds'))""",
                       (row["username"], _hash(tok)))
     if not row:
         raise HTTPException(401, "invalid client token")
@@ -560,8 +1167,11 @@ async def _ws_auth(token: str) -> dict | None:
     return None
 
 async def _resource_event_broadcast(kind: str, ref_id: str, status: str, client_id: str | None = None):
-    """Emite un evento de cambio de estado de una fila de resources a todos los
-    clientes de /ws/events conectados. kind es 'vm' o 'svc' (UI)."""
+    """Emite un evento de cambio de estado de una fila de resources.
+
+    A-19: Cada cliente solo recibe eventos de sus propios recursos.
+    Los admins reciben TODOS los eventos.
+    """
     if not _ws_clients:
         return
     ev = {"type": "resource", "kind": kind, "ref": str(ref_id), "status": status,
@@ -569,7 +1179,12 @@ async def _resource_event_broadcast(kind: str, ref_id: str, status: str, client_
     msg = json.dumps(ev)
     for ws in list(_ws_clients):
         try:
-            await ws.send_text(msg)
+            sub = _ws_subs.get(ws)
+            if sub is None:
+                continue
+            # A-19: solo enviar si es admin o si el evento es del mismo cliente
+            if sub.get("role") == "admin" or sub.get("username") == client_id:
+                await ws.send_text(msg)
         except Exception:
             _ws_clients.discard(ws)
 
@@ -604,7 +1219,7 @@ def _usage(client_id: str) -> dict:
     with db() as c:
         rows = c.execute(
             "SELECT kind, SUM(cpu) cpu, SUM(ram_mb) ram, SUM(disk_gb) disk, COUNT(*) n "
-            "FROM resources WHERE client_id=? AND status='running' GROUP BY kind",
+            "FROM resources WHERE client_id=? AND status IN ('running','provisioning') GROUP BY kind",
             (client_id,)).fetchall()
     out = {"vm_cpu":0,"vm_ram":0,"vm_disk":0,"vms":0,"c_cpu":0,"c_ram":0,"c_disk":0,"containers":0}
     for r in rows:
@@ -617,6 +1232,8 @@ def _usage(client_id: str) -> dict:
     return out
 
 def _check_vm_quota(client: dict, cpu: int, ram_gb: int, disk_gb: int):
+    """Check de cuota FUERA de transacción (pre-check rápido, puede pasar racey).
+    La verificación atómica real se hace en _atomic_vm_insert."""
     u = _usage(client["id"])
     if u["vms"] + 1 > client["max_vms"]:
         raise HTTPException(403, f"max_vms alcanzado ({client['max_vms']})")
@@ -638,38 +1255,7 @@ def _check_container_quota(client: dict, cpu: int, ram_mb: int, disk_gb: int=0):
     if u["c_disk"] + disk_gb > client["disk_quota_gb"]:
         raise HTTPException(403, f"disk_quota superado: {u['c_disk']}+{disk_gb}>{client['disk_quota_gb']}")
 
-# ─── Proxmox client ────────────────────────────────────────────────────
-def pve_headers():
-    return {"Authorization": f"PVEAPIToken={PVE_USER}!{PVE_TOKEN}={PVE_TOKEN_VAL}"}
-
-async def pve_get(path: str) -> dict:
-    async with httpx.AsyncClient(verify=False, timeout=30) as c:
-        r = await c.get(f"{PVE_HOST}/api2/json{path}", headers=pve_headers())
-    if r.status_code >= 400:
-        raise HTTPException(502, f"PVE error {r.status_code}: {r.text[:200]}")
-    return r.json()
-
-async def pve_post(path: str, data: dict) -> dict:
-    async with httpx.AsyncClient(verify=False, timeout=120) as c:
-        r = await c.post(f"{PVE_HOST}/api2/json{path}", headers=pve_headers(), data=data)
-    if r.status_code >= 400:
-        raise HTTPException(502, f"PVE error {r.status_code}: {r.text[:200]}")
-    return r.json()
-
-async def pve_delete(path: str) -> dict:
-    async with httpx.AsyncClient(verify=False, timeout=120) as c:
-        r = await c.delete(f"{PVE_HOST}/api2/json{path}", headers=pve_headers())
-    if r.status_code >= 400:
-        raise HTTPException(502, f"PVE error {r.status_code}: {r.text[:200]}")
-    return r.json()
-
-async def pve_put(path: str, data: dict) -> dict:
-    async with httpx.AsyncClient(verify=False, timeout=120) as c:
-        r = await c.put(f"{PVE_HOST}/api2/json{path}", headers=pve_headers(), data=data)
-    if r.status_code >= 400:
-        raise HTTPException(502, f"PVE error {r.status_code}: {r.text[:200]}")
-    return r.json()
-
+# ─── Proxmox client (W2: wrappers que usan drivers.proxmox) ───────────────
 def _row_node_id(row) -> str:
     """Nodo dueño de una fila del ledger (default pve-1 para filas históricas)."""
     try:
@@ -678,15 +1264,38 @@ def _row_node_id(row) -> str:
         return "pve-1"
 
 
-def _require_pve_row(row, vmid) -> None:
-    """Las rutas de ciclo de vida escritas contra PVE solo aplican a filas del
-    backend PVE. Una fila de otro backend NUNCA se toca acá (se gestionaría en
-    el backend equivocado). Los backends no-PVE se habilitan tras su e2e
-    (runbook docs/harvester-onboarding.md)."""
+def _require_supported_node(row, vmid) -> None:
+    """W5.1: Verifica que el nodo de la fila soporta operaciones de ciclo de vida.
+
+    Soportados: pve-1 (Proxmox), nodos tipo 'agent' (W5).
+    No soportados: harvester (IMPLEMENTED=False), otros.
+    """
     nid = _row_node_id(row)
-    if nid != "pve-1":
-        raise HTTPException(501, f"la VM {vmid} vive en el backend {nid}; su gestión "
-                                 "por API se habilita tras la integración e2e de ese nodo")
+    if nid == "pve-1":
+        return  # Proxmox siempre soportado
+
+    # Leer el kind del nodo para determinar si está soportado
+    with db() as c:
+        node_row = c.execute("SELECT kind FROM nodes WHERE id=?", (nid,)).fetchone()
+    if not node_row:
+        raise HTTPException(501, f"la VM {vmid} vive en el backend {nid} (no existe en nodes)")
+
+    node_kind = node_row["kind"]
+    # W5.1: nodos agent están soportados
+    if node_kind == "agent":
+        return
+    # W7.1: nodos federated están soportados
+    if node_kind == "federated":
+        return
+
+    # Otros backends (harvester, etc.) no soportados hasta su e2e
+    raise HTTPException(501, f"la VM {vmid} vive en el backend {nid}; su gestión "
+                             "por API se habilita tras la integración e2e de ese nodo")
+
+
+def _require_pve_row(row, vmid) -> None:
+    """DEPRECATED: usar _require_supported_node(). Mantiene compat."""
+    return _require_supported_node(row, vmid)
 
 
 # ─── Providers de backend (multi-nodo, S1) ────────────────────────────
@@ -696,25 +1305,22 @@ def _require_pve_row(row, vmid) -> None:
 # HarvesterProvider queda declarado con IMPLEMENTED=False hasta tener el
 # nodo fisico (S2); mientras, _pick_node nunca lo elige.
 class PVEProvider:
+    """W2.5: wrapper legacy que delega al ProxmoxDriver."""
     kind = "pve"
 
     def __init__(self, node: dict):
         self.node = node
+        self._driver = drivers.driver_for(node)
 
     async def vm_status(self, ref_id: str, vkind: str):
         try:
-            st = await pve_get(f"/nodes/{PVE_NODE}/{vkind}/{int(ref_id)}/status/current")
-            return (st.get("data") or {}).get("status")
-        except HTTPException:
+            st = await self._driver.status(int(ref_id), vkind)
+            return st.get("status")
+        except drivers.DriverError:
             return None
 
     def node_probe(self) -> dict:
-        st = pve_get_sync(f"/nodes/{PVE_NODE}/status")
-        d = st.get("data") or {}
-        mem = d.get("memory") or {}
-        cpu = d.get("cpu") or {}
-        return {"node": d.get("node"), "mem_used": mem.get("used"),
-                "mem_total": mem.get("total"), "cpu_load_1min": cpu.get("load_1min")}
+        return self._driver.probe() if hasattr(self._driver, 'probe') else {}
 
 
 class HarvesterProvider:
@@ -947,6 +1553,9 @@ class HarvesterProvider:
         raise HTTPException(501, "probe sincronico no aplica a harvester (usar node_usage)")
 
 
+# Registrar HarvesterProvider en el registry de drivers (W2)
+drivers.register_driver_class("harvester", HarvesterProvider)
+
 _PROVIDER_KINDS = {"pve": PVEProvider, "harvester": HarvesterProvider}
 
 
@@ -956,7 +1565,43 @@ def _node_row(node_id: str):
     return dict(r) if r else None
 
 
+def _driver_for_node(node_id: str):
+    """Obtiene el driver para un nodo (W2: usa drivers.driver_for con cache)."""
+    row = _node_row(node_id) or _node_row("pve-1")
+    if row is None:
+        raise HTTPException(500, f"nodo {node_id} no registrado")
+    try:
+        return drivers.driver_for(row)
+    except ValueError as e:
+        raise HTTPException(500, str(e))
+
+
+def _driver_for_resource(res_row) -> "drivers.NodeDriver":
+    """Obtiene el driver para un recurso existente (por node_id de la fila)."""
+    node_id = _row_node_id(res_row)
+    return _driver_for_node(node_id)
+
+
+async def _online_drivers() -> list:
+    """Lista de drivers de nodos online con backend operativo (para reconcile)."""
+    with db() as c:
+        rows = c.execute("SELECT * FROM nodes WHERE status='online'").fetchall()
+    out = []
+    for r in rows:
+        row = dict(r)
+        cls = _PROVIDER_KINDS.get(row.get("kind", "pve"))
+        if cls is None or not getattr(cls, "IMPLEMENTED", True):
+            continue
+        try:
+            drv = drivers.driver_for(row)
+            out.append(drv)
+        except ValueError:
+            pass
+    return out
+
+
 def provider_of(node_id: str):
+    """DEPRECATED: usar _driver_for_node(). Mantiene compat con PVEProvider/HarvesterProvider."""
     row = _node_row(node_id) or _node_row("pve-1")
     if row is None:
         raise HTTPException(500, f"nodo {node_id} no registrado")
@@ -966,19 +1611,106 @@ def provider_of(node_id: str):
     return cls(row)
 
 
-async def _pick_node(need_gpu: bool = False) -> dict:
-    """Elige el nodo donde nace la VM: online, sin drain, provider operativo.
-    Hoy solo PVE; el desempate por menor RAM asignada llega con el segundo
-    nodo (S2/S6). Si algn dia hay varios, orden por id estable."""
+def _node_labels(row: dict) -> dict:
+    try:
+        v = json.loads(row.get("labels_json") or "{}")
+        return v if isinstance(v, dict) else {}
+    except (ValueError, TypeError):
+        return {}
+
+
+# ─── Cache de GPUs libres por nodo (W2) ───────────────────────────────────
+# TTL corto (30s) y fail-closed: si el driver falla, el nodo no ofrece GPU.
+_FREE_GPUS_CACHE: dict = {}  # node_id -> {"ts": float, "count": int}
+_FREE_GPUS_TTL = 30  # segundos
+
+
+async def _get_free_gpus_count(node_id: str, node_kind: str) -> int | None:
+    """Cantidad de GPUs libres en un nodo (con cache TTL).
+
+    Fail-closed: si el probe falla, devuelve 0 (el nodo no ofrece GPU).
+    None solo si el nodo no tiene GPUs en su fila (gpus=0 o NULL).
+    """
+    now = time.time()
+    cached = _FREE_GPUS_CACHE.get(node_id)
+    if cached and (now - cached["ts"]) < _FREE_GPUS_TTL:
+        return cached["count"]
+
+    # Consultar al driver
+    try:
+        drv = _driver_for_node(node_id)
+        if hasattr(drv, "free_gpus"):
+            free = await drv.free_gpus()
+            count = len(free) if free else 0
+        else:
+            count = 0
+    except Exception:
+        # Fail-closed: si el driver falla, el nodo no ofrece GPU
+        count = 0
+
+    _FREE_GPUS_CACHE[node_id] = {"ts": now, "count": count}
+    return count
+
+
+async def _scheduler_candidates_async(need_gpu: bool = False) -> list:
+    """Versión async de _scheduler_candidates que incluye free_gpus.
+
+    W4.2: Con need_gpu, consultar free_gpus al driver de CADA nodo candidato,
+    sin mirar la columna `gpus`. Es fail-closed y con el cache TTL que ya existe.
+    La verdad es el driver, no la columna `nodes.gpus`.
+    """
     with db() as c:
-        rows = [dict(r) for r in c.execute(
-            "SELECT * FROM nodes WHERE status='online' ORDER BY id")]
-    cands = [r for r in rows
-             if r["kind"] in _PROVIDER_KINDS
-             and getattr(_PROVIDER_KINDS[r["kind"]], "IMPLEMENTED", True)]
-    if not cands:
-        raise HTTPException(503, "no hay nodos operativos en el cloud")
-    return cands[0]
+        rows = [dict(r) for r in c.execute("SELECT * FROM nodes ORDER BY id")]
+
+    cands = []
+    for r in rows:
+        # W4.2: Con need_gpu, consultar free_gpus de TODOS los nodos candidatos
+        # (el driver es la verdad; la columna gpus puede no estar actualizada)
+        free_gpus = None
+        if need_gpu:
+            free_gpus = await _get_free_gpus_count(r["id"], r.get("kind", "pve"))
+
+        cands.append(scheduler.Candidate(
+            node=r,
+            assigned=_node_assigned(r["id"]),
+            implemented=(r["kind"] in _PROVIDER_KINDS
+                         and getattr(_PROVIDER_KINDS[r["kind"]], "IMPLEMENTED", True)),
+            free_gpus=free_gpus,
+            labels=_node_labels(r)))
+    return cands
+
+
+def _scheduler_candidates() -> list:
+    """DEPRECATED (sync): usar _scheduler_candidates_async() para incluir free_gpus."""
+    with db() as c:
+        rows = [dict(r) for r in c.execute("SELECT * FROM nodes ORDER BY id")]
+    return [scheduler.Candidate(
+                node=r, assigned=_node_assigned(r["id"]),
+                implemented=(r["kind"] in _PROVIDER_KINDS
+                             and getattr(_PROVIDER_KINDS[r["kind"]], "IMPLEMENTED", True)),
+                labels=_node_labels(r))
+            for r in rows]
+
+
+async def _pick_node(cpu: int, ram_mb: int, disk_gb: int, need_gpu: bool = False,
+                     gpu_model: str = "", interruptible: bool = False) -> dict:
+    """Elige el MEJOR nodo para el pedido (scheduler.py): el usuario pide
+    recursos y nunca elige nodo. Filtros duros (online, provider operativo,
+    capacidad fisica, GPU, clase de nodo) + score (local > federado,
+    dedicado > compartido, no gastar GPUs en pedidos CPU-only, menor
+    ocupacion). 503 sin nodos operativos, 409 si ninguno tiene lugar.
+    Reemplaza al _pick_node(primer online) + _capacity_check separado.
+
+    W2: si el pedido incluye GPU, consulta free_gpus por nodo al driver
+    (con cache TTL corto y fail-closed)."""
+    req = scheduler.Request(cpu=cpu, ram_mb=ram_mb, disk_gb=disk_gb, gpu=need_gpu,
+                            gpu_model=gpu_model or "", interruptible=interruptible)
+    try:
+        # W2: usar versión async que incluye free_gpus si se pide GPU
+        cands = await _scheduler_candidates_async(need_gpu=need_gpu)
+        return scheduler.schedule(cands, req).node
+    except scheduler.NoNodeAvailable as e:
+        raise HTTPException(e.status_code, e.detail)
 
 
 def _node_assigned(node_id: str) -> dict:
@@ -986,7 +1718,7 @@ def _node_assigned(node_id: str) -> dict:
         r = c.execute("""SELECT COALESCE(SUM(cpu),0) AS cpu,
                                 COALESCE(SUM(ram_mb),0) AS ram_mb,
                                 COALESCE(SUM(disk_gb),0) AS disk_gb
-                         FROM resources WHERE node_id=? AND status!='deleted'""",
+                         FROM resources WHERE node_id=? AND status NOT IN ('deleted','failed')""",
                       (node_id,)).fetchone()
     return dict(r) if r else {"cpu": 0, "ram_mb": 0, "disk_gb": 0}
 
@@ -1125,12 +1857,19 @@ def gw_user(host_id: str, request: Request):
     peer = (request.client.host if request.client else "") or ""
     if request.headers.get("cf-connecting-ip") or peer not in ("127.0.0.1", "::1", "localhost"):
         raise HTTPException(403, "endpoint interno")
+    # A-20: solo estados SSH_REACHABLE (excluye deleting y deleted)
+    ssh_states = ','.join(f"'{s}'" for s in sorted(lifecycle.SSH_REACHABLE))
     with db() as c:
-        r = c.execute("SELECT ref_id, client_id FROM resources WHERE kind='vm' AND host_id=? AND status!='deleted' LIMIT 1", (host_id,)).fetchone()
+        r = c.execute(f"SELECT ref_id, client_id FROM resources WHERE kind='vm' AND host_id=? AND status IN ({ssh_states}) LIMIT 1", (host_id,)).fetchone()
         if not r:
             raise HTTPException(404, "no vm")
         k = c.execute("SELECT ssh_key FROM users WHERE username=?", (r["client_id"],)).fetchone()
-    return {"vmid": int(r["ref_id"]), "ip": vmIp_of(int(r["ref_id"])), "keys": (k["ssh_key"] if k else "")}
+    vmid_i = int(r["ref_id"])
+    tgt = _ssh_target_for_vm(vmid_i) or {"host": vmIp_of(vmid_i), "port": 22}
+    # W5.2: 'ip' se mantiene (compat con gwssh viejo); host/port es el destino real
+    # (para nodos agent sale del heartbeat del agente).
+    return {"vmid": vmid_i, "ip": tgt["host"], "host": tgt["host"], "port": int(tgt["port"]),
+            "keys": (k["ssh_key"] if k else "")}
 
 def sshgw_port(vmid: int) -> int:
     return 2200 + (vmid - VM_ID_BASE)
@@ -1215,25 +1954,26 @@ def ensure_ssh_user(vmid: int) -> None:
 # sobre /mapping/pci/<id>. El token cloud-api tiene rol 'gpu-mgr' con
 # Mapping.Modify/Use/Audit en /mapping/pci, así que el backend crea el
 # mapping, asigna la VM con mapping= y lo borra al eliminar la VM.
-async def _all_qemu_configs() -> dict:
+async def _all_qemu_configs(drv=None) -> dict:
     """vmid -> config dict para todas las QEMU del cluster (con error -> omitido).
 
     /cluster/resources devuelve una LISTA plana de items.
+    W2.5: usa el driver pasado o el default pve-1.
     """
+    if drv is None:
+        drv = _driver_for_node("pve-1")
     try:
-        res = await pve_get("/cluster/resources")
-        data = res.get("data")
-        vms = data if isinstance(data, list) else []
-    except HTTPException:
+        existing = await drv.exists_map()
+    except drivers.DriverError:
         return {}
     out = {}
-    for v in vms:
-        if not isinstance(v, dict) or v.get("type") != "qemu":
+    for vmid_s, kind in existing.items():
+        if kind != "qemu":
             continue
         try:
-            c = await pve_get(f"/nodes/{PVE_NODE}/qemu/{v['vmid']}/config")
-            out[v["vmid"]] = c.get("data", {}) or {}
-        except HTTPException:
+            cfg = await drv.get_config(int(vmid_s), "qemu")
+            out[int(vmid_s)] = cfg
+        except drivers.DriverError:
             pass
     return out
 
@@ -1253,11 +1993,18 @@ def _gpu_model_label(device: str, device_name: str) -> str:
     return f"GPU {device}"
 
 
-async def _pci_mappings() -> dict:
-    """mapping id -> {addr, node, raw} para los mappings PCI del servicio."""
+async def _pci_mappings(drv=None) -> dict:
+    """mapping id -> {addr, node, raw} para los mappings PCI del servicio.
+    W2.5: usa el driver pasado o el default pve-1."""
+    if drv is None:
+        drv = _driver_for_node("pve-1")
     try:
-        res = await pve_get("/cluster/mapping/pci")
-    except HTTPException:
+        # ProxmoxDriver tiene _pci_mappings interno; usarlo si existe
+        if hasattr(drv, "_pci_mappings"):
+            return await drv._pci_mappings()
+        # Fallback: llamar al endpoint directamente
+        res = await drv._get("/cluster/mapping/pci")
+    except drivers.DriverError:
         return {}
     out = {}
     for m in res.get("data", []):
@@ -1268,7 +2015,7 @@ async def _pci_mappings() -> dict:
             out[m["id"]] = {"addr": kv.get("path"), "node": kv.get("node")}
     return out
 
-async def _gpu_health() -> dict:
+async def _gpu_health(node_id: str = "") -> dict:
     """Estado electrico de las GPUs del host via el worker (sysfs del host).
 
     El cloudapi corre en un LXC y no puede leer /sys/bus/pci del host: el
@@ -1276,6 +2023,9 @@ async def _gpu_health() -> dict:
     alive=False = config space lee todo ff (GPU colgada a nivel PCIe; solo
     revive con power-cycle/reboot). Fail-OPEN: si el worker no responde,
     ninguna GPU se marca muerta (no castigar al pool por un worker caido).
+
+    W4.2: Recibe node_id para soportar múltiples nodos con GPU (futuro: el
+    endpoint del worker dependerá del nodo). Por ahora usa INJECT_HOST global.
     """
     if not INJECT_TOKEN:
         return {}
@@ -1297,51 +2047,18 @@ async def gpu_inventory() -> list:
     `model` es un nombre amigable para la UI (ej. "RTX A5000") derivado del
     device_name de PVE; si no se reconoce, se usa el device PCI.
     La UI NUNCA muestra la info de ocupación; se usa solo al crear.
+    W2.5: usa driver del nodo pve-1 (único con GPUs actualmente).
     """
+    drv = _driver_for_node("pve-1")
     try:
-        pci = await pve_get("/nodes/proxmox/hardware/pci")
-        gpus = [d for d in pci.get("data", [])
-                if d.get("vendor") == GPU_VENDOR
-                and str(d.get("class", "")).startswith("0x03")]
-    except HTTPException:
+        inv = await drv.gpu_inventory()
+    except drivers.DriverError:
         return []
-    qemu = await _all_qemu_configs()
-    # addr -> dueño (vmid directo)  |  mapping -> vmid
-    owner_by_addr, vm_by_mapping = {}, {}
-    for vmid, cfg in qemu.items():
-        for k, v in cfg.items():
-            if not str(k).startswith("hostpci"):
-                continue
-            s = str(v)
-            if "mapping=" in s:
-                vm_by_mapping[s.split("mapping=")[1].split(",")[0]] = vmid
-            else:
-                for p in s.split(","):
-                    p = p.strip()
-                    if p.count(":") == 2:
-                        owner_by_addr[p] = vmid
-    mappings = await _pci_mappings()
+    # Enriquecer con _gpu_health (estado eléctrico via worker)
     health = await _gpu_health()
-    # addr -> mapping id (para saber qué GPU toma un mapping del servicio)
-    addr_by_mapping = {mid: info["addr"] for mid, info in mappings.items() if info.get("addr")}
-    out = []
-    for g in gpus:
-        addr = g["id"]
-        vm = owner_by_addr.get(addr)
-        if vm is None:
-            # ¿algún mapping del servicio apunta a esta GPU?
-            mid = next((m for m, a in addr_by_mapping.items() if a == addr), None)
-            if mid is not None:
-                # Solo cuenta como ocupada si ALGUNA VM la referencia.
-                # Un mapping huérfano (sin VM) NO consume el dispositivo.
-                vm = vm_by_mapping.get(mid)
-        out.append({"addr": addr, "name": g.get("device_name", ""),
-                    "model": _gpu_model_label(g.get("device", ""), g.get("device_name", "")),
-                    "device": g.get("device", ""),
-                    "subsystem_device": g.get("subsystem_device", ""),
-                    "iommu": g.get("iommugroup"), "in_use_by": vm,
-                    "dead": health.get(addr, {}).get("alive", True) is False})
-    return out
+    for g in inv:
+        g["dead"] = health.get(g.get("addr", ""), {}).get("alive", True) is False
+    return inv
 
 
 def _gpu_pick_order(free: list, prefer_model: str) -> list:
@@ -1354,76 +2071,44 @@ def _gpu_pick_order(free: list, prefer_model: str) -> list:
     return want + rest
 
 
-async def _claim_free_gpu(prefer_model: str = "") -> dict:
+async def _claim_free_gpu(prefer_model: str = "", node_id: str = "") -> dict:
     """Reserva una GPU libre: crea el mapping PCI y devuelve {gpu, mapping_id}.
 
     Si prefer_model se indica, intenta ANTES una tarjeta de ese modelo (y si no
     queda ninguna de ese modelo, usa la siguiente libre). Si no hay ninguna
-    libre: 409. Si PVE la rechaza (competencia/estado): prueba la siguiente; si
-    ninguna queda, 409.
-    """
-    inv = await gpu_inventory()
-    # GPUs electricamente muertas (config space ff) salen del pool: asignarlas
-    # da una VM corriendo sin GPU (nvidia-smi: "No NVIDIA GPU found").
-    free = _gpu_pick_order([g for g in inv
-                            if g["in_use_by"] is None and not g.get("dead")],
-                           prefer_model)
-    if not free:
-        raise HTTPException(409, "no hay GPUs disponibles en el cluster")
-    last_err = None
-    for g in free:
-        # pve-configid NO permite puntos: 0000:e1:00.0 -> 0000-e1-00-0
-        map_id = f"{GPU_MAP_PREFIX}-{g['addr'].replace(':', '-').replace('.', '-')}"
-        # id/subsystem-id desde los PCI reales del device (no hardcodear por
-        # modelo: al agregar otra GPU debe seguir funcionando). PVE espera el
-        # formato sin prefijo 0x (10de:2231), los campos de hardware/pci llegan
-        # con 0x → normalizar.
-        device = (g.get("device") or "").removeprefix("0x")
-        subsys = (g.get("subsystem_device") or "").removeprefix("0x")
-        vendor = GPU_VENDOR.removeprefix("0x")
-        entry = (f"node={PVE_NODE},path={g['addr']},id={vendor}:{device},"
-                 f"subsystem-id={vendor}:{subsys},iommugroup={g['iommu']}")
-        try:
-            await pve_post("/cluster/mapping/pci", {"id": map_id, "map": entry})
-        except HTTPException as e:
-            det = str(e.detail)
-            if "already defined" in det:
-                # El mapping ya existe: reutilizar SOLO si ninguna VM lo
-                # referencia (huérfano de una creación abortada). Si otra VM
-                # lo usa, probar la siguiente GPU.
-                maps = await _pci_mappings()
-                info = maps.get(map_id, {})
-                # ¿alguna VM referencia este mapping?
-                referenced = False
-                for cfg in (await _all_qemu_configs()).values():
-                    for kk, vv in cfg.items():
-                        if str(kk).startswith("hostpci") and f"mapping={map_id}" in str(vv):
-                            referenced = True
-                            break
-                    if referenced:
-                        break
-                if referenced:
-                    continue  # otra VM la tomó a la vez; probar la siguiente
-                # huérfano: reutilizar (verificar que mapea la GPU correcta)
-                if info.get("addr") != g["addr"]:
-                    await pve_delete(f"/cluster/mapping/pci/{map_id}")
-                    continue
-                return {"gpu": g, "mapping_id": map_id}
-            last_err = e
-            continue
-        # verificar que el mapping quedó mapeando la GPU correcta
-        maps = await _pci_mappings()
-        if maps.get(map_id, {}).get("addr") != g["addr"]:
-            await pve_delete(f"/cluster/mapping/pci/{map_id}")
-            continue
-        return {"gpu": g, "mapping_id": map_id}
-    raise HTTPException(409, "no hay GPUs disponibles en el cluster")
+    libre: 409.
 
-async def _release_gpu(mapping_id: str):
-    """Borra el mapping PCI (la GPU vuelve a estar libre)."""
+    W4.2: Recibe node_id del nodo elegido por el scheduler. NUNCA usa "pve-1" fijo.
+    """
+    if not node_id:
+        raise HTTPException(500, "_claim_free_gpu requiere node_id")
+    drv = _driver_for_node(node_id)
     try:
-        await pve_delete(f"/cluster/mapping/pci/{mapping_id}")
-    except HTTPException:
+        result = await drv.claim_gpu(prefer_model)
+        # Enriquecer la GPU con estado de salud
+        health = await _gpu_health(node_id)
+        g = result.get("gpu", {})
+        g["dead"] = health.get(g.get("addr", ""), {}).get("alive", True) is False
+        if g.get("dead"):
+            # Si la GPU está muerta, liberar y lanzar error
+            await drv.release_gpu(result["mapping_id"])
+            raise HTTPException(409, "la GPU seleccionada está eléctricamente muerta")
+        return result
+    except drivers.DriverError as e:
+        raise HTTPException(e.status_code, e.detail)
+
+
+async def _release_gpu(mapping_id: str, node_id: str = ""):
+    """Borra el mapping PCI (la GPU vuelve a estar libre).
+
+    W4.2: Recibe node_id del nodo del recurso. NUNCA usa "pve-1" fijo.
+    """
+    if not node_id:
+        raise HTTPException(500, "_release_gpu requiere node_id")
+    drv = _driver_for_node(node_id)
+    try:
+        await drv.release_gpu(mapping_id)
+    except drivers.DriverError:
         pass  # ya no existe; no bloquear
 
 class VMCreate(BaseModel):
@@ -1434,6 +2119,7 @@ class VMCreate(BaseModel):
     image: str = TEMPLATE
     gpu: bool = False          # VM con GPU passthrough (QEMU). LXC no lo soporta.
     gpu_model: str = ""        # Modelo de GPU pedido (ej. "RTX A5000"). Vacio = cualquiera de las libres.
+    interruptible: bool = False  # W6: VM interrumpible (más barata, puede ser pausada por el dueño del nodo)
 
 
 class ServiceCreate(BaseModel):
@@ -1462,7 +2148,7 @@ def admin_auth(authorization: str = Header(default="")):
 
 WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
 
-@app.get("/", include_in_schema=False)
+@app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
 def index():
     from fastapi.responses import FileResponse
     return FileResponse(os.path.join(WEB_DIR, "index.html"))
@@ -1485,9 +2171,16 @@ def react_island():
         raise HTTPException(404, "island no deployada")
     return FileResponse(p, media_type="application/javascript")
 
+_BUILD_INFO = pathlib.Path(__file__).resolve().parent / "BUILD_INFO"
+def _commit_id():
+    try:
+        return _BUILD_INFO.read_text().strip()[:40]
+    except Exception:
+        return ""
+
 @app.get("/api/brand")
 def brand():
-    return {"name": "nubecita", "domain": CLOUD_DOMAIN, "ssh_domain": SSH_DOMAIN}
+        return {"name": "nubecita", "domain": CLOUD_DOMAIN, "ssh_domain": SSH_DOMAIN, "commit_id": _commit_id()}
 
 @app.get("/api/health")
 def api_health():
@@ -1806,33 +2499,20 @@ def admin_set_ssh_key(username: str, body: SSHKeyUpdate):
 def legacy_web_users():
     return list_users()
 
-def pve_get_sync(path: str) -> dict:
-    import ssl
-    import urllib.request
-    url = f"{PVE_HOST}/api2/json{path}"
-    req = urllib.request.Request(url, headers=pve_headers())
+def _pve_vm_status(vmid: int, kind: str = "lxc", node_id: str = "pve-1") -> dict:
+    """Estado de una VM vía driver (sync, para admin_list_resources). W2.5."""
+    drv = _driver_for_node(node_id)
+    # El driver tiene status() async; para sync usamos probe que es sync
+    # o hacemos run(). Esto es legacy para drift detection.
+    import asyncio
     try:
-        # Cert auto-firmado de la API de PVE: mismo trato que el resto de
-        # llamadas (httpx verify=False). Sin esto urllib falla con
-        # CERTIFICATE_VERIFY_FAILED.
-        with urllib.request.urlopen(req, timeout=15,
-                                    context=ssl._create_unverified_context()) as r:
-            return json.loads(r.read().decode())
-    except urllib.error.HTTPError as e:
-        raise HTTPException(502, f"PVE {e.code}")
-
-def _pve_vm_status(vmid: int, kind: str = "lxc") -> dict:
+        loop = asyncio.get_event_loop()
+    except RuntimeError:
+        loop = asyncio.new_event_loop()
     try:
-        st = pve_get_sync(f"/nodes/{PVE_NODE}/{kind}/{vmid}/status/current")
-        return st.get("data", {}) or {}
-    except Exception:
-        # si no existe del tipo indicado, podría ser del otro tipo
-        other = "qemu" if kind == "lxc" else "lxc"
-        try:
-            st = pve_get_sync(f"/nodes/{PVE_NODE}/{other}/{vmid}/status/current")
-            return st.get("data", {}) or {}
-        except Exception:
-            return {"status": "absent"}
+        return loop.run_until_complete(drv.status(vmid, kind))
+    except drivers.DriverError:
+        return {"status": "absent"}
 
 @app.get("/admin/resources", dependencies=[Depends(admin_auth)])
 def admin_list_resources():
@@ -1848,10 +2528,8 @@ def admin_list_resources():
         if d["kind"] == "vm" and d["status"] != "deleted":
             try:
                 vkind = "qemu" if d.get("gpu_mapping") else "lxc"
-                if (d.get("node_id") or "pve-1") == "pve-1":
-                    live = _pve_vm_status(int(d["ref_id"]), vkind).get("status")
-                else:
-                    live = None   # nodos no-PVE: status via su provider (S2)
+                node_id = _row_node_id(d)
+                live = _pve_vm_status(int(d["ref_id"]), vkind, node_id).get("status")
             except Exception:
                 live = None
         d["pve_status"] = live
@@ -1956,15 +2634,16 @@ def admin_set_rates(body: RateUpdate):
             "gpu_overrides": {k[4:]: v for k, v in CREDIT_RATES.items() if k.startswith("gpu:")}}
 
 async def _admin_vm_action(vmid: int, action: str, client_id: str | None = None):
+    """Start/stop/restart de una VM. W2.5: usa driver del nodo del recurso."""
     # client_id: scoping de ownership — si se pasa, la VM debe ser de ese cliente
     with db() as c:
         if client_id is not None:
-            row = c.execute("SELECT gpu_mapping, node_id, status FROM resources WHERE client_id=? AND kind='vm' AND ref_id=? AND status!='deleted' LIMIT 1",
+            row = c.execute("SELECT gpu_mapping, node_id, status FROM resources WHERE client_id=? AND kind='vm' AND ref_id=? AND status NOT IN ('deleted','failed') LIMIT 1",
                             (client_id, str(vmid))).fetchone()
             if not row:
                 raise HTTPException(404, "VM no existe o no te pertenece")
         else:
-            row = c.execute("SELECT gpu_mapping, node_id, status FROM resources WHERE kind='vm' AND ref_id=? AND status!='deleted' LIMIT 1",
+            row = c.execute("SELECT gpu_mapping, node_id, status FROM resources WHERE kind='vm' AND ref_id=? AND status NOT IN ('deleted','failed') LIMIT 1",
                             (str(vmid),)).fetchone()
     # FIX caos 29/11: stop/start sobre una fila 'deleting' (DELETE en pleno
     # provisioning) resucitaba la VM: el UPDATE final la ponía 'running' y
@@ -1973,11 +2652,17 @@ async def _admin_vm_action(vmid: int, action: str, client_id: str | None = None)
         raise HTTPException(409, f"la VM {vmid} se está eliminando")
     if row:
         _require_pve_row(row, vmid)
+
+    # W2.5: usar driver del nodo del recurso
+    drv = _driver_for_resource(row) if row else _driver_for_node("pve-1")
     api = "qemu" if (row and row["gpu_mapping"]) else "lxc"
     try:
-        st = await pve_get(f"/nodes/{PVE_NODE}/{api}/{vmid}/status/current")
-        cur = (st.get("data") or {}).get("status")
-    except HTTPException:
+        st = await drv.status(vmid, api)
+        cur = st.get("status")
+    except drivers.DriverError:
+        raise HTTPException(404, f"VM {vmid} no existe en PVE")
+    # F2-5: si drv.status() devuelve absent, la VM no existe en PVE -> 404
+    if cur == "absent":
         raise HTTPException(404, f"VM {vmid} no existe en PVE")
     if action == "stop" and cur == "stopped":
         return {"vmid": vmid, "status": "stopped"}
@@ -1985,26 +2670,51 @@ async def _admin_vm_action(vmid: int, action: str, client_id: str | None = None)
         return {"vmid": vmid, "status": "running"}
     # no arrancar sin saldo: facturaría contra 0 y se detendría a los 60s
     with db() as c:
-        res = c.execute("SELECT * FROM resources WHERE kind='vm' AND ref_id=? AND status!='deleted' LIMIT 1",
+        res = c.execute("SELECT * FROM resources WHERE kind='vm' AND ref_id=? AND status NOT IN ('deleted','failed') LIMIT 1",
                         (str(vmid),)).fetchone()
     if res and _user_credits(res["client_id"]) <= 0:
         raise HTTPException(402, "el cliente no tiene créditos; hacé un top-up antes de arrancar la VM")
-    await pve_post(f"/nodes/{PVE_NODE}/{api}/{vmid}/status/{action}", {})
+    # Ejecutar la acción
+    try:
+        if action == "start":
+            await drv.start(vmid, api)
+        elif action == "stop":
+            await drv.stop(vmid, api)
+        elif action == "restart":
+            await drv.restart(vmid, api)
+    except drivers.DriverError as e:
+        raise HTTPException(e.status_code, e.detail)
     want = {"start": "running", "stop": "stopped", "restart": "running"}[action]
+    timeout_reached = True
     for _ in range(24):
         await asyncio.sleep(5)
         try:
-            st = await pve_get(f"/nodes/{PVE_NODE}/{api}/{vmid}/status/current")
-            cur = (st.get("data") or {}).get("status")
+            st = await drv.status(vmid, api)
+            cur = st.get("status")
             if cur == want:
+                timeout_reached = False
                 break
-        except HTTPException:
-            raise HTTPException(502, f"VM {vmid} desapareció de PVE durante la operación")
+        except drivers.DriverError:
+            raise HTTPException(502, f"VM {vmid} desapareció del backend durante la operación")
+    # A-10: escribir el estado OBSERVADO, no el querido; si timeout, no cambiar ledger
+    if timeout_reached:
+        # El polling agotó el tiempo: el ledger NO cambia, la respuesta indica el estado real
+        return {"vmid": vmid, "status": cur, "timeout": True, "note": "operación no confirmada en 120s"}
+    # Usar lifecycle para la transición CAS
     with db() as c:
-        # no resucitar filas que un DELETE concurrente dejó en 'deleting'/'deleted'
-        c.execute("UPDATE resources SET status=? WHERE kind='vm' AND ref_id=? AND status NOT IN ('deleted','deleting') LIMIT 1",
-                  (want, str(vmid)))
-    asyncio.create_task(_resource_event_broadcast("vm", str(vmid), want, res["client_id"] if res else None))
+        # F-6: el evento sale del estado OBSERVADO en el backend, no de la acción
+        # pedida (restart de una VM que el ledger tenía stopped -> start).
+        ok = False
+        if cur == "running":
+            ok = lifecycle.transition_any_client(
+                c, kind="vm", ref_id=str(vmid), event="start", expected="stopped")
+        elif cur == "stopped":
+            ok = lifecycle.transition_any_client(
+                c, kind="vm", ref_id=str(vmid), event="stop", expected="running")
+        if not ok:
+            # La transición no aplicó (fila en otro estado), pero el ledger no se corrompió
+            pass
+    asyncio.create_task(_resource_event_broadcast("vm", str(vmid), cur, res["client_id"] if res else None))
     return {"vmid": vmid, "status": cur}
 
 @app.post("/admin/vm/{vmid}/start", dependencies=[Depends(admin_auth)])
@@ -2038,7 +2748,8 @@ async def admin_force_delete_resource(kind: str, ref_id: str):
             # el error y marcar deleted sobre una VM viva (bug 24/10).
             await _pve_ensure_gone(api, int(ref_id))
             if gmap:
-                await _release_gpu(gmap)
+                # W4.2: usar el node_id del recurso
+                await _release_gpu(gmap, node_id=_row_node_id(r))
             host_id = r["host_id"] if "host_id" in r.keys() else None
             try:
                 sshgw_down(int(ref_id), host_id)
@@ -2051,8 +2762,11 @@ async def admin_force_delete_resource(kind: str, ref_id: str):
     except HTTPException:
         raise
     with db() as c:
-        c.execute("UPDATE resources SET status='deleted' WHERE kind=? AND ref_id=? AND status!='deleted'",
-                  (kind, ref_id))
+        # Usar lifecycle.transition_any_client con force_delete
+        lifecycle.transition_any_client(
+            c, kind=kind, ref_id=ref_id, event="force_delete")
+        if kind == "vm":
+            c.execute("DELETE FROM credit_billing WHERE ref_key=?", (f"vm:{ref_id}",))
     return {"kind": kind, "ref_id": ref_id, "status": "deleted"}
 
 def _nodes_admin_view() -> list:
@@ -2073,41 +2787,143 @@ def admin_list_nodes():
 
 class NodeCreate(BaseModel):
     id: str
-    kind: str                       # pve | harvester
-    endpoint: str
-    token_ref: str = ""
+    kind: str = "fake"              # pve | harvester | fake
+    endpoint: str = ""
+    token_ref: str = ""             # F1: referencia a variable de entorno (ej: PVE_TOKEN__<ID>)
+    pve_node: str = ""              # W4.3 B1: nombre del nodo en PVE (si vacío, autodescubre)
     capacity_cpu: Optional[int] = None
     capacity_ram_mb: Optional[int] = None
     capacity_disk_gb: Optional[int] = None
     gpus: int = 0
+    # F1: red por nodo
+    net_bridge: Optional[str] = None
+    net_gw: Optional[str] = None
+    net_prefix: Optional[str] = None
+    # F1: probe automático al crear (si falla, queda offline)
+    probe: bool = True
+
+
+# W4.3 B1: Patrón permitido para token_ref (misma regla que en drivers/proxmox.py)
+_TOKEN_REF_PATTERN = re.compile(r"^(PVE_TOKEN__|HARVESTER_TOKEN__)[A-Za-z0-9_]+$")
+_TOKEN_REF_LEGACY = "HARVESTER_TOKEN_VAL"
 
 
 @app.post("/admin/nodes", dependencies=[Depends(admin_auth)])
-def admin_create_node(body: NodeCreate):
-    """Alta de un backend nuevo (idempotente por id). El provider queda
-    INERTE hasta su e2e: kinds sin IMPLEMENTED no son candidatos en
-    _pick_node, y harvester nace en status 'offline' hasta el primer probe
-    e2e (el admin lo pasa a 'online' tras validar el runbook)."""
-    if body.kind not in _PROVIDER_KINDS:
-        raise HTTPException(400, f"kind invalido (validos: {', '.join(sorted(_PROVIDER_KINDS))})")
+async def admin_create_node(body: NodeCreate):
+    """Alta de un nodo. F1: hace probe() antes de ponerlo online.
+
+    - El token NO se guarda en la DB; token_ref es una referencia a una
+      variable de entorno (ej: 'PVE_TOKEN__pve2').
+    - Si probe=True (default) y el probe falla, el nodo queda 'offline'
+      con el motivo en 'health'.
+    - kinds sin IMPLEMENTED no son candidatos en _pick_node.
+
+    W4.3 B1:
+    - token_ref restringido a PVE_TOKEN__* o HARVESTER_TOKEN__* (evita exfiltración).
+    - pve_node: si vacío, se autodescubre con GET /nodes en el probe.
+    """
+    valid_kinds = set(_PROVIDER_KINDS.keys()) | {"fake"}
+    if body.kind not in valid_kinds:
+        raise HTTPException(400, f"kind invalido (validos: {', '.join(sorted(valid_kinds))})")
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}", body.id):
         raise HTTPException(400, "id debe ser [a-z0-9-] (max 31)")
-    if not body.endpoint.startswith("http"):
+    if body.kind != "fake" and body.endpoint and not body.endpoint.startswith("http"):
         raise HTTPException(400, "endpoint debe ser una URL http(s)")
-    initial = "offline" if body.kind == "harvester" else "online"
+
+    # W4.3 B1: Validar token_ref (evita exfiltración de secretos arbitrarios)
+    if body.token_ref:
+        if body.token_ref != _TOKEN_REF_LEGACY and not _TOKEN_REF_PATTERN.match(body.token_ref):
+            raise HTTPException(400, f"token_ref '{body.token_ref}' no permitido; "
+                                     f"debe ser PVE_TOKEN__<suffix> o HARVESTER_TOKEN__<suffix>")
+
+    # Defaults de red del nodo si no se especifican
+    net_bridge = body.net_bridge or BRIDGE
+    net_gw = body.net_gw or CLOUD_GW
+    net_prefix = body.net_prefix or VM_NET_PREFIX
+
+    # F1: validar que el rango de vmid del pool no desborda la /24
+    # Hoy: vmid 6100-6299 (200 VMs) -> IP .2 a .201 (cabe en /24)
+    # Límite documentado: 200 VMs por /24
+    vm_id_base = VM_ID_BASE
+    vm_id_limit = 200
+    max_ip_offset = vm_id_base + vm_id_limit - 1 - vm_id_base + 2  # = 201
+    if max_ip_offset > 254:
+        raise HTTPException(400, f"rango de vmid ({vm_id_limit}) excede la /24 (máx 253 hosts)")
+
+    initial_status = "online"
+    health_reason = ""
+    # W4.3 B1: pve_node autodescubrimiento si vacío
+    pve_node = body.pve_node.strip() if body.pve_node else ""
+    discovered_pve_node = ""
+
+    # F1: probe del nodo antes de ponerlo online
+    if body.probe and body.kind != "harvester":
+        try:
+            # Crear fila temporal para poder instanciar el driver
+            # W4.3 B1: incluir pve_node si se especificó
+            temp_row = {
+                "id": body.id, "kind": body.kind, "endpoint": body.endpoint,
+                "token_ref": body.token_ref, "pve_node": pve_node or "proxmox"
+            }
+            drv = drivers.driver_for(temp_row)
+
+            # W4.3 B1: Si pve_node está vacío y es un nodo PVE, autodescubrir
+            if body.kind == "pve" and not pve_node:
+                try:
+                    # Consultar /nodes para obtener la lista de nodos del cluster
+                    nodes_resp = await drv._get("/nodes")
+                    nodes_data = nodes_resp.get("data") or []
+                    if isinstance(nodes_data, list):
+                        node_names = [n.get("node") for n in nodes_data if n.get("node")]
+                        if len(node_names) == 1:
+                            discovered_pve_node = node_names[0]
+                        elif len(node_names) > 1:
+                            raise HTTPException(400, f"pve_node vacío y hay múltiples nodos en el cluster: "
+                                                     f"{', '.join(node_names)}. Especificá pve_node.")
+                except drivers.DriverError as e:
+                    # Si falla la consulta de nodos, usar el default
+                    pass
+
+            if hasattr(drv, "probe"):
+                await drv.probe()
+            # Probe OK -> online
+            initial_status = "online"
+            health_reason = "probe_ok"
+        except HTTPException:
+            raise  # Re-raise HTTP errors (como el de múltiples nodos)
+        except Exception as e:
+            # Probe falló -> offline con motivo
+            initial_status = "offline"
+            health_reason = f"probe_failed: {str(e)[:100]}"
+    elif body.kind == "harvester":
+        # Harvester siempre nace offline hasta validación manual
+        initial_status = "offline"
+        health_reason = "pending_manual_validation"
+
+    # W4.3 B1: Usar el pve_node descubierto si no se especificó uno
+    final_pve_node = pve_node or discovered_pve_node or "proxmox"
+
     with db() as c:
         c.execute("""INSERT INTO nodes (id, kind, endpoint, token_ref, capacity_cpu,
-                                        capacity_ram_mb, capacity_disk_gb, gpus, status)
-                     VALUES (?,?,?,?,?,?,?,?,?)
+                                        capacity_ram_mb, capacity_disk_gb, gpus, status,
+                                        net_bridge, net_gw, net_prefix, health, pve_node)
+                     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                      ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,
                         endpoint=excluded.endpoint, token_ref=excluded.token_ref,
                         capacity_cpu=excluded.capacity_cpu,
                         capacity_ram_mb=excluded.capacity_ram_mb,
                         capacity_disk_gb=excluded.capacity_disk_gb,
-                        gpus=excluded.gpus""",
+                        gpus=excluded.gpus,
+                        net_bridge=excluded.net_bridge,
+                        net_gw=excluded.net_gw,
+                        net_prefix=excluded.net_prefix,
+                        health=excluded.health,
+                        status=excluded.status,
+                        pve_node=excluded.pve_node""",
                   (body.id, body.kind, body.endpoint, body.token_ref,
                    body.capacity_cpu, body.capacity_ram_mb, body.capacity_disk_gb,
-                   body.gpus, initial))
+                   body.gpus, initial_status, net_bridge, net_gw, net_prefix, health_reason,
+                   final_pve_node))
     return _node_row(body.id)
 
 
@@ -2117,23 +2933,46 @@ class NodePatch(BaseModel):
     capacity_ram_mb: Optional[int] = None
     capacity_disk_gb: Optional[int] = None
     gpus: Optional[int] = None
+    # F1: red por nodo
+    net_bridge: Optional[str] = None
+    net_gw: Optional[str] = None
+    net_prefix: Optional[str] = None
+    # W6: labels para el scheduler (class=dedicated|shared, origin=local|federated)
+    labels: Optional[dict] = None
 
 
 @app.put("/admin/nodes/{node_id}", dependencies=[Depends(admin_auth)])
 def admin_update_node(node_id: str, body: NodePatch):
+    """Actualiza configuración de un nodo.
+
+    F1: status='drain' hace que el nodo no reciba VMs nuevas, pero sigue
+    operando las existentes.
+    W6: labels.class=shared marca el nodo como compartido.
+    """
     if not _node_row(node_id):
         raise HTTPException(404, "nodo inexistente")
     if body.status is not None and body.status not in ("online", "offline", "drain"):
         raise HTTPException(400, "status debe ser online|offline|drain")
     sets, vals = [], []
-    for f in ("status", "capacity_cpu", "capacity_ram_mb", "capacity_disk_gb", "gpus"):
-        v = getattr(body, f)
+    for f in ("status", "capacity_cpu", "capacity_ram_mb", "capacity_disk_gb", "gpus",
+              "net_bridge", "net_gw", "net_prefix"):
+        v = getattr(body, f, None)
         if v is not None:
             sets.append(f"{f}=?"); vals.append(v)
+    # W6: labels se serializa a JSON
+    if body.labels is not None:
+        sets.append("labels_json=?")
+        vals.append(json.dumps(body.labels))
     if sets:
         with db() as c:
             c.execute(f"UPDATE nodes SET {', '.join(sets)} WHERE id=?", (*vals, node_id))
     return _node_row(node_id)
+
+
+@app.patch("/admin/nodes/{node_id}", dependencies=[Depends(admin_auth)])
+def admin_patch_node(node_id: str, body: NodePatch):
+    """PATCH alias de PUT para actualizar nodos (W6)."""
+    return admin_update_node(node_id, body)
 
 
 @app.post("/admin/nodes/{node_id}/probe", dependencies=[Depends(admin_auth)])
@@ -2168,27 +3007,19 @@ def _admin_system_fresh() -> bool:
 
 @app.get("/admin/system", dependencies=[Depends(admin_auth)])
 def admin_system():
-    """Salud del plano de control: PVE node, Nomad, ssh gateways."""
+    """Salud del plano de control: PVE node, Nomad, ssh gateways. W2.5: usa driver."""
     with _SYSTEM_CACHE_LOCK:
         if _admin_system_fresh():
             return _SYSTEM_CACHE["data"]
     import subprocess
     out = {}
     try:
-        # El estado plano por nodo (status/cpu/mem/disco) vive en
-        # /cluster/resources: /nodes/{node} lista SUBRECURSOS de la API
-        # (devuelve una LISTA, no el estado) y /status no trae disco.
-        res = pve_get_sync("/cluster/resources")
-        data = res.get("data")
-        items = data if isinstance(data, list) else []
-        node = next((n for n in items if n.get("type") == "node"
-                     and n.get("node") == PVE_NODE), None)
-        if node:
-            out["pve_node"] = {"status": node.get("status"), "cpu": node.get("cpu"),
-                               "memory_used": node.get("mem"), "memory_total": node.get("maxmem"),
-                               "disk_used": node.get("disk"), "disk_total": node.get("maxdisk")}
+        # W2.5: usar driver del nodo pve-1
+        drv = _driver_for_node("pve-1")
+        if hasattr(drv, "system_info"):
+            out["pve_node"] = drv.system_info()
         else:
-            out["pve_node"] = {"error": "nodo no encontrado en cluster/resources"}
+            out["pve_node"] = {"error": "driver no soporta system_info"}
     except Exception as e:
         out["pve_node"] = {"error": str(e)[:200]}
     try:
@@ -2213,26 +3044,616 @@ def admin_system():
         _SYSTEM_CACHE["data"] = out
     return out
 
-async def _pve_existing_in_range() -> dict:
-    """vmid(str)->kind ('lxc'/'qemu') para lo que existe en PVE.
 
-    /cluster/resources devuelve una LISTA plana de items
-    {'type':'lxc'|'qemu'|..., 'vmid':N, ...}.
+# ═══════════════════════════════════════════════════════════════════════════
+# W5: Endpoints de agente — enrolamiento, heartbeat, poll, ack
+# ═══════════════════════════════════════════════════════════════════════════
+
+# TTL por defecto para tokens de enrolamiento (1 hora)
+AGENT_ENROLL_TOKEN_TTL = int(os.environ.get("AGENT_ENROLL_TOKEN_TTL", "3600"))
+# Timeout de long-poll para /agent/poll (segundos)
+AGENT_POLL_TIMEOUT = int(os.environ.get("AGENT_POLL_TIMEOUT", "25"))
+
+
+class AgentTokenCreate(BaseModel):
+    ttl_seconds: int = AGENT_ENROLL_TOKEN_TTL
+
+
+@app.post("/admin/agent-tokens", dependencies=[Depends(admin_auth)])
+def admin_create_agent_token(body: AgentTokenCreate = None):
+    """Genera un token de enrolamiento de un solo uso para un agente.
+
+    El token tiene TTL (default 1h). En la DB se guarda solo el hash.
+    El token NO aparece en logs ni en respuestas posteriores.
     """
-    out = {}
+    body = body or AgentTokenCreate()
+    ttl = body.ttl_seconds if body else AGENT_ENROLL_TOKEN_TTL
+    token = secrets.token_urlsafe(32)
+    token_hash = _hash(token)
+    expires_at = time.time() + ttl
+
+    with db() as c:
+        c.execute(
+            """INSERT INTO agent_enroll_tokens (token_hash, expires_at)
+               VALUES (?, datetime(?, 'unixepoch'))""",
+            (token_hash, expires_at)
+        )
+
+    return {"token": token, "expires_in_seconds": ttl}
+
+
+class AgentEnrollBody(BaseModel):
+    token: str
+    hostname: str
+    os: str = "linux"
+    arch: str = "x86_64"
+    cpu: int = 1
+    ram_mb: int = 1024
+    disk_gb: int = 10
+    gpus: list = []
+    runtime: str = "fake"  # kvm | hyperv | lima | fake
+    agent_version: str = "1.0"
+
+
+@app.post("/agent/enroll")
+def agent_enroll(body: AgentEnrollBody):
+    """Enrola un agente con un token de un solo uso.
+
+    - CAS: solo un enroll concurrente con el mismo token tiene éxito.
+    - Crea un nodo kind='agent' con labels class=dedicated, origin=local.
+    - Devuelve node_id y una credencial larga (en DB solo el hash).
+    - El token NUNCA aparece en logs ni en respuestas.
+    """
+    token_hash = _hash(body.token)
+
+    with db() as c:
+        # CAS: consumir el token solo si no fue usado y no expiró
+        result = c.execute(
+            """UPDATE agent_enroll_tokens
+               SET used_at=datetime('now'), used_by_node=?
+               WHERE token_hash=? AND used_at IS NULL AND expires_at > datetime('now')""",
+            (body.hostname, token_hash)
+        )
+        if result.rowcount == 0:
+            # Token inválido, ya usado, o expirado
+            raise HTTPException(401, "token inválido, ya usado o expirado")
+
+    # Generar node_id único basado en hostname
+    node_id = f"agent-{body.hostname.lower().replace('.', '-')[:20]}-{secrets.token_hex(4)}"
+
+    # Generar credencial del agente (secreto largo)
+    credential = secrets.token_urlsafe(48)
+    credential_hash = _hash(credential)
+
+    # Labels para el scheduler: dedicated + local
+    labels = {"class": "dedicated", "origin": "local"}
+
+    with db() as c:
+        # Crear el nodo
+        c.execute(
+            """INSERT INTO nodes (id, kind, endpoint, capacity_cpu, capacity_ram_mb,
+                                  capacity_disk_gb, gpus, status, labels_json, health)
+               VALUES (?, 'agent', '', ?, ?, ?, ?, 'online', ?, 'enrolled')""",
+            (node_id, body.cpu, body.ram_mb, body.disk_gb, len(body.gpus),
+             json.dumps(labels))
+        )
+
+        # Guardar la credencial (solo el hash)
+        c.execute(
+            """INSERT INTO agent_credentials (node_id, credential_hash)
+               VALUES (?, ?)""",
+            (node_id, credential_hash)
+        )
+
+        # Inicializar el inventario vacío
+        c.execute(
+            """INSERT INTO agent_inventory (node_id, last_seen, inventory_json, free_capacity_json, ssh_reach_json)
+               VALUES (?, datetime('now'), '{}', ?, '{}')""",
+            (node_id, json.dumps({
+                "cpu_free": body.cpu,
+                "ram_free_mb": body.ram_mb,
+                "disk_free_gb": body.disk_gb,
+                "gpus": body.gpus
+            }))
+        )
+
+    return {"node_id": node_id, "credential": credential}
+
+
+def _agent_auth(authorization: str = Header(default="")) -> dict:
+    """Valida la credencial de un agente y devuelve info del nodo.
+
+    La credencial está acotada a SU nodo: no sirve para ningún endpoint
+    de cliente ni de admin.
+    """
+    if not authorization.startswith("Bearer "):
+        raise HTTPException(401, "missing Bearer token")
+    credential = authorization[7:]
+    credential_hash = _hash(credential)
+
+    with db() as c:
+        row = c.execute(
+            """SELECT node_id FROM agent_credentials WHERE credential_hash=?""",
+            (credential_hash,)
+        ).fetchone()
+
+    if not row:
+        raise HTTPException(401, "invalid agent credential")
+
+    return {"node_id": row["node_id"]}
+
+
+def _valid_ssh_reach_entry(e) -> dict | None:
+    """W5.3: {host, port} seguro para el gateway SSH, o None.
+    host: IP literal (v4/v6), no loopback/link-local/multicast/unspecified/reservada, y fuera de la
+    red interna de VMs PVE (VM_NET_PREFIX.0/24) — un agente no puede apuntar el gateway a hosts internos."""
+    import ipaddress
+    if not isinstance(e, dict):
+        return None
+    host, port = e.get("host"), e.get("port", 22)
+    if not isinstance(host, str) or not isinstance(port, int) or isinstance(port, bool):
+        return None
+    if not (1 <= port <= 65535):
+        return None
     try:
-        res = await pve_get("/cluster/resources")
-    except HTTPException:
+        ip = ipaddress.ip_address(host.strip())
+    except ValueError:
+        return None
+    if str(ip) != host.strip():
+        return None
+    if ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_unspecified or ip.is_reserved:
+        return None
+    try:
+        if ip.version == 4 and ip in ipaddress.ip_network(f"{VM_NET_PREFIX}.0/24", strict=False):
+            return None
+    except ValueError:
+        pass
+    return {"host": str(ip), "port": port}
+
+
+def _sanitize_ssh_reach(raw: dict, my_vmids: set) -> dict:
+    """W5.3: deja solo 'default' y vmids propios, cada uno validado."""
+    out = {}
+    if not isinstance(raw, dict):
         return out
-    data = res.get("data")
-    items = data if isinstance(data, list) else []
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        t = item.get("type")
-        if t in ("lxc", "qemu") and item.get("vmid") is not None:
-            out[str(item["vmid"])] = t
+    if "host" in raw:  # formato legacy plano
+        v = _valid_ssh_reach_entry(raw)
+        if v:
+            out["default"] = v
+    for k, e in raw.items():
+        if k == "default" or (isinstance(k, str) and k in my_vmids):
+            v = _valid_ssh_reach_entry(e)
+            if v:
+                out[k] = v
     return out
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# W6: Dueño-primero (preempción)
+# ═══════════════════════════════════════════════════════════════════════════
+
+# Número de heartbeats consecutivos con owner_active=False antes de resume
+OWNER_INACTIVE_THRESHOLD = int(os.environ.get("OWNER_INACTIVE_THRESHOLD", "3"))
+
+
+async def _process_owner_active(node_id: str, log) -> None:
+    """W6: Cuando el dueño está activo, suspende las VMs interrumpibles running.
+
+    Solo para nodos class=shared. Las VMs NO interrumpibles nunca se tocan.
+    La regla W1: primero el efecto físico (suspend), después el ledger (paused).
+    """
+    # Verificar que el nodo es shared
+    with db() as c:
+        node = c.execute("SELECT labels_json FROM nodes WHERE id=?", (node_id,)).fetchone()
+    if not node:
+        return
+    labels = json.loads(node["labels_json"] or "{}")
+    if labels.get("class") != "shared":
+        return  # Solo para nodos shared
+
+    # Buscar VMs interrumpibles running en este nodo
+    with db() as c:
+        vms = c.execute(
+            """SELECT ref_id, client_id FROM resources
+               WHERE node_id=? AND kind='vm' AND status='running' AND interruptible=1""",
+            (node_id,)
+        ).fetchall()
+
+    if not vms:
+        return
+
+    log.info(f"nodo {node_id} owner_active: suspendiendo {len(vms)} VMs interrumpibles")
+
+    # Encolar comandos suspend para cada VM (con dedup)
+    for vm in vms:
+        vmid = int(vm["ref_id"])
+        client_id = vm["client_id"]
+        try:
+            # W6.1: Dedup - no encolar si ya hay un suspend pending/leased para este vmid
+            with db() as c:
+                existing = c.execute(
+                    """SELECT 1 FROM agent_commands
+                       WHERE node_id=? AND op='suspend' AND state IN ('pending', 'leased')
+                       AND CAST(json_extract(args_json, '$.vmid') AS INTEGER)=?""",
+                    (node_id, vmid)
+                ).fetchone()
+                if existing:
+                    continue  # Ya hay un suspend activo
+                c.execute(
+                    """INSERT INTO agent_commands (node_id, op, args_json, state, created_at)
+                       VALUES (?, 'suspend', ?, 'pending', datetime('now'))""",
+                    (node_id, json.dumps({"vmid": vmid}))
+                )
+            log.info(f"encolado suspend para VM {vmid} (nodo {node_id})")
+        except Exception as e:
+            log.error(f"error encolando suspend para VM {vmid}: {e}")
+
+
+async def _process_owner_inactive(node_id: str, log) -> None:
+    """W6: Cuando el dueño deja de estar activo, resume las VMs pausadas.
+
+    Se espera N heartbeats con owner_active=False para evitar flapping.
+    La regla W1: primero el efecto físico (resume), después el ledger (running).
+    """
+    # Verificar que el nodo es shared
+    with db() as c:
+        node = c.execute("SELECT labels_json FROM nodes WHERE id=?", (node_id,)).fetchone()
+    if not node:
+        return
+    labels = json.loads(node["labels_json"] or "{}")
+    if labels.get("class") != "shared":
+        return
+
+    # Buscar VMs interrumpibles pausadas en este nodo
+    with db() as c:
+        vms = c.execute(
+            """SELECT ref_id, client_id FROM resources
+               WHERE node_id=? AND kind='vm' AND status='paused' AND interruptible=1""",
+            (node_id,)
+        ).fetchall()
+
+    if not vms:
+        return
+
+    log.info(f"nodo {node_id} owner_inactive: resumiendo {len(vms)} VMs pausadas")
+
+    # Encolar comandos resume para cada VM (con dedup)
+    for vm in vms:
+        vmid = int(vm["ref_id"])
+        client_id = vm["client_id"]
+        try:
+            # W6.1: Dedup - no encolar si ya hay un resume pending/leased para este vmid
+            with db() as c:
+                existing = c.execute(
+                    """SELECT 1 FROM agent_commands
+                       WHERE node_id=? AND op='resume' AND state IN ('pending', 'leased')
+                       AND CAST(json_extract(args_json, '$.vmid') AS INTEGER)=?""",
+                    (node_id, vmid)
+                ).fetchone()
+                if existing:
+                    continue  # Ya hay un resume activo
+                c.execute(
+                    """INSERT INTO agent_commands (node_id, op, args_json, state, created_at)
+                       VALUES (?, 'resume', ?, 'pending', datetime('now'))""",
+                    (node_id, json.dumps({"vmid": vmid}))
+                )
+            log.info(f"encolado resume para VM {vmid} (nodo {node_id})")
+        except Exception as e:
+            log.error(f"error encolando resume para VM {vmid}: {e}")
+
+
+class AgentHeartbeatBody(BaseModel):
+    # Capacidad libre actual
+    cpu_free: int = 0
+    ram_free_mb: int = 0
+    disk_free_gb: int = 0
+    gpus: list = []
+    # Inventario de VMs observado: {vmid: "running"|"stopped"|"absent"|"paused"}
+    vm_states: dict = {}
+    # SSH reach info (W5): {"mode": "direct", "host": ip, "port": p}
+    ssh_reach: dict = {}
+    # W6: Dueño-primero
+    owner_active: bool = False    # True si el dueño de la máquina la está usando
+    owner_reason: str = ""        # "idle_off" | "schedule" | "manual"
+
+
+@app.post("/agent/heartbeat")
+async def agent_heartbeat(body: AgentHeartbeatBody, agent: dict = Depends(_agent_auth)):
+    """Heartbeat del agente: actualiza last_seen e inventario.
+
+    - El inventario observado se guarda en agent_inventory.
+    - El heartbeat NUNCA escribe resources.status directamente.
+    - Un vmid reportado que no es del nodo se ignora y se loggea.
+    - W6: Si owner_active=True y el nodo es shared, encola suspend para VMs interrumpibles.
+    """
+    node_id = agent["node_id"]
+    import logging
+    log = logging.getLogger("agent")
+
+    # Validar que los vmids reportados pertenecen a este nodo
+    with db() as c:
+        my_vmids = {str(r[0]) for r in c.execute(
+            "SELECT ref_id FROM resources WHERE kind='vm' AND node_id=? AND status NOT IN ('deleted','failed')",
+            (node_id,)
+        )}
+
+    # Filtrar vmids ajenos (loggear pero no guardar)
+    valid_states = {}
+    for vmid_str, state in body.vm_states.items():
+        if vmid_str in my_vmids:
+            valid_states[vmid_str] = state
+        else:
+            log.warning(f"agente {node_id} reportó vmid {vmid_str} que no le pertenece; ignorado")
+
+    # W6: Leer estado anterior de owner_active para detectar transición
+    with db() as c:
+        prev_row = c.execute(
+            "SELECT owner_active, owner_active_since, inactive_heartbeat_count FROM agent_inventory WHERE node_id=?",
+            (node_id,)
+        ).fetchone()
+        prev_owner_active = bool(prev_row["owner_active"]) if prev_row else False
+        prev_owner_since = prev_row["owner_active_since"] if prev_row else None
+        prev_inactive_count = int(prev_row["inactive_heartbeat_count"]) if prev_row else 0
+
+    # Calcular owner_active_since y inactive_heartbeat_count
+    owner_active_since = None
+    inactive_count = 0  # Reset on any active heartbeat
+    if body.owner_active:
+        if prev_owner_active and prev_owner_since:
+            owner_active_since = prev_owner_since  # mantener el timestamp original
+        else:
+            owner_active_since = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
+        inactive_count = 0  # Reset counter on active
+    else:
+        # Owner inactive: increment counter
+        inactive_count = prev_inactive_count + 1
+
+    with db() as c:
+        c.execute(
+            """UPDATE agent_inventory SET
+               last_seen=datetime('now'),
+               inventory_json=?,
+               free_capacity_json=?,
+               ssh_reach_json=?,
+               owner_active=?,
+               owner_reason=?,
+               owner_active_since=?,
+               inactive_heartbeat_count=?
+               WHERE node_id=?""",
+            (json.dumps(valid_states),
+             json.dumps({
+                 "cpu_free": body.cpu_free,
+                 "ram_free_mb": body.ram_free_mb,
+                 "disk_free_gb": body.disk_free_gb,
+                 "gpus": body.gpus
+             }),
+             json.dumps(_sanitize_ssh_reach(body.ssh_reach, set(my_vmids))),
+             1 if body.owner_active else 0,
+             body.owner_reason or "",
+             owner_active_since,
+             inactive_count,
+             node_id)
+        )
+
+        # Actualizar last_seen del nodo también
+        c.execute("UPDATE nodes SET last_seen=datetime('now') WHERE id=?", (node_id,))
+
+    # W6: Si owner_active=True y el nodo es shared, procesar preempción
+    # Esto encola comandos suspend para VMs interrumpibles running
+    if body.owner_active:
+        await _process_owner_active(node_id, log)
+    elif not body.owner_active and inactive_count >= OWNER_INACTIVE_THRESHOLD:
+        # W6.1: Solo procesar resume después de N heartbeats inactivos consecutivos
+        await _process_owner_inactive(node_id, log)
+
+    return {"ok": True}
+
+
+@app.post("/agent/poll")
+async def agent_poll(agent: dict = Depends(_agent_auth)):
+    """Long-poll para comandos pendientes del agente.
+
+    - Devuelve comandos 'pending' o 'leased' con lease vencido.
+    - El reparto es con lease y CAS.
+    - Timeout configurable (default 25s).
+    - Timeout=0 hace UNA verificación inmediata (no bloquea).
+    """
+    node_id = agent["node_id"]
+    deadline = time.time() + AGENT_POLL_TIMEOUT
+    first_iteration = True
+
+    while first_iteration or time.time() < deadline:
+        first_iteration = False
+        with db() as c:
+            # CAS: tomar un comando pending o con lease vencido
+            now = time.time()
+            lease_until = now + 60  # 60s de lease
+            result = c.execute(
+                """UPDATE agent_commands SET
+                   state='leased',
+                   lease_until=?,
+                   attempts=attempts+1,
+                   updated_at=datetime('now')
+                   WHERE id = (
+                       SELECT id FROM agent_commands
+                       WHERE node_id=? AND (state='pending' OR (state='leased' AND lease_until < ?))
+                       ORDER BY created_at
+                       LIMIT 1
+                   )
+                   RETURNING id, op, args_json""",
+                (lease_until, node_id, now)
+            )
+            row = result.fetchone()
+
+        if row:
+            return {
+                "command_id": row["id"],
+                "op": row["op"],
+                "args": json.loads(row["args_json"] or "{}")
+            }
+
+        await asyncio.sleep(1)
+
+    return {"command_id": None}  # Timeout sin comandos
+
+
+class AgentAckBody(BaseModel):
+    command_id: int
+    ok: bool
+    result: dict = {}
+
+
+@app.post("/agent/ack")
+async def agent_ack(body: AgentAckBody, agent: dict = Depends(_agent_auth)):
+    """Ack de un comando completado.
+
+    - Idempotente: un ack repetido no cambia nada.
+    - Un ack de un comando de OTRO nodo da 403.
+    - Un ack de un comando vencido o reasignado se rechaza (fencing).
+    - W6: Para suspend/resume, actualiza el ledger via lifecycle.
+    """
+    node_id = agent["node_id"]
+    import logging
+    log = logging.getLogger("agent")
+
+    with db() as c:
+        # Verificar que el comando pertenece a este nodo
+        row = c.execute(
+            "SELECT node_id, state, lease_until, op, args_json FROM agent_commands WHERE id=?",
+            (body.command_id,)
+        ).fetchone()
+
+        if not row:
+            raise HTTPException(404, "comando no existe")
+
+        if row["node_id"] != node_id:
+            raise HTTPException(403, "comando pertenece a otro nodo")
+
+        # Fencing: solo aceptar ack si el comando está leased y no fue reasignado
+        # Si ya está done/failed/cancelled, el ack es idempotente (no cambia nada)
+        if row["state"] in ("done", "failed", "cancelled"):
+            return {"ok": True, "note": "already processed"}
+
+        if row["state"] != "leased":
+            raise HTTPException(409, f"comando en estado inesperado: {row['state']}")
+
+        # Fencing: verificar que el lease no venció (un ack tardío se rechaza)
+        if row["lease_until"] and row["lease_until"] < time.time():
+            raise HTTPException(409, "lease expirado; comando pudo ser reasignado")
+
+        # Aplicar el ack
+        new_state = "done" if body.ok else "failed"
+        c.execute(
+            """UPDATE agent_commands SET
+               state=?,
+               result_json=?,
+               updated_at=datetime('now')
+               WHERE id=? AND state='leased'""",
+            (new_state, json.dumps(body.result), body.command_id)
+        )
+
+    # W6: Si el comando fue suspend/resume y el ack es OK, actualizar el ledger
+    # Regla W1: primero el efecto físico (ya ocurrió), después el ledger
+    if body.ok:
+        op = row["op"]
+        args = json.loads(row["args_json"] or "{}")
+        vmid = args.get("vmid")
+        if vmid and op in ("suspend", "resume"):
+            await _handle_suspend_resume_ack(node_id, op, vmid, log)
+
+    return {"ok": True}
+
+
+async def _handle_suspend_resume_ack(node_id: str, op: str, vmid: int, log) -> None:
+    """W6: Actualiza el ledger después de un ack exitoso de suspend/resume.
+
+    Regla W1: nunca marcamos paused sin ack ok (el efecto físico ya ocurrió).
+    """
+    with db() as c:
+        # Buscar la VM y verificar que es interrumpible
+        vm = c.execute(
+            """SELECT client_id, status, interruptible FROM resources
+               WHERE kind='vm' AND ref_id=? AND node_id=?""",
+            (str(vmid), node_id)
+        ).fetchone()
+
+        if not vm:
+            log.warning(f"ack {op} vmid={vmid}: VM no encontrada en ledger")
+            return
+
+        # Defensa en profundidad: nunca suspend de una VM NO interrumpible
+        if not vm["interruptible"]:
+            log.error(f"ack {op} vmid={vmid}: VM NO es interrumpible, ignorando")
+            return
+
+        client_id = vm["client_id"]
+
+        if op == "suspend":
+            # Transición running -> paused
+            ok = lifecycle.transition(
+                c, client_id=client_id, kind="vm", ref_id=str(vmid),
+                event="suspend", expected="running"
+            )
+            if ok:
+                log.info(f"VM {vmid} -> paused (owner_active)")
+                # Enviar evento WS al dueño
+                asyncio.create_task(_resource_event_broadcast("vm", str(vmid), "paused", client_id))
+                asyncio.create_task(_send_ws_event(client_id, "vm_paused", vmid))
+            else:
+                log.warning(f"ack suspend vmid={vmid}: transición no aplicó (estado actual: {vm['status']})")
+
+        elif op == "resume":
+            # Transición paused -> running
+            ok = lifecycle.transition(
+                c, client_id=client_id, kind="vm", ref_id=str(vmid),
+                event="resume", expected="paused"
+            )
+            if ok:
+                log.info(f"VM {vmid} -> running (owner_inactive)")
+                # Enviar evento WS al dueño
+                asyncio.create_task(_resource_event_broadcast("vm", str(vmid), "running", client_id))
+                asyncio.create_task(_send_ws_event(client_id, "vm_resumed", vmid))
+            else:
+                log.warning(f"ack resume vmid={vmid}: transición no aplicó (estado actual: {vm['status']})")
+
+
+async def _send_ws_event(client_id: str, event_type: str, vmid: int) -> None:
+    """W6: Envía un evento WS específico al dueño de la VM (vm_paused/vm_resumed)."""
+    if not _ws_clients:
+        return
+    ev = {"type": event_type, "vmid": vmid, "at": time.time()}
+    msg = json.dumps(ev)
+    for ws in list(_ws_clients):
+        try:
+            sub = _ws_subs.get(ws)
+            if sub is None:
+                continue
+            # Solo enviar al dueño de la VM (no a admins)
+            if sub.get("username") == client_id:
+                await ws.send_text(msg)
+        except Exception:
+            _ws_clients.discard(ws)
+
+
+# W5: Registrar AgentDriver en _PROVIDER_KINDS para que el scheduler lo considere
+from drivers.agent import AgentDriver
+_PROVIDER_KINDS["agent"] = AgentDriver
+
+# W7.1: Registrar FederatedDriver para nodos federated
+from drivers.federated import FederatedDriver
+_PROVIDER_KINDS["federated"] = FederatedDriver
+
+
+async def _pve_existing_in_range(strict: bool = False, node_id: str = "pve-1") -> dict:
+    """vmid(str)->kind ('lxc'/'qemu') para lo que existe en un nodo.
+    W2.5: usa driver del nodo especificado (default pve-1 para compat)."""
+    drv = _driver_for_node(node_id)
+    try:
+        return await drv.exists_map(strict=strict)
+    except drivers.DriverError as e:
+        if strict:
+            raise HTTPException(e.status_code, e.detail)
+        return {}
 
 async def reconcile_deleted_vms() -> dict:
     """Destruye en PVE cualquier VM del servicio (6100+) que el ledger marque
@@ -2247,9 +3668,9 @@ async def reconcile_deleted_vms() -> dict:
     """
     with db() as c:
         deleted = {str(r[0]) for r in c.execute(
-            "SELECT ref_id FROM resources WHERE kind='vm' AND status='deleted'")}
+            "SELECT ref_id FROM resources WHERE kind='vm' AND status IN ('deleted','failed')")}
         active = {str(r[0]) for r in c.execute(
-            "SELECT ref_id FROM resources WHERE kind='vm' AND status != 'deleted'")}
+            "SELECT ref_id FROM resources WHERE kind='vm' AND status NOT IN ('deleted','failed')")}
     flagged = {v for v in deleted if v not in active}
     done = []
     # 'deleting' huérfano: el DELETE marcó la fila y el bg task murió (p.ej.
@@ -2267,9 +3688,8 @@ async def reconcile_deleted_vms() -> dict:
                     await _pve_ensure_gone(kind, int(vmid))
                     done.append(f"swept-deleting:{kind}:{vmid}")
             with db() as c:
-                updated = c.execute(
-                    "UPDATE resources SET status='deleted' WHERE kind='vm' AND ref_id=? AND status='deleting'",
-                    (vmid,)).rowcount
+                updated = lifecycle.transition_any_client(
+                    c, kind="vm", ref_id=vmid, event="delete_complete", expected="deleting")
             if updated and not any(x.endswith(f":{vmid}") for x in done):
                 done.append(f"swept-deleting:{vmid}")
         except HTTPException:
@@ -2287,31 +3707,324 @@ async def reconcile_deleted_vms() -> dict:
             # una fila 'deleted' vieja del pool rotativo)
             with db() as c:
                 row = c.execute(
-                    "SELECT gpu_mapping FROM resources WHERE kind='vm' AND status='deleted' AND ref_id=? LIMIT 1",
+                    "SELECT gpu_mapping, node_id FROM resources WHERE kind='vm' AND status IN ('deleted','failed') AND ref_id=? LIMIT 1",
                     (vmid,)).fetchone()
                 has_active = c.execute(
-                    "SELECT 1 FROM resources WHERE kind='vm' AND status != 'deleted' AND ref_id=? LIMIT 1",
+                    "SELECT 1 FROM resources WHERE kind='vm' AND status NOT IN ('deleted','failed') AND ref_id=? LIMIT 1",
                     (vmid,)).fetchone()
-            gmap = row[0] if row and row[0] else None
+            gmap = row["gpu_mapping"] if row and row["gpu_mapping"] else None
             if gmap and not has_active:
-                await _release_gpu(gmap)
+                # W4.2: usar el node_id del recurso
+                await _release_gpu(gmap, node_id=_row_node_id(row))
             done.append(f"{kind}:{vmid}")
         except HTTPException:
             done.append(f"{kind}:{vmid} (FALLO)")
     return {"borradas": done}
+
+async def _provision_worker_loop():
+    """W3: Worker que procesa jobs de la cola de provisioning.
+
+    Loop:
+    1. claim() de un job
+    2. Ejecutar _provision_vm_bg con el payload
+    3. finish() con done/failed
+    4. Si no hay jobs, dormir hasta que _wake_provision_worker() lo despierte
+
+    El owner es hostname:pid:uuid del proceso. Si el lease vence, otro worker
+    puede tomar el job (ver jobqueue.claim).
+    """
+    import logging
+    global _provision_worker_event
+
+    log = logging.getLogger("cloudapi.provision_worker")
+    owner = _get_worker_owner()
+    lease_s = 120.0  # 2 minutos de lease
+    renew_interval = lease_s / 3  # Renovar cada ~40s
+
+    _provision_worker_event = asyncio.Event()
+
+    log.info(f"provision_worker iniciado (owner={owner})")
+
+    while True:
+        try:
+            # Intentar reclamar un job
+            now = time.time()
+            with db() as c:
+                job = jobqueue.claim(c, owner=owner, now=now, lease_s=lease_s)
+
+            if not job:
+                # No hay jobs: esperar a que nos despierten o timeout
+                try:
+                    await asyncio.wait_for(_provision_worker_event.wait(), timeout=30)
+                    _provision_worker_event.clear()
+                except asyncio.TimeoutError:
+                    pass
+                continue
+
+            # Si el job ya está failed (MAX_ATTEMPTS excedido), hacer rollback
+            if job["state"] == "failed":
+                await _handle_failed_job(job, log)
+                continue
+
+            log.info(f"procesando job {job['id']} (vmid={job['resource_ref']}, attempt={job['attempts']})")
+
+            # H1: Crear task para el provisioning (así la renovación puede cancelarla)
+            payload = job["payload"]
+            provision_task = asyncio.create_task(
+                _provision_vm_from_job(job, payload, owner=owner)  # H1: pasar owner para fence
+            )
+
+            # Crear task para renovar el lease, pasando la provision_task para cancelarla si se pierde el lease
+            renew_task = asyncio.create_task(
+                _renew_lease_loop(job["id"], owner, lease_s, renew_interval, provision_task)
+            )
+
+            try:
+                # Esperar a que termine el provisioning
+                await provision_task
+
+                # H1: Marcar como done CON FENCE - verificar que aún tenemos el lease
+                with db() as c:
+                    ok = jobqueue.finish(c, job_id=job["id"], owner=owner, state="done")
+                if not ok:
+                    log.warning(f"job {job['id']} finish failed (perdimos el lease)")
+                else:
+                    log.info(f"job {job['id']} completado")
+
+            except asyncio.CancelledError:
+                # H1: La provision_task fue cancelada (perdimos el lease)
+                log.warning(f"job {job['id']} provisioning cancelado (lease perdido)")
+                # NO escribir nada - otro owner tomará el job
+
+            except Exception as e:
+                # Marcar como failed solo si todavía tenemos el lease (H1: fence)
+                log.error(f"job {job['id']} falló: {e}")
+                with db() as c:
+                    # H1: finish ya verifica el owner (CAS)
+                    jobqueue.finish(c, job_id=job["id"], owner=owner, state="failed", error=str(e)[:500])
+
+            finally:
+                renew_task.cancel()
+                try:
+                    await renew_task
+                except asyncio.CancelledError:
+                    pass
+
+        except Exception as e:
+            log.error(f"provision_worker error: {e}")
+            await asyncio.sleep(5)
+
+
+async def _renew_lease_loop(job_id: int, owner: str, lease_s: float, interval: float,
+                           provision_task: asyncio.Task = None):
+    """Renueva el lease periódicamente mientras se ejecuta un job.
+
+    H1: si se pierde el lease, cancela la task de provisioning (provision_task).
+    Esto evita que el zombie siga escribiendo después de perder el lease.
+    """
+    import logging
+    log = logging.getLogger("cloudapi.provision_worker")
+    while True:
+        await asyncio.sleep(interval)
+        now = time.time()
+        with db() as c:
+            ok = jobqueue.renew(c, job_id=job_id, owner=owner, now=now, lease_s=lease_s)
+        if not ok:
+            # H1: Perdimos el lease - cancelar la task de provisioning ANTES de abortar
+            log.warning(f"job {job_id} perdió el lease, cancelando provisioning")
+            if provision_task is not None and not provision_task.done():
+                provision_task.cancel()
+            raise asyncio.CancelledError()
+
+
+async def _handle_failed_job(job: dict, log):
+    """Maneja un job que superó MAX_ATTEMPTS: rollback completo."""
+    vmid = int(job["resource_ref"])
+    client_id = job["client_id"]
+    node_id = job["node_id"]
+    payload = job["payload"]
+    mapping_id = payload.get("mapping_id")
+    is_gpu = payload.get("is_gpu", False)
+    host_id = payload.get("host_id", "")
+
+    log.warning(f"job {job['id']} (vmid={vmid}) excedió MAX_ATTEMPTS, haciendo rollback")
+
+    # Rollback: ensure_gone + release_gpu + sshgw_down
+    try:
+        drv = _driver_for_node(node_id)
+        await drv.ensure_gone(vmid, "qemu" if is_gpu else "lxc")
+    except Exception as e:
+        log.error(f"ensure_gone vmid={vmid} falló: {e}")
+
+    if is_gpu and mapping_id:
+        try:
+            # W4.2: usar el node_id del job
+            await _release_gpu(mapping_id, node_id=node_id)
+        except Exception as e:
+            log.error(f"release_gpu {mapping_id} falló: {e}")
+
+    if host_id:
+        try:
+            sshgw_down(vmid, host_id)
+        except Exception as e:
+            log.error(f"sshgw_down vmid={vmid} falló: {e}")
+
+    # Marcar el recurso como failed
+    with db() as c:
+        lifecycle.transition(
+            c,
+            client_id=client_id,
+            kind="vm",
+            ref_id=str(vmid),
+            event="provision_fail",
+            expected="provisioning",
+            extra_set={"gpu_mapping": None, "status_reason": f"max_attempts ({jobqueue.MAX_ATTEMPTS})"}
+        )
+
+
+async def _provision_vm_from_job(job: dict, payload: dict, owner: str = None):
+    """Ejecuta el provisioning de una VM desde un job de la cola.
+
+    **Idempotencia ante reintento:** Si el vmid ya existe en el backend (porque
+    un intento anterior lo creó parcialmente), lo destruimos y recreamos.
+    Decisión W3: recrear es más seguro que adoptar, porque una VM a medio crear
+    no es confiable (puede tener config incompleta, networking roto, etc.).
+
+    H1: Recibe owner para fence. Si se pasa, antes de la escritura final
+    se verifica que aún tenemos el lease.
+    """
+    vmid = int(job["resource_ref"])
+    client_id = job["client_id"]
+    node_id = job["node_id"]
+    job_id = job["id"]
+    name = payload["name"]
+    ip = payload["ip"]
+    host_id = payload["host_id"]
+    is_gpu = payload.get("is_gpu", False)
+    mapping_id = payload.get("mapping_id")
+
+    drv = _driver_for_node(node_id)
+
+    # H2: Idempotencia con strict=True - si el backend falla, el intento falla.
+    # Si exists_map falla o ensure_gone falla, NO creamos sobre un vmid existente.
+    existing = await drv.exists_map(strict=True)  # H2: strict=True
+    if str(vmid) in existing:
+        import logging
+        log = logging.getLogger("cloudapi.provision")
+        log.warning(f"reintento: vmid {vmid} ya existe en backend, destruyendo")
+        # H2: NO silenciar errores de ensure_gone - si falla, el intento falla
+        await drv.ensure_gone(vmid, existing[str(vmid)])
+
+    # Ahora ejecutar el provisioning real
+    class BodyProxy:
+        cpu = payload["cpu"]
+        ram_gb = payload["ram_gb"]
+        disk_gb = payload["disk_gb"]
+        image = payload.get("image", "local:vztmpl/debian.tar.xz")
+        gpu_model = payload.get("gpu_model", "")
+
+    # H1: callback para verificar si podemos escribir
+    def can_commit(conn=None) -> bool:
+        # W3.2: con conn, el fence corre en la MISMA transaccion que la escritura
+        # final (sin ventana check-then-act); sin conn es un pre-chequeo barato
+        # para no hacer side effects de mas.
+        if owner is None:
+            return True  # Path legacy sin job
+        if conn is not None:
+            return jobqueue.fence(conn, job_id=job_id, owner=owner)
+        with db() as c:
+            return jobqueue.fence(c, job_id=job_id, owner=owner)
+
+    # Llamar a _provision_vm_bg que ya tiene toda la lógica
+    await _provision_vm_bg(client_id, vmid, name, ip, host_id, is_gpu, mapping_id, BodyProxy(),
+                          {"id": node_id}, can_commit=can_commit)
+
+
+async def _reconcile_orphan_provisioning(log):
+    """W3: Reconcile de filas 'provisioning' sin job activo y >15 min.
+
+    Estas filas son huérfanas (el proceso murió antes de W3, o el job
+    se perdió). Las marcamos como failed y hacemos rollback.
+
+    NO tocamos filas que tienen un job vivo asociado.
+    """
+    with db() as c:
+        orphans = c.execute("""
+            SELECT r.client_id, r.ref_id, r.gpu_mapping, r.host_id, r.node_id
+            FROM resources r
+            WHERE r.kind='vm' AND r.status='provisioning'
+            AND r.created_at < datetime('now', '-15 minutes')
+            AND NOT EXISTS (
+                SELECT 1 FROM jobs j
+                WHERE j.kind='provision_vm' AND j.resource_ref=r.ref_id
+                AND j.state NOT IN ('done', 'failed')
+            )
+        """).fetchall()
+
+    for r in orphans:
+        vmid = int(r["ref_id"])
+        client_id = r["client_id"]
+        node_id = r["node_id"] or "pve-1"
+        gpu_mapping = r["gpu_mapping"]
+        host_id = r["host_id"] or ""
+
+        log.warning(f"huérfano vmid={vmid}: provisioning sin job activo >15min, haciendo rollback")
+
+        # Rollback con strict=False: si el backend falla, NO marcamos failed
+        # (reintentaremos en el próximo sweep)
+        try:
+            drv = _driver_for_node(node_id)
+            await drv.ensure_gone(vmid)
+        except (drivers.DriverError, Exception) as e:
+            log.error(f"ensure_gone vmid={vmid} falló (backend caído?), saltando: {e}")
+            continue  # NO marcar failed, reintentar después
+
+        if gpu_mapping:
+            try:
+                # W4.2: usar el node_id del recurso
+                await _release_gpu(gpu_mapping, node_id=node_id)
+            except Exception as e:
+                log.error(f"release_gpu {gpu_mapping} falló: {e}")
+
+        if host_id:
+            try:
+                sshgw_down(vmid, host_id)
+            except Exception as e:
+                log.error(f"sshgw_down vmid={vmid} falló: {e}")
+
+        # Marcar como failed
+        with db() as c:
+            lifecycle.transition_any_client(
+                c,
+                kind="vm",
+                ref_id=str(vmid),
+                event="provision_fail",
+                expected="provisioning",
+                extra_set={"gpu_mapping": None, "status_reason": "orphan_provisioning"}
+            )
+
 
 @app.on_event("startup")
 async def _startup_reconcile():
     # Al arrancar: reconciliar huérfanos (deleted en ledger, vivos en PVE).
     # Corre en background para no demorar el boot.
     async def _bg():
+        import logging
+        log = logging.getLogger("cloudapi.startup")
         try:
             r = await reconcile_deleted_vms()
             if r["borradas"]:
                 print(f"[startup] reconciliación: destruidas {r['borradas']}")
         except Exception as e:
             print(f"[startup] reconciliación falló: {e}")
+        # W3: Reconcile de huérfanos de provisioning (filas previas a la cola)
+        try:
+            await _reconcile_orphan_provisioning(log)
+        except Exception as e:
+            log.error(f"reconcile orphan provisioning falló: {e}")
     asyncio.get_event_loop().create_task(_bg())
+    # W3: Iniciar el worker de provisioning
+    asyncio.get_event_loop().create_task(_provision_worker_loop())
 
 @app.post("/admin/vms/reconcile", dependencies=[Depends(admin_auth)])
 async def admin_reconcile_vms():
@@ -2339,183 +4052,93 @@ def _pve_missing(e: HTTPException) -> bool:
     det = str(e.detail)
     return "does not exist" in det or "404" in det or "403" in det
 
-async def _pve_vm_exists(vmid: int) -> bool:
-    """Cluster-wide: el vmid existe en PVE sin importar el kind."""
-    return str(vmid) in await _pve_existing_in_range()
+async def _pve_vm_exists(vmid: int, node_id: str = "pve-1") -> bool:
+    """Cluster-wide: el vmid existe en el nodo sin importar el kind. W2.5."""
+    drv = _driver_for_node(node_id)
+    return str(vmid) in await drv.exists_map()
 
-async def _pve_detect_kind(vmid: int, fallback: str) -> str:
-    """Kind REAL del vmid en PVE ('qemu'/'lxc'), o 'ninguno' si no existe.
+
+async def _pve_detect_kind(vmid: int, fallback: str, node_id: str = "pve-1") -> str:
+    """Kind REAL del vmid en el nodo ('qemu'/'lxc'), o 'ninguno' si no existe.
+    W2.5: usa driver del nodo especificado.
 
     No confiar en el ledger para elegir la API de borrado: gpu_mapping queda
     NULL tras un remapeo manual y una VM QEMU se borraría por la API de LXC
     (bug 24/10: DELETE respondió OK, PVE dijo 'config does not exist' para el
     kind equivocado, y la QEMU quedó viva facturando con ledger 'deleted').
     """
-    kind = (await _pve_existing_in_range()).get(str(vmid))
-    return kind or "ninguno"
+    drv = _driver_for_node(node_id)
+    return await drv.detect_kind(vmid, fallback)
 
-async def _pve_ensure_gone(kind: str, vmid: int) -> None:
-    """Detiene y destruye la VM hasta que desaparezca de PVE.
 
-    El `kind` del ledger NO es de fiar (gpu_mapping NULL tras remapeo manual
-    -> qemu tratada como lxc). Se detecta el kind real en PVE y, si el vmid
-    no existe, se sale temprano.
-    """
-    real = await _pve_detect_kind(vmid, kind)
-    if real == "ninguno":
-        return
-    kind = real
-    # detener (ignorar si ya no existe o está detenido)
+async def _pve_ensure_gone(kind: str, vmid: int, node_id: str = "pve-1") -> None:
+    """Detiene y destruye la VM hasta que desaparezca del backend.
+    W2.5: delega al driver que maneja la lógica de ensure_gone correctamente."""
+    drv = _driver_for_node(node_id)
     try:
-        await pve_post(f"/nodes/{PVE_NODE}/{kind}/{vmid}/status/stop", {})
-        for _ in range(10):
-            try:
-                st = await pve_get(f"/nodes/{PVE_NODE}/{kind}/{vmid}/status/current")
-            except HTTPException as e:
-                if _pve_missing(e):
-                    if not await _pve_vm_exists(vmid):
-                        return  # ya no existe
-                    kind = (await _pve_existing_in_range()).get(str(vmid), kind)
-                    break  # kind cambió: seguir al delete con el correcto
-                raise
-            if (st.get("data") or {}).get("status") == "stopped":
-                break
-            await asyncio.sleep(3)
-    except HTTPException as e:
-        if _pve_missing(e):
-            if not await _pve_vm_exists(vmid):
-                return  # no existe
-        elif "not running" not in str(e.detail).lower():
-            raise
-        # 'not running' = ya estaba detenida: NO retornar, continuar al delete
-        # (bug 07/10: el return temprano se saltaba el destroy y la VM quedaba
-        #  stopped en PVE con el ledger en 'deleted')
-    # destruir (reintentar una vez si sigue corriendo)
-    for attempt in range(2):
-        try:
-            await pve_delete(f"/nodes/{PVE_NODE}/{kind}/{vmid}")
-            break
-        except HTTPException as e:
-            if _pve_missing(e):
-                if not await _pve_vm_exists(vmid):
-                    return  # ya no existe
-                # 'does not exist' en el kind supuesto pero el vmid VIVE en el
-                # otro kind: reintentar con el kind real (bug 24/10)
-                real2 = (await _pve_existing_in_range()).get(str(vmid))
-                if real2 and real2 != kind:
-                    kind = real2
-                    continue
-                raise
-            if attempt == 0 and "running" in str(e.detail).lower():
-                await asyncio.sleep(3)
-                continue
-            raise
-    if not await _pve_gone(kind, vmid):
-        raise HTTPException(500, f"la VM {vmid} sigue existiendo en PVE tras el borrado")
+        await drv.ensure_gone(vmid, kind)
+    except drivers.DriverError as e:
+        raise HTTPException(e.status_code, e.detail)
 
-async def _next_vmid(kind: str = "lxc") -> int:
+async def _next_vmid(kind: str = "lxc", node_id: str = "pve-1") -> int:
     """Buscar siguiente vmid libre en 6100+ (kind: 'lxc' o 'qemu').
 
-    Libre = sin fila VIVA en el ledger y sin ese vmid en PVE. El pool es
-    rotativo y RECICLA vmids 'deleted' (a ~150 creates/día de caos el rango
-    6100-6299 se agotaba en meses). La reconciliación de arranque corre
-    ANTES de servir (destruye huérfanas 'deleted'/'deleting' vivas en PVE) y
-    solo toca vmids sin fila viva, así que el reciclado no puede destruir una
-    VM activa (bug histórico 01/10 23:36: reconciliar a ciegas un vmid
-    reutilizado destruyó VMs vivas).
-    Nota: se usa /config como chequeo de existencia porque
-    GET /nodes/{node}/{kind}/{vmid} (sin /config) SIEMPRE devuelve 200
-    con una lista de subdirs, incluso si la VM no existe.
+    F2-1/F2-2: El vmid es único por instancia de nubecita (no por nodo).
+    - used_set: vmids vivos en el ledger GLOBAL (todos los nodos)
+    - exists_map(strict=True) del nodo destino: vmids existentes en el backend
+
+    Si el driver falla, error (no adivinar).
+    W7.1: Para nodos federated, el vmid es local (no consulta backend remoto).
     """
+    # Estados terminales que liberan el vmid (failed se trata igual que deleted)
+    terminal_states = ','.join(f"'{s}'" for s in sorted(lifecycle.TERMINAL))
     with db() as c:
-        used = [r["ref_id"] for r in c.execute(
-            "SELECT ref_id FROM resources WHERE kind='vm' AND status != 'deleted'")]
-    for i in range(6100, 6100+200):
-        if str(i) in used:
-            continue
-        try:
-            await pve_get(f"/nodes/{PVE_NODE}/{kind}/{i}/config")
-            continue  # ya existe en PVE (de ese tipo)
-        except HTTPException:
-            pass
-        # si es para QEMU, también verificar que no hay LXC con ese vmid
-        if kind == "qemu":
-            try:
-                await pve_get(f"/nodes/{PVE_NODE}/lxc/{i}/config")
-                continue
-            except HTTPException:
-                pass
-        return i
-    raise HTTPException(500, "no hay vmid libre")
+        # F2-1: vmids vivos GLOBAL (todos los nodos)
+        used_set = {r["ref_id"] for r in c.execute(
+            f"SELECT ref_id FROM resources WHERE kind='vm' AND status NOT IN ({terminal_states})")}
 
-async def _wait_task(upid: str, timeout: int = 180) -> dict:
-    """Espera el UPID hasta terminarse y devuelve su estado.
+    drv = _driver_for_node(node_id)
 
-    GET /nodes/{node}/tasks/{upid}/status devuelve un dict con:
-      exitstatus: 'OK' | 'FAILED' | None (todavía corriendo)
-      message: detalles si falló
-    """
-    t0 = time.time()
-    last = {}
-    while time.time() - t0 < timeout:
-        up_enc = urllib.parse.quote(upid, safe=":")
-        try:
-            j = await pve_get(f"/nodes/{PVE_NODE}/tasks/{up_enc}/status")
-        except HTTPException as e:
-            # PVE NO deja consultar el status de un qmconfig worker por UPID
-            # ("unable to parse worker upid" → 400). NO es 404: el task existe
-            # y sigue corriendo. No romper el wait aquí: seguir el loop hasta
-            # el timeout (el timeout de qmconfig es ~30s en PVE).
-            last = {"note": f"task status no consultable: {e.detail}"}
-            await asyncio.sleep(1)
-            continue
-        d = j.get("data") or {}
-        if not isinstance(d, dict):
-            break
-        es = d.get("exitstatus")
-        if es == "OK":
-            return d
-        if es == "FAILED":
-            raise HTTPException(502, f"tarea PVE falló: {d.get('message', '')[:300]}")
-        await asyncio.sleep(2)
-    return last
+    # W7.1: nodos federated - el vmid es local, no hay backend que consultar
+    if getattr(drv, "kind", "") == "federated":
+        # Solo verificar contra el ledger local
+        for i in range(6100, 6300):
+            if str(i) not in used_set:
+                return i
+        raise HTTPException(500, "no hay vmid libre en el rango")
+
+    # F2-2: verificar también qué existe en el backend del nodo destino
+    try:
+        backend_exists = await drv.exists_map(strict=True)
+    except drivers.DriverError as e:
+        # Si el driver falla, error (no adivinar)
+        raise HTTPException(e.status_code, f"no se puede consultar el backend {node_id}: {e.detail}")
+
+    # El candidato no puede estar ni en el ledger global ni en el backend
+    all_used = used_set | set(backend_exists.keys())
+
+    try:
+        return await drv.next_free_id(kind=kind, base=6100, limit=200, used=all_used)
+    except drivers.DriverError as e:
+        raise HTTPException(e.status_code, e.detail)
 
 
-async def _wait_config(vmid: int, expected: dict, timeout: int = 90) -> dict:
-    """Espera que el config EFFECTIVO de la VM muestre los campos esperados.
+async def _wait_task(upid: str, timeout: int = 180, node_id: str = "pve-1") -> dict:
+    """Espera el UPID hasta terminarse y devuelve su estado. W2.5: usa driver."""
+    drv = _driver_for_node(node_id)
+    try:
+        return await drv.wait_task(upid, timeout)
+    except drivers.DriverError as e:
+        raise HTTPException(e.status_code, e.detail)
 
-    PVE no deja consultar el status de un task qmconfig por UPID (400
-    "unable to parse worker upid"), así que esperar por UPID en un POST
-    /config es inútil: el GET responde 400 siempre y el wait se rompe o
-    se duerme hasta el timeout. Lo robusto es leer la config real y
-    esperar a que los campos aplicados aparezcan (el qmconfig termina
-    en ~5-30s). expected: {campo: valor_o_prefixo_str}.
-    """
-    t0 = time.time()
-    while time.time() - t0 < timeout:
-        try:
-            resp = await pve_get(f"/nodes/{PVE_NODE}/qemu/{vmid}/config")
-        except HTTPException:
-            # la VM aún no existe/está visible (clone en curso) → seguir esperando
-            await asyncio.sleep(2)
-            continue
-        # la API devuelve {"data": {…campos…}} — los campos van bajo "data"
-        cfg = resp.get("data") if isinstance(resp, dict) else None
-        if not isinstance(cfg, dict):
-            await asyncio.sleep(2)
-            continue
-        ok = True
-        for k, v in expected.items():
-            actual = str(cfg.get(k, ""))
-            # matching flex: si el valor esperado es substring del real, ok.
-            # PVE devuelve net0 como "virtio=MAC,bridge=vmbr-cloud" (no
-            # "virtio,bridge=..."), y cores/memory como int→str.
-            if str(v) not in actual:
-                ok = False
-        if ok:
-            return cfg
-        await asyncio.sleep(2)
-    raise HTTPException(502, f"VM {vmid}: PVE no aplicó {expected} en {timeout}s (task qmconfig revertido o colgado)")
+
+async def _wait_config(vmid: int, expected: dict, timeout: int = 90, node_id: str = "pve-1") -> dict:
+    """Espera que el config de la VM muestre los campos esperados. W2.5: usa driver."""
+    drv = _driver_for_node(node_id)
+    try:
+        return await drv.wait_config(vmid, expected, timeout)
+    except drivers.DriverError as e:
+        raise HTTPException(e.status_code, e.detail)
 
 
 
@@ -2569,78 +4192,52 @@ fi
     )
 
 async def _create_qemu_gpu_vm(vmid: int, client: dict, body: VMCreate,
-                             name: str, ip: str, mapping_id: str) -> str:
-    """Crea una QEMU con GPU passthrough (mapping) + cloud-init.
+                             name: str, ip: str, mapping_id: str, node_id: str = "pve-1") -> str:
+    """Crea una QEMU con GPU passthrough (mapping) + cloud-init. W2.5: usa driver."""
+    drv = _driver_for_node(node_id)
 
-    Orden crítico: aplicar TODA la config con la VM detenida (PVE no aplica
-    cores/memory/net0 en caliente, los apila en [PENDING]). Por eso:
-      1) clone linked (VM queda detenida)
-      2) POST /config con GPU, cores, ram, net0, sshkeys, cloud-init
-      3) start
-    """
     # 1) clone linked del template QEMU base (queda detenida)
-    # full="1": linked NO funciona desde un template con disco full propio
-    # (PVE: "Linked clone feature is not supported"). Full de 8GB toma ~1 min.
-    clone = await pve_post(f"/nodes/{PVE_NODE}/qemu/{GPU_TEMPLATE_VID}/clone", {
-        "newid": str(vmid), "full": "1", "target": PVE_NODE,
-        "name": name[:15],
-    })
-    if isinstance(clone, dict) and clone.get("data"):
-        await _wait_task(clone["data"])
+    try:
+        clone = await drv.clone_qemu(GPU_TEMPLATE_VID, vmid, name)
+        if isinstance(clone, dict) and clone.get("data"):
+            await drv.wait_task(clone["data"])
+    except drivers.DriverError as e:
+        raise HTTPException(e.status_code, e.detail)
+
     # asegurar que está detenida antes de configurar
     try:
-        st = await pve_get(f"/nodes/{PVE_NODE}/qemu/{vmid}/status/current")
-        if (st.get("data") or {}).get("status") == "running":
-            stopr = await pve_post(f"/nodes/{PVE_NODE}/qemu/{vmid}/status/stop", {})
-            if isinstance(stopr, dict) and stopr.get("data"):
-                await _wait_task(stopr["data"])
-    except HTTPException:
-        pass  # ya no existe
+        st = await drv.status(vmid, "qemu")
+        if st.get("status") == "running":
+            await drv.stop(vmid, "qemu")
+    except drivers.DriverError:
+        pass
 
-    # 1b) redimensionar el disco al tamaño pedido. El clone full trae el
-    #     tamaño del template (8G); sin esto la VM queda con 8G aunque el
-    #     cliente pida más (bug real 02/10: test2 pidió 25G y salió 8G).
-    #     El resize de qcow2 es extender (no copia datos): rápido. PVE NO
-    #     achica ("shrinking disks is not supported"); <8G se rechaza ya
-    #     en create_vm (400).
+    # 1b) redimensionar el disco
     if body.disk_gb > 8:
         want_mb = int(body.disk_gb) * 1024
         got_mb = -1
         for attempt in (1, 2):
-            rs = await pve_put(f"/nodes/{PVE_NODE}/qemu/{vmid}/resize",
-                               {"size": f"{int(body.disk_gb)}G", "disk": "scsi0"})
-            if isinstance(rs, dict) and rs.get("data"):
-                await _wait_task(rs["data"], timeout=300)
-            # verificar el tamaño RESULTANTE: un resize sobre disco saturado
-            # puede fallar con timeout ("qemu-img resize ... got timeout") y
-            # el wait termina igualmente → sin esto la VM queda running con
-            # drift (bug real 03/10: 6149 pidió 21G y quedó 8.2G).
-            cfg = (await pve_get(f"/nodes/{PVE_NODE}/qemu/{vmid}/config")).get("data") or {}
-            # PVE reporta size en la unidad que usó: 8396M, 40G, 1T —
-            # buscar solo "M" fallaba para ≥10G (got_mb=-1 → rollback
-            # falso y VM deleted aunque el resize SÍ había aplicado;
-            # bug real 03/10: VM GPU de 40G autodestruida).
+            try:
+                rs = await drv.resize_disk(vmid, "scsi0", body.disk_gb)
+                if isinstance(rs, dict) and rs.get("data"):
+                    await drv.wait_task(rs["data"], timeout=300)
+            except drivers.DriverError:
+                pass
+            cfg = await drv.get_config(vmid, "qemu")
             m = re.search(r"size=(\d+)([MGTP]?)", cfg.get("scsi0") or "")
             got_mb = int(m.group(1)) * {"": 1, "M": 1, "G": 1024, "T": 1024 * 1024, "P": 1024 ** 3}.get(m.group(2), 1) if m else -1
             if got_mb >= want_mb * 0.98:
                 break
             if attempt == 1:
-                await asyncio.sleep(5)  # dar respiro al disco tras el clone full
+                await asyncio.sleep(5)
         if got_mb < want_mb * 0.98:
             raise HTTPException(500, f"resize a {want_mb}M falló: el disco quedó {got_mb}M")
 
-    # 2) update config (VM detenida → se aplica completo, sin [PENDING]).
-    #    IMPORTANTE (bug real 01/10): PVE NO aplica net0+ipconfig0 si el mismo
-    #    POST incluye hostpci0 (el task falla parcial: aplica hostpci/cores pero
-    #    deja el net0 del template → la VM bootea en vmbr0 con dhcp y SIN GPU
-    #    usable). Por eso se hace en 2 pasos: 2a) red, 2b) GPU.
+    # 2) update config
     ipcfg = f"ip={ip.split('/')[0]}/24,gw={CLOUD_GW}"
 
-    # 2a) red (solo net0/ipconfig0: SÍ aplica)
+    # 2a) red
     net_data = {
-        # SIN firewall=1: el PVE firewall en la NIC mete el tráfico del VM en un
-        # network namespace propio y el MASQUERADE del host deja de aplicarse
-        # → el VM queda sin internet. Las claves SSH van al cloud-init.
         "net0": f"virtio,bridge={BRIDGE}",
         "ipconfig0": ipcfg,
         "ciuser": "root", "onboot": "0",
@@ -2658,89 +4255,76 @@ async def _create_qemu_gpu_vm(vmid: int, client: dict, body: VMCreate,
         keys.append(sp)
     if keys:
         net_data["sshkeys"] = urllib.parse.quote("\n".join(keys), safe="")
-    cfg = await pve_post(f"/nodes/{PVE_NODE}/qemu/{vmid}/config", net_data)
-    # NO usar _wait_task aquí: PVE no deja consultar el status de un task
-    # qmconfig por UPID (400). Esperar el config efectivo vía _wait_config.
-    await _wait_config(vmid, {"net0": f"bridge={BRIDGE}", "ipconfig0": ipcfg})
+    try:
+        await drv.configure_qemu(vmid, net_data)
+        await drv.wait_config(vmid, {"net0": f"bridge={BRIDGE}", "ipconfig0": ipcfg})
+    except drivers.DriverError as e:
+        raise HTTPException(e.status_code, e.detail)
 
-    # 2b) GPU + sizing (sin net0: PVE aplica todo).
-    #    SIN ide2: el template 9000 YA trae el disco cloudinit (vm-<vmid>-
-    #    cloudinit.qcow2 en INTELSSD0) y re-crear ese path aborta el task
-    #    ("already exists"), revirtiendo también cores/memory/hostpci0.
+    # 2b) GPU + sizing
     gpu_data = {
         "hostpci0": f"mapping={mapping_id},rombar=0",
         "cores": str(body.cpu), "memory": str(body.ram_gb * 1024), "cpu": "host",
     }
-    await pve_post(f"/nodes/{PVE_NODE}/qemu/{vmid}/config", gpu_data)
-    await _wait_config(vmid, {"hostpci0": f"mapping={mapping_id}",
-                              "cores": str(body.cpu),
-                              "memory": str(body.ram_gb * 1024)})
-
-    # 3a) user-data cloud-init con driver NVIDIA (VM detenida; cloud-init
-    #     corre en el primer boot e reinicia). ANTES del start: PVE no
-    #     aplica cloud-init en caliente.
     try:
-        await pve_post(f"/nodes/{PVE_NODE}/qemu/{vmid}/config",
-                       {"cloudinit": _gpu_cloudinit_user_data()})
-    except HTTPException:
-        pass  # defensivo: sin user-data sigue el flujo, sin driver
+        await drv.configure_qemu(vmid, gpu_data)
+        await drv.wait_config(vmid, {"hostpci0": f"mapping={mapping_id}",
+                                      "cores": str(body.cpu),
+                                      "memory": str(body.ram_gb * 1024)})
+    except drivers.DriverError as e:
+        raise HTTPException(e.status_code, e.detail)
+
+    # 3a) user-data cloud-init
+    try:
+        await drv.configure_qemu(vmid, {"cloudinit": _gpu_cloudinit_user_data()})
+    except drivers.DriverError:
+        pass
 
     # 3) arrancar
     try:
-        start = await pve_post(f"/nodes/{PVE_NODE}/qemu/{vmid}/status/start", {})
-        if isinstance(start, dict) and start.get("data"):
-            await _wait_task(start["data"], timeout=300)
-    except HTTPException:
+        await drv.start(vmid, "qemu")
+    except drivers.DriverError:
         pass
 
-    # 3b) verificación defensiva: comprobar que la VM está en la red esperada
-    # (ipconfig0). Si arrancó con el net0 del template (qmset quedó [PENDING]),
-    # el guest aún usa dhcp/vmbr0; se detecta por su IP real vía guest-agent.
+    # 3b) verificación defensiva: comprobar la IP via guest-agent
     try:
         exp_ip = ip.split("/")[0]
         ok = False
         for _ in range(12):
             try:
-                netr = await pve_get(f"/nodes/{PVE_NODE}/qemu/{vmid}/agent/network-get-interfaces")
-                ifaces = netr.get("data") or []
-                if isinstance(ifaces, dict):
-                    ifaces = ifaces.get("interfaces", [])
+                ifaces = await drv.get_agent_interfaces(vmid)
                 for i in ifaces:
                     if i.get("name") == "eth0":
                         addrs = [a.get("address") for a in i.get("ipv4-addresses", [])]
                         if exp_ip in addrs:
                             ok = True
                         break
-            except HTTPException:
+            except drivers.DriverError:
                 pass
             if ok:
                 break
             await asyncio.sleep(5)
         if not ok:
-            # No forzar restart: la VM GPU tiene 'reboot: true' en cloud-init y
-            # puede estar reiniciando mientras instala el driver; un restart
-            # ahi cortaria la instalacion a medias. Se espera a que el PVE
-            # vuelva a reportar running (~5 min) y se sigue con el flujo normal.
             for _ in range(36):
                 await asyncio.sleep(5)
                 try:
-                    st = (await pve_get(f"/nodes/{PVE_NODE}/qemu/{vmid}/status/current")).get("data") or {}
+                    st = await drv.status(vmid, "qemu")
                     if st.get("status") == "running":
                         break
-                except HTTPException:
+                except drivers.DriverError:
                     pass
     except Exception:
-        pass  # defensivo: si no se puede verificar, seguir (el arranque ya corrió)
+        pass
 
     observed = "starting"
     for _ in range(36):
         await asyncio.sleep(5)
         try:
-            st = await pve_get(f"/nodes/{PVE_NODE}/qemu/{vmid}/status/current")
-            observed = (st.get("data") or {}).get("status", observed)
+            st = await drv.status(vmid, "qemu")
+            observed = st.get("status", observed)
             if observed == "running":
                 break
-        except HTTPException:
+        except drivers.DriverError:
             pass
     return observed
 
@@ -2795,51 +4379,140 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
     if _user_credits(client["id"]) < est:
         raise HTTPException(402, f"créditos insuficientes para crear una VM que cuesta "
                                   f"~{est:.2f} cr/h (saldo {_user_credits(client['id']):.2f}). Pedí un top-up al admin.")
-    # Multi-nodo (S1): el scheduler elige el backend; hoy siempre pve-1.
-    node = await _pick_node(need_gpu=is_gpu)
-    _capacity_check(node, body.cpu, body.ram_gb * 1024, body.disk_gb)
+    # El scheduler elige el mejor nodo (el usuario solo pide recursos).
+    # W6: interruptible permite ir a nodos class=shared
+    node = await _pick_node(body.cpu, body.ram_gb * 1024, body.disk_gb,
+                            need_gpu=is_gpu, gpu_model=body.gpu_model or "",
+                            interruptible=body.interruptible)
     vmid = host_id = name = ip = None
 
     # GPU: reservar AHORA (síncrono) para que el 409 se vea de inmediato.
     # Si no queda GPU libre, NO se inserta fila ni se consume vmid.
+    # W4.2: usar el nodo elegido por el scheduler (node["id"]).
     mapping_id = None
     gpu_model = None
     if is_gpu:
         try:
-            claimed = await _claim_free_gpu(body.gpu_model or "")
+            claimed = await _claim_free_gpu(body.gpu_model or "", node_id=node["id"])
             mapping_id = claimed["mapping_id"]
             gpu_model = claimed["gpu"].get("model") or body.gpu_model or None
         except HTTPException:
             raise  # 409: no queda GPU; sin fila fantasma
 
-    # Fila en provisioning (visible al instante en el front). La reserva del
-    # vmid es ATOMICA: INSERT ... WHERE NOT EXISTS de fila viva con ese ref_id.
-    # Dos POST concurrentes que eligieron el mismo vmid (carrera real 28/11:
-    # ambos respondian 200 con el mismo vmid) -> el segundo no inserta y
-    # re-intenta con otro vmid.
+    # A-4/A-5: Fila en provisioning con CHECK Y RESERVA ATÓMICOS.
+    # BEGIN IMMEDIATE + check de cuota + INSERT en la MISMA transacción.
+    # Dos POST concurrentes del mismo cliente: el segundo ve la fila del
+    # primero y falla si excede max_vms (antes: check-then-act racey).
     for _attempt in range(3):
-        vmid = await _next_vmid(kind="qemu" if is_gpu else "lxc")
+        vmid = await _next_vmid(kind="qemu" if is_gpu else "lxc", node_id=node["id"])
         name = _sanitename(body.name, f"vm-{client['id']}-{vmid}")
         ip = f"{VM_NET_PREFIX}.{vmid - VM_ID_BASE + 2}/24"
         host_id = _gen_host_id()
+        inserted = False
+        quota_error = None
         with db() as c:
-            cur = c.execute(
-                "INSERT INTO resources (client_id, kind, ref_id, name, cpu, ram_mb, disk_gb, status, host_id, gpu_mapping, gpu_model, node_id) "
-                "SELECT ?,?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS ("
-                "  SELECT 1 FROM resources WHERE kind='vm' AND ref_id=? AND status != 'deleted')",
-                (client["id"], "vm", str(vmid), name, body.cpu, body.ram_gb*1024, body.disk_gb,
-                 "provisioning", host_id, mapping_id, gpu_model, node["id"], str(vmid)))
-        if cur.rowcount:
+            # A-4: BEGIN IMMEDIATE toma el lock de escritura ANTES de leer
+            c.execute("BEGIN IMMEDIATE")
+            # Contar VMs vivas DENTRO de la transacción
+            usage_row = c.execute(
+                "SELECT COUNT(*) n, COALESCE(SUM(cpu),0) cpu, COALESCE(SUM(ram_mb),0) ram, COALESCE(SUM(disk_gb),0) disk "
+                "FROM resources WHERE client_id=? AND kind='vm' AND status IN ('running','provisioning')",
+                (client["id"],)).fetchone()
+            vm_count = usage_row["n"]
+            vm_cpu = usage_row["cpu"]
+            vm_ram = usage_row["ram"]
+            vm_disk = usage_row["disk"]
+            # A-4: check atómico de cuota
+            if vm_count + 1 > client["max_vms"]:
+                quota_error = f"max_vms alcanzado ({client['max_vms']})"
+            elif vm_cpu + body.cpu > client["cpu_quota"]:
+                quota_error = f"cpu_quota superado: {vm_cpu}+{body.cpu}>{client['cpu_quota']}"
+            elif vm_ram + body.ram_gb*1024 > client["ram_quota_mb"]:
+                quota_error = f"ram_quota superado: {vm_ram}+{body.ram_gb*1024}>{client['ram_quota_mb']} MB"
+            elif vm_disk + body.disk_gb > client["disk_quota_gb"]:
+                quota_error = f"disk_quota superado: {vm_disk}+{body.disk_gb}>{client['disk_quota_gb']}"
+            if quota_error:
+                c.execute("ROLLBACK")
+            else:
+                # A-5/W4.2: check de crédito atómico (saldo debe cubrir TODAS las VMs vivas + nueva)
+                # Estados para cuota: LIVE_FOR_QUOTA ∪ BILLABLE = running, provisioning
+                live_states = ','.join(f"'{s}'" for s in sorted(lifecycle.LIVE_FOR_QUOTA | lifecycle.BILLABLE))
+                credit_row = c.execute("SELECT credits FROM users WHERE username=?", (client["id"],)).fetchone()
+                user_credits = credit_row["credits"] if credit_row else 0.0
+                # Calcular costo de TODAS las VMs vivas del cliente
+                live_vms = c.execute(f"""SELECT cpu, ram_mb, disk_gb, gpu_mapping, gpu_model
+                    FROM resources WHERE client_id=? AND kind='vm' AND status IN ({live_states})""",
+                    (client["id"],)).fetchall()
+                existing_cost = sum(
+                    vm_hourly_cost(v["cpu"], v["ram_mb"], v["disk_gb"],
+                                   1 if v["gpu_mapping"] else 0,
+                                   v["gpu_model"] if v["gpu_model"] else "")
+                    for v in live_vms
+                )
+                new_vm_cost = vm_hourly_cost(body.cpu, body.ram_gb*1024, body.disk_gb,
+                                             1 if is_gpu else 0, body.gpu_model or "")
+                total_cost = existing_cost + new_vm_cost
+                if user_credits < total_cost:
+                    quota_error = f"créditos insuficientes ({user_credits:.2f} < {total_cost:.2f} cr/h necesarios para todas tus VMs)"
+                    c.execute("ROLLBACK")
+                else:
+                    # A-4: INSERT atómico (también verifica vmid único)
+                    # W6: incluye columna interruptible
+                    cur = c.execute(
+                        "INSERT INTO resources (client_id, kind, ref_id, name, cpu, ram_mb, disk_gb, status, host_id, gpu_mapping, gpu_model, node_id, interruptible) "
+                        "SELECT ?,?,?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS ("
+                        "  SELECT 1 FROM resources WHERE kind='vm' AND ref_id=? AND status NOT IN ('deleted','failed'))",
+                        (client["id"], "vm", str(vmid), name, body.cpu, body.ram_gb*1024, body.disk_gb,
+                         "provisioning", host_id, mapping_id, gpu_model, node["id"],
+                         1 if body.interruptible else 0, str(vmid)))
+                    if cur.rowcount:
+                        # FIX red team 30/11: al reciclar un vmid quedaba la fila vieja de
+                        # credit_billing (last_billed_at atrasado) y la primera factura del
+                        # nino cobraba el catch-up piso (now-2h) retroactivo de mas.
+                        c.execute("DELETE FROM credit_billing WHERE ref_key=?", (f"vm:{vmid}",))
+                        # W3: enqueue del job en la MISMA transacción que el INSERT.
+                        # Si una falla, no queda ninguna de las dos.
+                        jobqueue.enqueue(
+                            c,
+                            kind="provision_vm",
+                            resource_ref=str(vmid),
+                            client_id=client["id"],
+                            node_id=node["id"],
+                            payload={
+                                "vmid": vmid,
+                                "name": name,
+                                "ip": ip,
+                                "host_id": host_id,
+                                "is_gpu": is_gpu,
+                                "mapping_id": mapping_id,
+                                "cpu": body.cpu,
+                                "ram_gb": body.ram_gb,
+                                "disk_gb": body.disk_gb,
+                                "image": body.image,
+                                "gpu_model": body.gpu_model or "",
+                            }
+                        )
+                        inserted = True
+        if quota_error:
+            # Liberar GPU si la reservamos
+            if mapping_id:
+                # W4.2: usar el nodo elegido por el scheduler
+                await _release_gpu(mapping_id, node_id=node["id"])
+            # W4.2: 402 para créditos insuficientes, 403 para cuota excedida
+            is_credit_error = "créditos" in quota_error
+            raise HTTPException(402 if is_credit_error else 403, quota_error)
+        if inserted:
             break
         if mapping_id:
-            await _release_gpu(mapping_id)
+            # W4.2: usar el nodo elegido por el scheduler
+            await _release_gpu(mapping_id, node_id=node["id"])
             mapping_id = None
             gpu_model = None
         await asyncio.sleep(0.3)
     else:
         raise HTTPException(409, "no se pudo reservar un vmid libre (concurrencia alta)")
-    # El trabajo real corre en background (no bloquea al cliente)
-    asyncio.create_task(_provision_vm_bg(client["id"], vmid, name, ip, host_id, is_gpu, mapping_id, body))
+    # W3: despertar al worker en lugar de asyncio.create_task
+    _wake_provision_worker()
     return {"name": name, "cpu": body.cpu, "ram_gb": body.ram_gb,
             "disk_gb": body.disk_gb, "ip": ip.split("/")[0], "status": "provisioning",
             "host_id": host_id, "ssh_url": None, "gpu": is_gpu,
@@ -2847,15 +4520,27 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
 
 
 async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
-                           host_id: str, is_gpu: bool, mapping_id: str, body: VMCreate):
+                           host_id: str, is_gpu: bool, mapping_id: str, body: VMCreate,
+                           node: dict = None, can_commit: callable = None):
     """Trabajo real de la creación (background). Actualiza status en el ledger:
-    'provisioning' → 'running' | 'failed'."""
+    'provisioning' → 'running' | 'failed'. W2.5: recibe el nodo.
+
+    H1: can_commit es un callback opcional que verifica si el caller aún tiene
+    permiso para escribir (por ej. si aún tiene el lease). Si can_commit()
+    devuelve False, NO se escribe el estado final.
+    """
     import logging
     log = logging.getLogger("cloudapi.provision")
     # re-leer ssh_key del usuario (podría cambiar entre el POST y el bg task)
     with db() as c:
         row = c.execute("SELECT ssh_key FROM users WHERE username=?", (client_id,)).fetchone()
     client = {"id": client_id, "ssh_key": row[0] if row else None}
+    # W2.5: si no se pasó node, leer del ledger
+    if node is None:
+        with db() as c:
+            res_row = c.execute("SELECT node_id FROM resources WHERE kind='vm' AND ref_id=?", (str(vmid),)).fetchone()
+        node_id = res_row["node_id"] if res_row else "pve-1"
+        node = {"id": node_id}
     ssh_url = None
     ok = False
     try:
@@ -2871,76 +4556,234 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
             except HTTPException:
                 pass
         else:
-            data = {
-                "ostemplate": body.image, "vmid": vmid, "hostname": name[:15],
-                "cores": body.cpu, "memory": body.ram_gb * 1024, "swap": 512,
-                "rootfs": f"local-lvm:{body.disk_gb}",
-                "net0": f"name=eth0,bridge={BRIDGE},ip={ip},gw={CLOUD_GW}",
-                "unprivileged": "1", "onboot": "1",
-            }
-            await pve_post(f"/nodes/{PVE_NODE}/lxc", data)
-            try:
-                await pve_post(f"/nodes/{PVE_NODE}/lxc/{vmid}/status/start", {})
-            except HTTPException:
-                pass
-            observed = "running"
-            for _ in range(18):
-                await asyncio.sleep(5)
+            # W5.1: dispatch por capacidad del driver
+            drv = _driver_for_node(node["id"])
+
+            if getattr(drv, "kind", "") == "federated":
+                # W7.1: provisioning en nodo federado — crea delegación al par
+                keys = [k for k in (client.get("ssh_key") or "").splitlines() if k.strip()]
+                # Generar delegation_id único
+                delegation_id = f"del_{secrets.token_hex(12)}"
+                # El user_ref es opaco (el provider no ve el username real)
+                user_ref = federation.user_ref_for(client_id)
+
+                spec = {
+                    "vmid": vmid,
+                    "delegation_id": delegation_id,
+                    "cpu": body.cpu,
+                    "ram_mb": body.ram_gb * 1024,
+                    "disk_gb": body.disk_gb,
+                    "ssh_keys": keys,
+                    "user_ref": user_ref,
+                }
+
+                # Registrar la delegación localmente ANTES de llamar al par
+                peer_id = drv.peer_id
+                with db() as c:
+                    c.execute(
+                        """INSERT INTO fed_delegations
+                           (delegation_id, peer_id, user_ref, cpu, ram_mb, disk_gb, status, local_vmid)
+                           VALUES (?, ?, ?, ?, ?, ?, 'provisioning', ?)""",
+                        (delegation_id, peer_id, user_ref, body.cpu, body.ram_gb * 1024,
+                         body.disk_gb, str(vmid))
+                    )
+
                 try:
-                    st = await pve_get(f"/nodes/{PVE_NODE}/lxc/{vmid}/status/current")
-                    cur = st.get("data", {}) or {}
-                    if cur.get("status") == "running":
-                        break
-                    observed = cur.get("status", observed)
+                    result = await drv.create_vm(spec)
+                    # El par responde con status (provisioning o running) y ssh_reach
+                    remote_status = result.get("status", "provisioning")
+                    ssh_reach = result.get("ssh_reach", {})
+
+                    # Si el par ya confirmó running, actualizar
+                    if remote_status == "running":
+                        observed = "running"
+                        with db() as c:
+                            c.execute(
+                                """UPDATE fed_delegations SET status='running', ssh_reach_json=?,
+                                   updated_at=datetime('now') WHERE delegation_id=?""",
+                                (json.dumps(ssh_reach), delegation_id)
+                            )
+                    else:
+                        # El par está provisionando: hacer polling hasta running o failed
+                        observed = "provisioning"
+                        for _ in range(60):  # ~5 minutos de polling
+                            await asyncio.sleep(5)
+                            try:
+                                status_resp = await drv.status(vmid, "")
+                                remote_status = status_resp.get("status", "provisioning")
+                                if remote_status == "running":
+                                    observed = "running"
+                                    ssh_reach = status_resp.get("ssh_reach", {})
+                                    with db() as c:
+                                        c.execute(
+                                            """UPDATE fed_delegations SET status='running', ssh_reach_json=?,
+                                               updated_at=datetime('now') WHERE delegation_id=?""",
+                                            (json.dumps(ssh_reach), delegation_id)
+                                        )
+                                    break
+                                elif remote_status == "failed":
+                                    observed = "failed"
+                                    with db() as c:
+                                        c.execute(
+                                            "UPDATE fed_delegations SET status='failed' WHERE delegation_id=?",
+                                            (delegation_id,)
+                                        )
+                                    break
+                            except drivers.DriverError:
+                                pass  # Seguir intentando
+                        else:
+                            # Timeout
+                            observed = "failed"
+                            with db() as c:
+                                c.execute(
+                                    "UPDATE fed_delegations SET status='failed' WHERE delegation_id=?",
+                                    (delegation_id,)
+                                )
+
+                except drivers.DriverError as e:
+                    # El par rechazó o falló
+                    with db() as c:
+                        c.execute(
+                            "UPDATE fed_delegations SET status='failed' WHERE delegation_id=?",
+                            (delegation_id,)
+                        )
+                    raise HTTPException(e.status_code, e.detail)
+
+            elif getattr(drv, "kind", "") == "agent":
+                # W5.1: provisioning para nodos agent — usa create_vm del driver
+                # W5.2: el runtime lee ssh_keys (lista): clave del cliente + clave de salto
+                # del gateway SSH (sin la de salto, gwssh no puede entrar a la VM).
+                keys = [k for k in (client.get("ssh_key") or "").splitlines() if k.strip()]
+                try:
+                    await _sshgw_local_setup(vmid, host_id)
+                    jp = f"/opt/sshgw/vm{vmid}.key.pub"
+                    if os.path.exists(jp):
+                        keys.append(open(jp).read().strip())
+                except Exception as e:  # noqa: BLE001
+                    log.warning(f"sshgw local setup vm {vmid} (agent): {e}")
+                spec = {
+                    "vmid": vmid,
+                    "name": name,
+                    "cpu": body.cpu,
+                    "ram_mb": body.ram_gb * 1024,
+                    "disk_gb": body.disk_gb,
+                    "ssh_keys": keys,
+                    "image": body.image,
+                    "ip": ip,
+                }
+                try:
+                    result = await drv.create_vm(spec)
+                    observed = result.get("status", "running")
+                except drivers.DriverError as e:
+                    raise HTTPException(e.status_code, e.detail)
+            else:
+                # W2.5: path Proxmox — usa create_lxc (byte-idéntico al código pre-W5.1)
+                data = {
+                    "ostemplate": body.image, "vmid": vmid, "hostname": name[:15],
+                    "cores": body.cpu, "memory": body.ram_gb * 1024, "swap": 512,
+                    "rootfs": f"local-lvm:{body.disk_gb}",
+                    "net0": f"name=eth0,bridge={BRIDGE},ip={ip},gw={CLOUD_GW}",
+                    "unprivileged": "1", "onboot": "1",
+                }
+                try:
+                    await drv.create_lxc(data)
+                except drivers.DriverError as e:
+                    raise HTTPException(e.status_code, e.detail)
+                try:
+                    await drv.start(vmid, "lxc")
+                except drivers.DriverError:
+                    pass
+                observed = "running"
+                for _ in range(18):
+                    await asyncio.sleep(5)
+                    try:
+                        st = await drv.status(vmid, "lxc")
+                        cur = st or {}
+                        if cur.get("status") == "running":
+                            break
+                        observed = cur.get("status", observed)
+                    except drivers.DriverError:
+                        pass
+                if client["ssh_key"]:
+                    try:
+                        await inject_ssh(vmid, client["ssh_key"])
+                    except HTTPException:
+                        pass
+                # tmpfs: systemd monta /dev/shm (50%), /run (20%), /run/user/0 (10%)
+                # leyendo /proc/meminfo ANTES de que lxcfs sirva el valor del
+                # container → salen sized contra la RAM del HOST (63G en una VM
+                # de 2GB). Es solo techo visual (el cgroup memory.max corta la
+                # RAM al limite asignado) pero queda feo y confunde. Se inyecta
+                # tmpfs-limits.service (remonta /dev/shm a 50% de la RAM del
+                # container en cada boot) via el worker del host, igual que la
+                # key SSH (requiere el container corriendo). /run y /run/lock
+                # los monta PVE desde el host y no se pueden remontar desde el
+                # LXC unprivileged (write-protected).
+                try:
+                    await inject_tmpfs_service(vmid)
+                except HTTPException:
+                    pass  # defensivo: sin esto solo /dev/shm queda host-sized
+                try:
+                    await sshgw_up(vmid, host_id, extra_keys=client["ssh_key"] or "")
+                    cf_set_ssh_host(host_id, sshgw_port(vmid))
+                    ssh_url = f"ssh {host_id}@{SSH_DOMAIN}"
                 except HTTPException:
                     pass
-            if client["ssh_key"]:
-                try:
-                    await inject_ssh(vmid, client["ssh_key"])
-                except HTTPException:
-                    pass
-            # tmpfs: systemd monta /dev/shm (50%), /run (20%), /run/user/0 (10%)
-            # leyendo /proc/meminfo ANTES de que lxcfs sirva el valor del
-            # container → salen sized contra la RAM del HOST (63G en una VM
-            # de 2GB). Es solo techo visual (el cgroup memory.max corta la
-            # RAM al limite asignado) pero queda feo y confunde. Se inyecta
-            # tmpfs-limits.service (remonta /dev/shm a 50% de la RAM del
-            # container en cada boot) via el worker del host, igual que la
-            # key SSH (requiere el container corriendo). /run y /run/lock
-            # los monta PVE desde el host y no se pueden remontar desde el
-            # LXC unprivileged (write-protected).
-            try:
-                await inject_tmpfs_service(vmid)
-            except HTTPException:
-                pass  # defensivo: sin esto solo /dev/shm queda host-sized
-            try:
-                await sshgw_up(vmid, host_id, extra_keys=client["ssh_key"] or "")
-                cf_set_ssh_host(host_id, sshgw_port(vmid))
-                ssh_url = f"ssh {host_id}@{SSH_DOMAIN}"
-            except HTTPException:
-                pass
         ok = (observed == "running")
-        final_status = "running" if ok else (observed or "failed")
-    except (HTTPException, httpx.HTTPError, Exception) as e:
+        if not ok:
+            # F-3: mismo rollback que una excepción (stop+delete en PVE, release
+            # de GPU, sshgw_down). Antes la VM y el mapping PCI quedaban vivos.
+            raise HTTPException(500, f"VM {vmid} no llegó a running (observado: {observed!r})")
+        final_status = "running"
+    except (HTTPException, httpx.HTTPError, drivers.DriverError, Exception) as e:
         # catch-all: cualquier excepción (httpx.ConnectError del worker caído,
         # etc.) debe cerrar el ciclo — si no, la fila queda 'provisioning'
         # para siempre (bug 07/10: worker cloud-inject muerto tras reboot PVE)
         detail = getattr(e, "detail", None) or f"{type(e).__name__}: {e}"
         log.error(f"provision vm {vmid} falló: {detail}")
+        # W2.5: rollback usando driver
         try:
-            await pve_post(f"/nodes/{PVE_NODE}/{'qemu' if is_gpu else 'lxc'}/{vmid}/status/stop", {})
-        except HTTPException:
+            drv = _driver_for_node(node["id"])
+            await drv.stop(vmid, "qemu" if is_gpu else "lxc")
+        except (drivers.DriverError, Exception):
             pass
         try:
-            await pve_delete(f"/nodes/{PVE_NODE}/{'qemu' if is_gpu else 'lxc'}/{vmid}")
-        except HTTPException:
+            drv = _driver_for_node(node["id"])
+            await drv.destroy(vmid, "qemu" if is_gpu else "lxc")
+        except (drivers.DriverError, Exception):
             pass
         if is_gpu and mapping_id:
-            await _release_gpu(mapping_id)
+            # W4.2: usar el node_id del recurso
+            await _release_gpu(mapping_id, node_id=node["id"])
+        # A-18: revertir sshgw_up y limpiar la clave si se creó
+        try:
+            sshgw_down(vmid, host_id)
+        except Exception:
+            pass
         final_status = "failed"
+
+    # H1: Verificar que aún podemos escribir (fence) antes de la escritura final
+    if can_commit is not None and not can_commit():
+        log.warning(f"H1 fence: no se escribe estado final de VM {vmid} (perdimos el lease)")
+        # NO escribimos nada - otro owner tomará el job
+        return {"vmid": vmid, "status": "aborted", "ssh_url": None}
+
     with db() as c:
-        cur = c.execute("SELECT status FROM resources WHERE client_id=? AND kind='vm' AND ref_id=?",
+        if can_commit is not None:
+            # W3.2: fence dentro de la transaccion de escritura. BEGIN IMMEDIATE
+            # toma el lock de escritura antes de leer el lease: un takeover no
+            # puede colarse entre el chequeo y el UPDATE.
+            c.execute("BEGIN IMMEDIATE") if not c.in_transaction else None
+            if not can_commit(c):
+                log.warning(f"H1 fence (en transaccion): VM {vmid} no se escribe, lease perdido")
+                return {"vmid": vmid, "status": "aborted", "ssh_url": None}
+        # sync 02/12 (vmids reciclados): hay N filas 'deleted'/'failed' viejas del mismo ref_id;
+        # la de ESTE provisioning es la MAS NUEVA. Sin filtro de status (perderia el 'deleted'
+        # concurrente). Todas las transiciones de abajo van por rowid.
+        cur = c.execute("SELECT rowid AS rid, status FROM resources WHERE client_id=? AND kind='vm' AND ref_id=?"
+                        " ORDER BY rowid DESC LIMIT 1",
                         (client_id, str(vmid))).fetchone()
+        rid = cur["rid"] if cur else -1
         if cur and cur["status"] == "deleting":
             # DELETE llegó en pleno provisioning: el bg task (dueño del ciclo)
             # destruye en PVE y libera recursos — sin carrera con delete_vm.
@@ -2953,11 +4796,15 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
             except Exception as e:
                 gone_ok = False
                 log.error(f"cleanup deleting vm {vmid} en PVE falló: {getattr(e, 'detail', e)}")
-            c.execute("UPDATE resources SET status=?, gpu_mapping=NULL WHERE client_id=? AND kind='vm' AND ref_id=?",
-                      ("deleted" if gone_ok else "deleting", client_id, str(vmid)))
+            if gone_ok:
+                lifecycle.transition(c, client_id=client_id, kind="vm", ref_id=str(vmid),
+                                     event="delete_complete", expected="deleting", rowid=rid,
+                                     extra_set={"gpu_mapping": None})
+            # Si no gone_ok, la fila ya está en deleting, no hacemos nada (sweep lo reintenta)
             if is_gpu and mapping_id:
                 try:
-                    await _release_gpu(mapping_id)
+                    # W4.2: usar el node_id del recurso
+                    await _release_gpu(mapping_id, node_id=node["id"])
                 except Exception:
                     pass
             try:
@@ -2966,20 +4813,65 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
             except Exception:
                 pass
             final_status = "deleted"
+        elif cur and cur["status"] == "deleted":
+            # FIX caos 01/12: DELETE concurrente que ya cerro la fila ('deleted')
+            # mientras este bg anadia la VM en PVE -> no resucitar: forzar la
+            # destruccion real y liberar la GPU (antes quedaba viva en PVE sin
+            # fila viva = huerfano).
+            gone_ok = True
+            try:
+                await _pve_ensure_gone("qemu" if is_gpu else "lxc", vmid)
+            except Exception as e:
+                gone_ok = False
+                log.error(f"cleanup deleted-while-provisioning vm {vmid} en PVE fallo: {getattr(e, 'detail', e)}")
+            if is_gpu and mapping_id:
+                try:
+                    # W4.2: usar el node_id del recurso
+                    await _release_gpu(mapping_id, node_id=node["id"])
+                except Exception:
+                    pass
+            try:
+                sshgw_down(vmid, host_id)
+                cf_del_ssh_host(host_id)
+            except Exception:
+                pass
+            final_status = "deleted" if gone_ok else "deleting"
+            if not gone_ok:
+                lifecycle.transition(c, client_id=client_id, kind="vm", ref_id=str(vmid),
+                                     event="cleanup_failed", expected="deleted", rowid=rid)
         elif ok:
-            c.execute("UPDATE resources SET status=?, gpu_mapping=? WHERE client_id=? AND kind='vm' AND ref_id=? AND status='provisioning'",
-                      ("running", mapping_id, client_id, str(vmid)))
+            lifecycle.transition(c, client_id=client_id, kind="vm", ref_id=str(vmid),
+                                 event="provision_ok", expected="provisioning", rowid=rid,
+                                 extra_set={"gpu_mapping": mapping_id})
+            # W7.1: actualizar fed_delegations si es una VM federada
+            if client_id.startswith("fed:"):
+                tgt = _ssh_target_for_vm(vmid)
+                ssh_reach = {"host": tgt["host"], "port": tgt["port"]} if tgt else {}
+                c.execute(
+                    """UPDATE fed_delegations SET status='running', ssh_reach_json=?,
+                       updated_at=datetime('now') WHERE local_vmid=?""",
+                    (json.dumps(ssh_reach), str(vmid))
+                )
         else:
-            # Si falló: marcar 'deleted' + liberar GPU (si era la fila que la tenía)
-            c.execute("UPDATE resources SET status='deleted', gpu_mapping=NULL WHERE client_id=? AND kind='vm' AND ref_id=? AND status='provisioning'",
-                      (client_id, str(vmid)))
+            # Si falló: marcar 'failed' + liberar GPU (A-9: persistir 'failed', no 'deleted')
+            lifecycle.transition(c, client_id=client_id, kind="vm", ref_id=str(vmid),
+                                 event="provision_fail", expected="provisioning", rowid=rid,
+                                 extra_set={"gpu_mapping": None})
+            # W7.1: actualizar fed_delegations si es una VM federada
+            if client_id.startswith("fed:"):
+                c.execute(
+                    "UPDATE fed_delegations SET status='failed', updated_at=datetime('now') WHERE local_vmid=?",
+                    (str(vmid),)
+                )
     asyncio.create_task(_resource_event_broadcast("vm", str(vmid), final_status, client_id))
     return {"vmid": vmid, "status": final_status, "ssh_url": ssh_url if ok else None}
 
 @app.get("/vm")
 def list_vms(client: dict = Depends(current_client)):
+    # Ocultar terminales (deleted, failed) y deleting
+    hidden = ','.join(f"'{s}'" for s in sorted(lifecycle.TERMINAL | {'deleting'}))
     with db() as c:
-        rows = c.execute("SELECT * FROM resources WHERE client_id=? AND kind='vm' AND status NOT IN ('deleted','deleting')", (client["id"],)).fetchall()
+        rows = c.execute(f"SELECT * FROM resources WHERE client_id=? AND kind='vm' AND status NOT IN ({hidden})", (client["id"],)).fetchall()
     out = []
     for r in rows:
         out.append(dict(r))
@@ -2998,7 +4890,7 @@ async def client_vm_stop(vmid: int, client: dict = Depends(current_client)):
 @app.delete("/vm/{vmid}")
 async def delete_vm(vmid: int, client: dict = Depends(current_client)):
     with db() as c:
-        r = c.execute("SELECT * FROM resources WHERE client_id=? AND kind='vm' AND ref_id=? AND status!='deleted' LIMIT 1",
+        r = c.execute("SELECT * FROM resources WHERE client_id=? AND kind='vm' AND ref_id=? AND status NOT IN ('deleted','failed') LIMIT 1",
                       (client["id"], str(vmid))).fetchone()
     if not r:
         raise HTTPException(404, "VM no pertenece a este cliente")
@@ -3014,17 +4906,23 @@ async def delete_vm(vmid: int, client: dict = Depends(current_client)):
     # terminar (dueño del ciclo de vida), sin carrera.
     if r["status"] == "provisioning":
         with db() as c:
-            c.execute("UPDATE resources SET status='deleting' WHERE client_id=? AND kind='vm' AND ref_id=?",
-                      (client["id"], str(vmid)))
+            # A-6: usar lifecycle con CAS para evitar carreras
+            lifecycle.transition(c, client_id=client["id"], kind="vm", ref_id=str(vmid),
+                                 event="delete_request", expected="provisioning")
         return {"vmid": vmid, "status": "deleting"}
-    # El kind del ledger puede estar mal (gpu_mapping NULL tras remapeo manual):
-    # _pve_ensure_gone detecta el kind real en PVE antes de tocar nada.
-    # destruir en PVE (detiene + destruye + verifica que desapareció).
-    # Si falla, NUNCA se marca 'deleted' en el ledger (evita huérfanos).
-    await _pve_ensure_gone(api, vmid)
+
+    # W5.1: usar el driver del nodo para destruir la VM
+    node_id = _row_node_id(r)
+    drv = _driver_for_node(node_id)
+    try:
+        await drv.ensure_gone(vmid, api)
+    except drivers.DriverError as e:
+        raise HTTPException(e.status_code, e.detail)
+
     # liberar la GPU si era una VM con GPU (borrar el mapping PCI)
     if is_qemu:
-        await _release_gpu(gmap)
+        # W4.2: usar el node_id del recurso
+        await _release_gpu(gmap, node_id=node_id)
     # bajar el gateway ssh de esta VM y borrar su hostname público
     try:
         sshgw_down(vmid, host_id)
@@ -3033,8 +4931,22 @@ async def delete_vm(vmid: int, client: dict = Depends(current_client)):
     except Exception:
         pass
     with db() as c:
-        c.execute("UPDATE resources SET status='deleted' WHERE client_id=? AND ref_id=? AND kind='vm'",
-                  (client["id"], str(vmid)))
+        # A-7: usar lifecycle con CAS; delete_request desde running/stopped -> deleting -> deleted
+        # Como ya hicimos el destroy en el backend, usamos delete_complete directo si está en deleting
+        # o force_delete si está en otro estado
+        cur_row = c.execute("SELECT rowid AS rid, status FROM resources WHERE client_id=? AND ref_id=? AND kind='vm'"
+                            " ORDER BY rowid DESC LIMIT 1",
+                            (client["id"], str(vmid))).fetchone()
+        drid = cur_row["rid"] if cur_row else -1
+        if cur_row and cur_row["status"] == "deleting":
+            lifecycle.transition(c, client_id=client["id"], kind="vm", ref_id=str(vmid),
+                                 event="delete_complete", expected="deleting", rowid=drid)
+        else:
+            # Forzar a deleted (ya destruimos en el backend)
+            lifecycle.transition(c, client_id=client["id"], kind="vm", ref_id=str(vmid),
+                                 event="force_delete", rowid=drid)
+        # FIX red team 30/11: el estado de billing vive fuera de resources
+        c.execute("DELETE FROM credit_billing WHERE ref_key=?", (f"vm:{vmid}",))
     return {"vmid": vmid, "status": "deleted"}
 
 # ─── Servicios de contenedores (ECS-like) ──────────────────────────────
@@ -3075,10 +4987,26 @@ job "{n}" {{
 
 @app.post("/service")
 async def create_service(body: ServiceCreate, client: dict = Depends(current_client)):
+    """A-21: INSERT en ledger ANTES del submit a Nomad.
+
+    Si el INSERT falla (duplicado), da 409. Si el submit a Nomad falla,
+    marcamos el servicio como 'deleted' con status_reason.
+    """
     total_cpu = body.cpu * body.replicas
     total_ram = body.ram_mb * body.replicas
     _check_container_quota(client, total_cpu, total_ram)
     name = _sanitename(f"{client['id']}-{body.name}", f"{client['id']}-svc")
+
+    # A-21: INSERT PRIMERO con BEGIN IMMEDIATE (el UNIQUE detecta duplicados)
+    try:
+        with db() as c:
+            c.execute("BEGIN IMMEDIATE")
+            c.execute("INSERT INTO resources (client_id, kind, ref_id, name, cpu, ram_mb, status) "
+                      "VALUES (?,?,?,?,?,?,?)",
+                      (client["id"], "container", name, name, total_cpu, total_ram, "running"))
+    except sqlite3.IntegrityError:
+        raise HTTPException(409, f"ya existe un servicio con el nombre '{body.name}'")
+
     # Nomad API: POST /v1/jobs con JSON body
     job_spec = {
         "Job": {
@@ -3104,24 +5032,26 @@ async def create_service(body: ServiceCreate, client: dict = Depends(current_cli
             }]
         }
     }
-    async with httpx.AsyncClient(verify=False, timeout=60) as c:
-        r = await c.post(f"{NOMAD_HOST}/v1/jobs",
-                         headers=nomad_headers(),
-                         json=job_spec)
-    if r.status_code >= 400:
-        raise HTTPException(502, f"Nomad error {r.status_code}: {r.text[:200]}")
-    data = r.json()
-    job_id = data.get("JobModifyIndex", name)
-    with db() as c:
-        c.execute("INSERT INTO resources (client_id, kind, ref_id, name, cpu, ram_mb, status) "
-                  "VALUES (?,?,?,?,?,?,?)",
-                  (client["id"], "container", name, name, total_cpu, total_ram, "running"))
+    try:
+        async with httpx.AsyncClient(verify=False, timeout=60) as c:
+            r = await c.post(f"{NOMAD_HOST}/v1/jobs",
+                             headers=nomad_headers(),
+                             json=job_spec)
+        if r.status_code >= 400:
+            raise HTTPException(502, f"Nomad error {r.status_code}: {r.text[:200]}")
+    except Exception as e:
+        # A-21: Si Nomad falla, marcar como deleted con motivo
+        with db() as c:
+            lifecycle.container_set(c, client_id=client["id"], ref_id=name, status="deleted")
+            c.execute("UPDATE resources SET status_reason=? WHERE client_id=? AND ref_id=? AND kind='container'",
+                      (f"nomad_submit_failed: {e}", client["id"], name))
+        raise HTTPException(502, f"Nomad submit falló: {e}")
     return {"job_id": name, "name": name, "cpu": total_cpu, "ram_mb": total_ram, "replicas": body.replicas}
 
 @app.get("/service")
 def list_services(client: dict = Depends(current_client)):
     with db() as c:
-        rows = c.execute("SELECT * FROM resources WHERE client_id=? AND kind='container'", (client["id"],)).fetchall()
+        rows = c.execute("SELECT * FROM resources WHERE client_id=? AND kind='container' AND status!='deleted'", (client["id"],)).fetchall()
     return [dict(r) for r in rows]
 
 @app.delete("/service/{job_id}")
@@ -3139,8 +5069,7 @@ async def delete_service(job_id: str, client: dict = Depends(current_client)):
         if e.status_code == 502:
             raise HTTPException(502, f"no se pudo purgar el job {job_id} de Nomad")
     with db() as c:
-        c.execute("UPDATE resources SET status='deleted' WHERE client_id=? AND ref_id=? AND kind='container'",
-                  (client["id"], job_id))
+        lifecycle.container_set(c, client_id=client["id"], ref_id=job_id, status="deleted")
     return {"job_id": job_id, "status": "deleted"}
 
 # ─── Logs / start / stop / scale de servicios (Nomad) ───────────────────
@@ -3217,14 +5146,12 @@ async def service_job_stop(job_id: str, client: dict = Depends(current_client)):
     if cur is None:
         # el job ya no existe en Nomad: solo el ledger
         with db() as c:
-            c.execute("UPDATE resources SET status='stopped' WHERE client_id=? AND ref_id=? AND kind='container'",
-                      (client["id"], job_id))
+            lifecycle.container_set(c, client_id=client["id"], ref_id=job_id, status="stopped")
         return {"job_id": job_id, "status": "stopped"}
     if cur == 1:  # ya está stopped en Nomad
         if row["status"] != "stopped":
             with db() as c:
-                c.execute("UPDATE resources SET status='stopped' WHERE client_id=? AND ref_id=? AND kind='container'",
-                          (client["id"], job_id))
+                lifecycle.container_set(c, client_id=client["id"], ref_id=job_id, status="stopped")
         return {"job_id": job_id, "status": "stopped"}
     await nomad_post(f"/job/{job_id}/stop", {})  # sin purge: conserva el job
     for _ in range(12):
@@ -3233,8 +5160,7 @@ async def service_job_stop(job_id: str, client: dict = Depends(current_client)):
         if s in (1, 3):
             break
     with db() as c:
-        c.execute("UPDATE resources SET status='stopped' WHERE client_id=? AND ref_id=? AND kind='container'",
-                  (client["id"], job_id))
+        lifecycle.container_set(c, client_id=client["id"], ref_id=job_id, status="stopped")
     return {"job_id": job_id, "status": "stopped"}
 
 @app.post("/service/job/start")
@@ -3248,8 +5174,7 @@ async def service_job_start(job_id: str, client: dict = Depends(current_client))
     if cur == 2:
         if row["status"] != "running":
             with db() as c:
-                c.execute("UPDATE resources SET status='running' WHERE client_id=? AND ref_id=? AND kind='container'",
-                          (client["id"], job_id))
+                lifecycle.container_set(c, client_id=client["id"], ref_id=job_id, status="running")
         return {"job_id": job_id, "status": "running"}
     try:
         await nomad_post(f"/job/{job_id}/start", {})
@@ -3263,8 +5188,7 @@ async def service_job_start(job_id: str, client: dict = Depends(current_client))
         if s == 2:
             break
     with db() as c:
-        c.execute("UPDATE resources SET status='running' WHERE client_id=? AND ref_id=? AND kind='container'",
-                  (client["id"], job_id))
+        lifecycle.container_set(c, client_id=client["id"], ref_id=job_id, status="running")
     return {"job_id": job_id, "status": "running"}
 
 class ServiceScale(BaseModel):
@@ -3301,8 +5225,8 @@ async def service_job_scale(job_id: str, body: ServiceScale, client: dict = Depe
     per_cpu = int(row["cpu"] or 0) // max(cur_count, 1) or 1
     per_ram = int(row["ram_mb"] or 0) // max(cur_count, 1) or 0
     with db() as c:
-        c.execute("UPDATE resources SET cpu=?, ram_mb=?, status=? WHERE client_id=? AND ref_id=? AND kind='container'",
-                  (per_cpu * body.replicas, per_ram * body.replicas, new_status, client["id"], job_id))
+        lifecycle.container_set(c, client_id=client["id"], ref_id=job_id, status=new_status,
+                                cpu=per_cpu * body.replicas, ram_mb=per_ram * body.replicas)
     return {"job_id": job_id, "replicas": body.replicas, "status": new_status}
 
 class CreditsTopUp(BaseModel):
@@ -3311,17 +5235,25 @@ class CreditsTopUp(BaseModel):
 
 @app.post("/admin/users/{username}/credits", dependencies=[Depends(admin_auth)])
 def admin_topup_credits(username: str, body: CreditsTopUp):
-    """Top-up manual de créditos (admin). Suma al saldo actual."""
+    """Top-up manual de créditos (admin). Suma al saldo actual.
+
+    A-1/A-2: usa UPDATE atómico (credits = credits + ?) en una sola transacción
+    con el INSERT del evento.
+    """
     if body.amount <= 0:
         raise HTTPException(400, "amount debe ser > 0")
     with db() as c:
-        r = c.execute("SELECT role, credits FROM users WHERE username=?", (username,)).fetchone()
+        r = c.execute("SELECT role FROM users WHERE username=?", (username,)).fetchone()
         if not r:
             raise HTTPException(404, "usuario no existe")
         if r["role"] != "client":
             raise HTTPException(400, "solo clientes tienen créditos")
-        bal = (float(r["credits"]) if r["credits"] is not None else 0.0) + body.amount
-        c.execute("UPDATE users SET credits=? WHERE username=?", (bal, username))
+        # A-1/A-2: top-up atómico
+        cur = c.execute(
+            "UPDATE users SET credits = credits + ? WHERE username=? RETURNING credits",
+            (body.amount, username))
+        row = cur.fetchone()
+        bal = row[0] if row else 0.0
         c.execute("INSERT INTO credit_events (username, delta, reason) VALUES (?,?,?)",
                   (username, body.amount, f"topup {body.reason or 'admin'}"))
     return {"username": username, "credits": bal}
@@ -3528,9 +5460,9 @@ def get_ssh_keys(client: dict = Depends(current_client)):
 
 @app.put("/vm/{vmid}/ssh-keys")
 async def refresh_vm_ssh_keys(vmid: int, client: dict = Depends(current_client)):
-    """Reinyecta las claves SSH del cliente en una VM existente."""
+    """Reinyecta las claves SSH del cliente en una VM existente. W2.5: usa driver."""
     with db() as c:
-        r = c.execute("SELECT * FROM resources WHERE client_id=? AND kind='vm' AND ref_id=? AND status!='deleted' LIMIT 1",
+        r = c.execute("SELECT * FROM resources WHERE client_id=? AND kind='vm' AND ref_id=? AND status NOT IN ('deleted','failed') LIMIT 1",
                       (client["id"], str(vmid))).fetchone()
         r2 = c.execute("SELECT ssh_key FROM users WHERE username=?", (client["id"],)).fetchone()
     if not r:
@@ -3540,9 +5472,14 @@ async def refresh_vm_ssh_keys(vmid: int, client: dict = Depends(current_client))
     gmap = r["gpu_mapping"] if "gpu_mapping" in r.keys() else None
     is_qemu = bool(gmap)
     ensure_ssh_user(vmid)
+    # W2.5: usar driver del nodo del recurso
+    drv = _driver_for_resource(r)
     if is_qemu:
         # QEMU: la clave va al cloud-init drive vía config (requiere VM stop)
-        st = (await pve_get(f"/nodes/{PVE_NODE}/qemu/{vmid}/status/current")).get("data") or {}
+        try:
+            st = await drv.status(vmid, "qemu")
+        except drivers.DriverError:
+            st = {}
         if st.get("status") == "running":
             raise HTTPException(409, "pará la VM para actualizar las claves SSH (QEMU)")
         keys = [l for l in (r2["ssh_key"] or "").splitlines() if l.strip()]
@@ -3553,7 +5490,10 @@ async def refresh_vm_ssh_keys(vmid: int, client: dict = Depends(current_client))
         if keys:
             data["sshkeys"] = urllib.parse.quote("\n".join(keys), safe="")
         if data:
-            await pve_post(f"/nodes/{PVE_NODE}/qemu/{vmid}/config", data)
+            try:
+                await drv.configure_qemu(vmid, data)
+            except drivers.DriverError as e:
+                raise HTTPException(e.status_code, e.detail)
     else:
         # ⚠ el worker REEMPLAZA authorized_keys (pct push): inyectar solo la
         # clave del usuario borra la clave de salto del gateway (jump-{vmid})
@@ -3606,7 +5546,7 @@ async def ws_ssh(websocket: WebSocket, vmid: int):
     if not row:
         await websocket.close(code=4401); return
     with db() as c:
-        res = c.execute("SELECT * FROM resources WHERE client_id=? AND kind='vm' AND ref_id=? AND status!='deleted' LIMIT 1",
+        res = c.execute("SELECT * FROM resources WHERE client_id=? AND kind='vm' AND ref_id=? AND status NOT IN ('deleted','failed') LIMIT 1",
                         (row["username"], str(vmid))).fetchone()
         priv = c.execute("SELECT ssh_private_key FROM users WHERE username=?", (row["username"],)).fetchone()
     if not res or res["status"] == "deleted":
@@ -3676,11 +5616,63 @@ async def ws_ssh(websocket: WebSocket, vmid: int):
 
 def vmIp_of(vmid: int) -> str:
     """IP actual de la VM segun la LAN del cliente dueño (subnet del cliente)."""
-    with db() as c:
-        r = c.execute("SELECT cl.subnet FROM resources r JOIN clients cl ON cl.id=r.client_id "
-                      "WHERE r.kind='vm' AND r.ref_id=? AND r.status!='deleted' LIMIT 1",
-                      (str(vmid),)).fetchone()
     return f"{VM_NET_PREFIX}.{vmid - VM_ID_BASE + 2}"
+
+
+def _ssh_target_for_vm(vmid: int) -> dict | None:
+    """W5.1: Destino SSH para una VM (host, port).
+
+    - Nodos agent: lee ssh_reach del último heartbeat (agent_inventory.ssh_reach_json)
+      y el puerto por VM que el agente asigna.
+    - Nodos federated (W7.1): lee ssh_reach de fed_delegations (lo devuelve el provider).
+    - Nodos PVE: IP derivada del vmid (10.20.1.{vmid-6098}), puerto 22.
+
+    El gateway SSH (sshgw-dispatch) usa esto para resolver el destino.
+    Returns: {"host": str, "port": int} o None si no se puede determinar.
+    """
+    with db() as c:
+        r = c.execute("""SELECT r.ref_id, r.node_id, n.kind
+                        FROM resources r
+                        JOIN nodes n ON n.id = r.node_id
+                        WHERE r.kind='vm' AND r.ref_id=? AND r.status NOT IN ('deleted','failed')
+                        LIMIT 1""", (str(vmid),)).fetchone()
+    if not r:
+        return None
+
+    node_id = r["node_id"]
+    node_kind = r["kind"]
+
+    if node_kind == "federated":
+        # W7.1: Leer ssh_reach de fed_delegations (el provider lo devolvió)
+        with db() as c:
+            deleg = c.execute(
+                "SELECT ssh_reach_json FROM fed_delegations WHERE local_vmid=?",
+                (str(vmid),)
+            ).fetchone()
+        if not deleg or not deleg["ssh_reach_json"]:
+            return None
+        ssh_reach = json.loads(deleg["ssh_reach_json"] or "{}")
+        # W5.3: revalidar con _valid_ssh_reach_entry
+        return _valid_ssh_reach_entry(ssh_reach)
+    elif node_kind == "agent":
+        # Leer ssh_reach del heartbeat del agente
+        with db() as c:
+            inv = c.execute("SELECT ssh_reach_json FROM agent_inventory WHERE node_id=?",
+                           (node_id,)).fetchone()
+        if not inv or not inv["ssh_reach_json"]:
+            return None
+        ssh_reach = json.loads(inv["ssh_reach_json"] or "{}")
+        # ssh_reach tiene formato: {"default": {"host": ip, "port": p}, vmid: {"host": ip, "port": p}}
+        # o formato viejo: {"mode": "direct", "host": ip, "port": p}
+        # Primero buscar override por vmid, si no, usar default/legacy
+        vm_reach = ssh_reach.get(str(vmid)) or ssh_reach.get("default") or ssh_reach
+        # W5.3: revalidar al leer (filas previas a la validacion en el heartbeat)
+        return _valid_ssh_reach_entry(vm_reach)
+    else:
+        # PVE: IP derivada del vmid, puerto 22
+        ip = vmIp_of(vmid)
+        return {"host": ip, "port": 22}
+
 
 # ─── Quota propia ──────────────────────────────────────────────────────
 @app.get("/quota")
@@ -3904,7 +5896,1174 @@ def admin_reply_ticket(tid: int, body: TicketReplyBody):
         t = _load_ticket(c, tid)
     return t
 
-# ─── Arranque del facturador de créditos ─────────────────────────────────
+
+# ═══════════════════════════════════════════════════════════════════════════
+# W7: Endpoints de federación — /fed/v1/*
+# ═══════════════════════════════════════════════════════════════════════════
+
+def _fed_has_peers() -> bool:
+    """True si hay al menos un peer configurado."""
+    with db() as c:
+        row = c.execute("SELECT 1 FROM fed_peers LIMIT 1").fetchone()
+    return row is not None
+
+
+def _fed_auth(request: Request) -> dict:
+    """Autentica un request de un peer federado.
+
+    Verifica:
+    - X-Fed-Instance, X-Fed-Date, X-Fed-Nonce, X-Fed-Signature
+    - Skew < 300s
+    - Nonce no repetido
+    - Peer existe y está habilitado
+    - Firma válida
+
+    Returns: dict con peer_id y peer_row
+    Raises: HTTPException 401/403 si falla
+    """
+    instance = request.headers.get("X-Fed-Instance", "")
+    date_str = request.headers.get("X-Fed-Date", "")
+    nonce = request.headers.get("X-Fed-Nonce", "")
+    signature = request.headers.get("X-Fed-Signature", "")
+
+    if not all([instance, date_str, nonce, signature]):
+        raise HTTPException(401, "faltan headers de federación")
+
+    # Verificar skew
+    try:
+        req_time = int(date_str)
+        skew = abs(time.time() - req_time)
+        if skew > federation.FED_MAX_SKEW_SECONDS:
+            raise HTTPException(401, f"skew de fecha excedido ({int(skew)}s > {federation.FED_MAX_SKEW_SECONDS}s)")
+    except ValueError:
+        raise HTTPException(401, "X-Fed-Date inválido")
+
+    # Buscar el peer
+    with db() as c:
+        peer = c.execute(
+            "SELECT * FROM fed_peers WHERE peer_id=?",
+            (instance,)
+        ).fetchone()
+
+    if not peer:
+        raise HTTPException(401, f"peer desconocido: {instance}")
+    if not peer["enabled"]:
+        raise HTTPException(403, f"peer {instance} está deshabilitado")
+
+    # Verificar nonce (replay protection)
+    with db() as c:
+        existing = c.execute(
+            "SELECT 1 FROM fed_nonces WHERE nonce=? AND peer_id=?",
+            (nonce, instance)
+        ).fetchone()
+        if existing:
+            raise HTTPException(401, "nonce repetido (posible replay)")
+        c.execute(
+            "INSERT INTO fed_nonces (nonce, peer_id) VALUES (?, ?)",
+            (nonce, instance)
+        )
+        # Limpiar nonces viejos
+        c.execute("DELETE FROM fed_nonces WHERE used_at < datetime('now', '-10 minutes')")
+
+    return {"peer_id": instance, "peer_row": dict(peer)}
+
+
+async def _fed_verify_signature(request: Request, peer_row: dict) -> None:
+    """Verifica la firma del request."""
+    instance = request.headers.get("X-Fed-Instance", "")
+    date_str = request.headers.get("X-Fed-Date", "")
+    nonce = request.headers.get("X-Fed-Nonce", "")
+    signature = request.headers.get("X-Fed-Signature", "")
+
+    # Leer body
+    body = await request.body()
+    body_hash = hashlib.sha256(body).hexdigest()
+
+    # Construir mensaje a verificar
+    msg = f"{request.method}\n{request.url.path}\n{date_str}\n{nonce}\n{body_hash}".encode()
+
+    # Verificar firma
+    public_key = peer_row.get("public_key", "")
+    if not public_key:
+        raise HTTPException(401, f"peer {instance} no tiene clave pública")
+
+    if not federation.verify_signature(public_key, msg, signature):
+        raise HTTPException(401, "firma inválida")
+
+
+def _fed_signed_response(data: dict, request: Request = None):
+    """Genera una respuesta JSON firmada para endpoints de federación.
+
+    W7.2: La firma incluye method, path, y request_nonce para evitar replay.
+    """
+    from fastapi.responses import Response
+    body = json.dumps(data).encode()
+    method = request.method if request else ""
+    path = str(request.url.path) if request else ""
+    request_nonce = request.headers.get("X-Fed-Nonce", "") if request else ""
+    headers = federation.sign_response(body, method, path, request_nonce)
+    return Response(content=body, media_type="application/json", headers=headers)
+
+
+# ─── Identidad ────────────────────────────────────────────────────────────
+
+@app.get("/fed/v1/identity")
+def fed_identity():
+    """Devuelve la identidad de esta instancia (público, sin auth)."""
+    return {
+        "instance_id": federation.get_instance_id(),
+        "public_key": federation.get_instance_public_key(),
+    }
+
+
+# ─── Admin de peers ───────────────────────────────────────────────────────
+
+class FedPeerCreate(BaseModel):
+    peer_id: str
+    endpoint: str
+    public_key: str
+    role: str = "both"  # provider | consumer | both
+    share_enabled: bool = False
+    max_cpu: Optional[int] = None
+    max_ram_mb: Optional[int] = None
+    window: str = ""  # "HH:MM-HH:MM" o vacío
+    credit_rate: float = 1.0
+    max_debt_credits: float = 100.0
+
+
+class FedPeerUpdate(BaseModel):
+    endpoint: Optional[str] = None
+    public_key: Optional[str] = None
+    role: Optional[str] = None
+    enabled: Optional[bool] = None
+    share_enabled: Optional[bool] = None
+    max_cpu: Optional[int] = None
+    max_ram_mb: Optional[int] = None
+    window: Optional[str] = None
+    credit_rate: Optional[float] = None
+    max_debt_credits: Optional[float] = None
+
+
+@app.get("/admin/federation/peers", dependencies=[Depends(admin_auth)])
+def admin_list_fed_peers():
+    """Lista los peers de federación."""
+    with db() as c:
+        rows = c.execute("SELECT * FROM fed_peers ORDER BY peer_id").fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.post("/admin/federation/peers", dependencies=[Depends(admin_auth)])
+def admin_create_fed_peer(body: FedPeerCreate):
+    """Da de alta un peer de federación."""
+    # Validar endpoint
+    try:
+        federation.validate_endpoint(body.endpoint)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+    # Validar role
+    if body.role not in ("provider", "consumer", "both"):
+        raise HTTPException(400, "role debe ser provider, consumer o both")
+
+    try:
+        with db() as c:
+            c.execute(
+                """INSERT INTO fed_peers
+                   (peer_id, endpoint, public_key, role, share_enabled,
+                    max_cpu, max_ram_mb, window, credit_rate, max_debt_credits)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (body.peer_id, body.endpoint, body.public_key, body.role,
+                 int(body.share_enabled), body.max_cpu, body.max_ram_mb,
+                 body.window, body.credit_rate, body.max_debt_credits)
+            )
+
+            # Si es provider, crear un nodo virtual kind=federated
+            if body.role in ("provider", "both"):
+                node_id = f"federated-{body.peer_id}"
+                labels = {"class": "shared", "origin": "federated"}
+                # W7.1: capacity_disk_gb=NULL para nodos federados (el disco lo maneja el par)
+                c.execute(
+                    """INSERT OR REPLACE INTO nodes
+                       (id, kind, endpoint, capacity_cpu, capacity_ram_mb,
+                        capacity_disk_gb, status, labels_json, health)
+                       VALUES (?, 'federated', ?, ?, ?, NULL, 'online', ?, 'peer_online')""",
+                    (node_id, body.endpoint, body.max_cpu or 0, body.max_ram_mb or 0,
+                     json.dumps(labels))
+                )
+    except sqlite3.IntegrityError:
+        raise HTTPException(409, f"peer {body.peer_id} ya existe")
+
+    with db() as c:
+        row = c.execute("SELECT * FROM fed_peers WHERE peer_id=?", (body.peer_id,)).fetchone()
+    return dict(row)
+
+
+@app.get("/admin/federation/peers/{peer_id}", dependencies=[Depends(admin_auth)])
+def admin_get_fed_peer(peer_id: str):
+    """Obtiene un peer de federación."""
+    with db() as c:
+        row = c.execute("SELECT * FROM fed_peers WHERE peer_id=?", (peer_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "peer no existe")
+    return dict(row)
+
+
+@app.patch("/admin/federation/peers/{peer_id}", dependencies=[Depends(admin_auth)])
+def admin_update_fed_peer(peer_id: str, body: FedPeerUpdate):
+    """Actualiza un peer de federación."""
+    with db() as c:
+        row = c.execute("SELECT * FROM fed_peers WHERE peer_id=?", (peer_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "peer no existe")
+
+    if body.endpoint is not None:
+        try:
+            federation.validate_endpoint(body.endpoint)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+
+    if body.role is not None and body.role not in ("provider", "consumer", "both"):
+        raise HTTPException(400, "role debe ser provider, consumer o both")
+
+    sets, vals = [], []
+    for f in ("endpoint", "public_key", "role", "window"):
+        v = getattr(body, f, None)
+        if v is not None:
+            sets.append(f"{f}=?"); vals.append(v)
+    if body.enabled is not None:
+        sets.append("enabled=?"); vals.append(int(body.enabled))
+    if body.share_enabled is not None:
+        sets.append("share_enabled=?"); vals.append(int(body.share_enabled))
+    for f in ("max_cpu", "max_ram_mb", "credit_rate", "max_debt_credits"):
+        v = getattr(body, f, None)
+        if v is not None:
+            sets.append(f"{f}=?"); vals.append(v)
+
+    if sets:
+        sets.append("updated_at=datetime('now')")
+        vals.append(peer_id)
+        with db() as c:
+            c.execute(f"UPDATE fed_peers SET {', '.join(sets)} WHERE peer_id=?", vals)
+
+    with db() as c:
+        row = c.execute("SELECT * FROM fed_peers WHERE peer_id=?", (peer_id,)).fetchone()
+    return dict(row)
+
+
+@app.get("/admin/federation/peers/{peer_id}/balance", dependencies=[Depends(admin_auth)])
+def admin_fed_peer_balance(peer_id: str):
+    """Balance del ledger bilateral con un peer."""
+    with db() as c:
+        row = c.execute("SELECT * FROM fed_peers WHERE peer_id=?", (peer_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "peer no existe")
+
+    with db() as c:
+        return federation.get_peer_balance(c, peer_id)
+
+
+class SettlementBody(BaseModel):
+    period_from: str = ""
+    period_to: str = ""
+
+
+@app.post("/admin/federation/peers/{peer_id}/settlement", dependencies=[Depends(admin_auth)])
+def admin_fed_settlement(peer_id: str, body: SettlementBody = None):
+    """Genera el acta de settlement mensual (JSON con hash de cierre)."""
+    with db() as c:
+        peer = c.execute("SELECT * FROM fed_peers WHERE peer_id=?", (peer_id,)).fetchone()
+    if not peer:
+        raise HTTPException(404, "peer no existe")
+
+    with db() as c:
+        # Obtener todos los asientos confirmados
+        entries = c.execute(
+            """SELECT * FROM fed_ledger WHERE peer_id=? AND consumer_signature IS NOT NULL
+               ORDER BY seq""",
+            (peer_id,)
+        ).fetchall()
+
+    # Calcular totales
+    total_credits = sum(e["credits"] for e in entries)
+
+    # Hash de cierre
+    all_hashes = "".join(
+        federation.compute_entry_hash(
+            e["peer_id"], e["seq"], e["delegation_id"],
+            e["period_from"], e["period_to"],
+            e["cpu"], e["ram_mb"], e["credits"], e["prev_hash"]
+        ) for e in entries
+    )
+    closing_hash = hashlib.sha256(all_hashes.encode()).hexdigest()
+
+    return {
+        "peer_id": peer_id,
+        "entries": len(entries),
+        "total_credits": total_credits,
+        "closing_hash": closing_hash,
+        "our_instance_id": federation.get_instance_id(),
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+
+
+# ─── W7.2: Sanitización de ssh_keys de peers ─────────────────────────────
+
+_SSH_KEY_PATTERN = re.compile(
+    r'^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521)'
+    r'\s+([A-Za-z0-9+/=]+)'  # base64
+    r'(\s+[^\s]+)?$'  # opcional: comentario sin espacios en opciones
+)
+
+
+def _sanitize_ssh_keys(keys: list) -> list:
+    """W7.2: Sanitiza ssh_keys de un peer hostil.
+
+    Solo acepta líneas con formato:
+      ssh-ed25519|ssh-rsa|ecdsa-sha2-* <base64> [comentario]
+
+    Rechaza (con log):
+    - Líneas con opciones (command=, environment=, from=, etc.)
+    - Saltos de línea dentro de una clave
+    - Formatos no reconocidos
+    """
+    import logging
+    log = logging.getLogger("fed_ssh")
+
+    sanitized = []
+    for key in keys:
+        if not isinstance(key, str):
+            log.warning(f"ssh_key inválida (no es string): {type(key)}")
+            continue
+
+        # Rechazar saltos de línea
+        if '\n' in key or '\r' in key:
+            log.warning(f"ssh_key con salto de línea rechazada: {key[:50]}...")
+            continue
+
+        # Rechazar opciones (empiezan con algo que no es ssh-*)
+        key = key.strip()
+        if not key:
+            continue
+
+        # Detectar opciones al inicio (command=, environment=, from=, no-*, etc.)
+        # Las claves válidas empiezan directamente con ssh-ed25519, ssh-rsa, o ecdsa-sha2-*
+        if not (key.startswith('ssh-ed25519') or key.startswith('ssh-rsa') or key.startswith('ecdsa-sha2-')):
+            log.warning(f"ssh_key con opciones/formato inválido rechazada: {key[:50]}...")
+            continue
+
+        # Validar formato completo
+        if not _SSH_KEY_PATTERN.match(key):
+            log.warning(f"ssh_key con formato inválido rechazada: {key[:50]}...")
+            continue
+
+        sanitized.append(key)
+
+    return sanitized
+
+
+# ─── Endpoints de federación (llamados por peers) ─────────────────────────
+
+@app.get("/fed/v1/advertisement")
+async def fed_get_advertisement(request: Request):
+    """Devuelve el advertisement de esta instancia."""
+    if not _fed_has_peers():
+        raise HTTPException(404, "federación no habilitada")
+
+    # Verificar autenticación del peer
+    auth = _fed_auth(request)
+    await _fed_verify_signature(request, auth["peer_row"])
+
+    # Construir advertisement
+    with db() as c:
+        # Capacidad disponible (nodos online que no son federated)
+        nodes = c.execute(
+            """SELECT SUM(COALESCE(capacity_cpu, 0)) as cpu,
+                      SUM(COALESCE(capacity_ram_mb, 0)) as ram_mb
+               FROM nodes WHERE status='online' AND kind != 'federated'"""
+        ).fetchone()
+
+        # Capacidad usada
+        used = c.execute(
+            """SELECT SUM(COALESCE(cpu, 0)) as cpu,
+                      SUM(COALESCE(ram_mb, 0)) as ram_mb
+               FROM resources WHERE status NOT IN ('deleted', 'failed')"""
+        ).fetchone()
+
+    free_cpu = (nodes["cpu"] or 0) - (used["cpu"] or 0)
+    free_ram = (nodes["ram_mb"] or 0) - (used["ram_mb"] or 0)
+
+    adv = {
+        "instance_id": federation.get_instance_id(),
+        "capacity": {
+            "free_cpu": max(0, free_cpu),
+            "free_ram_mb": max(0, free_ram),
+        },
+        "timestamp": int(time.time()),
+    }
+
+    # W7.2: Firmar respuesta con method/path/request_nonce
+    body = json.dumps(adv).encode()
+    request_nonce = request.headers.get("X-Fed-Nonce", "")
+    headers = federation.sign_response(body, request.method, str(request.url.path), request_nonce)
+
+    from fastapi.responses import Response
+    return Response(
+        content=body,
+        media_type="application/json",
+        headers=headers
+    )
+
+
+class DelegationCreate(BaseModel):
+    delegation_id: str
+    cpu: int
+    ram_mb: int
+    disk_gb: int
+    ssh_keys: list = []
+    user_ref: str = ""
+
+
+@app.post("/fed/v1/delegations")
+async def fed_create_delegation(request: Request, body: DelegationCreate):
+    """Crea una delegación (llamado por consumer).
+
+    W7.1: Usa el MISMO camino que POST /vm:
+    - Insert del recurso y job en la misma transacción
+    - Worker ejecuta _provision_vm_bg con el driver del nodo elegido
+    - Responde 'provisioning'; consumer consulta GET /fed/v1/delegations/{id}
+    """
+    if not _fed_has_peers():
+        raise HTTPException(404, "federación no habilitada")
+
+    auth = _fed_auth(request)
+    await _fed_verify_signature(request, auth["peer_row"])
+    peer_row = auth["peer_row"]
+    peer_id = auth["peer_id"]
+
+    # Solo consumidores pueden crear delegaciones
+    if peer_row["role"] not in ("consumer", "both"):
+        raise HTTPException(403, f"peer {peer_id} no es consumer")
+
+    # Verificar límites del acuerdo
+    if not peer_row["share_enabled"]:
+        raise HTTPException(409, f"sharing no habilitado para peer {peer_id}")
+
+    if peer_row["max_cpu"] and body.cpu > peer_row["max_cpu"]:
+        raise HTTPException(409, f"cpu excede límite ({body.cpu} > {peer_row['max_cpu']})")
+
+    if peer_row["max_ram_mb"] and body.ram_mb > peer_row["max_ram_mb"]:
+        raise HTTPException(409, f"ram excede límite ({body.ram_mb} > {peer_row['max_ram_mb']})")
+
+    # Verificar idempotencia (antes del check de deuda, puede devolver respuesta cacheada)
+    with db() as c:
+        existing = c.execute(
+            "SELECT * FROM fed_delegations WHERE delegation_id=?",
+            (body.delegation_id,)
+        ).fetchone()
+
+    if existing:
+        # Idempotente: devolver la delegación existente
+        return _fed_signed_response({
+            "delegation_id": existing["delegation_id"],
+            "status": existing["status"],
+            "ssh_reach": json.loads(existing["ssh_reach_json"] or "{}"),
+        }, request)
+
+    # Crear la VM localmente con nuestro scheduler
+    # El usuario técnico es fed:<peer_id>
+    tech_user = f"fed:{peer_id}"
+
+    # Asegurar que el usuario técnico existe
+    with db() as c:
+        c.execute(
+            """INSERT OR IGNORE INTO users
+               (username, role, cpu_quota, ram_quota_mb, disk_quota_gb, max_vms, credits)
+               VALUES (?, 'client', 1000, 1000000, 100000, 1000, 1e9)""",
+            (tech_user,)
+        )
+
+    # Elegir nodo (solo nodos locales, no federated)
+    # W7.1: excluir nodos kind=federated para no delegar a otro par
+    with db() as c:
+        rows = [dict(r) for r in c.execute(
+            "SELECT * FROM nodes WHERE kind != 'federated' ORDER BY id")]
+    cands = [scheduler.Candidate(
+        node=r, assigned=_node_assigned(r["id"]),
+        implemented=(r["kind"] in _PROVIDER_KINDS
+                     and getattr(_PROVIDER_KINDS[r["kind"]], "IMPLEMENTED", True)),
+        labels=_node_labels(r))
+        for r in rows]
+    req = scheduler.Request(cpu=body.cpu, ram_mb=body.ram_mb, disk_gb=body.disk_gb,
+                            interruptible=True)
+    try:
+        node = scheduler.schedule(cands, req).node
+    except scheduler.NoNodeAvailable as e:
+        raise HTTPException(409, f"sin capacidad: {e.detail}")
+
+    # W7.1: usar la misma lógica que POST /vm (transacción atómica con job queue)
+    name = f"fed-{body.delegation_id[:8]}"
+    host_id = _gen_host_id()
+    vmid = await _next_vmid(kind="lxc", node_id=node["id"])
+    ip = f"{VM_NET_PREFIX}.{vmid - VM_ID_BASE + 2}/24"
+
+    with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+
+        # W7.2: Verificar max_debt_credits DENTRO de la transacción
+        # Incluye: ledger (confirmed+pending) + estimación de delegaciones vivas (1 hora cada una)
+        balance = federation.get_peer_balance(c, peer_id)
+        ledger_debt = balance["total_credits"]
+
+        # Estimar costo de delegaciones vivas (running/provisioning/paused) = 1 hora cada una
+        live_delegs = c.execute(
+            """SELECT SUM(
+                 (d.cpu * 0.1 + d.ram_mb / 1024.0 * 0.01 + d.disk_gb * 0.001) * 0.5
+               ) as live_cost
+               FROM fed_delegations d
+               WHERE d.peer_id=? AND d.status IN ('running', 'provisioning', 'paused')""",
+            (peer_id,)
+        ).fetchone()
+        live_cost = live_delegs["live_cost"] or 0.0
+
+        # Costo estimado de la nueva delegación (1 hora)
+        estimated_cost = vm_hourly_cost(body.cpu, body.ram_mb, body.disk_gb, interruptible=True)
+        total_debt = ledger_debt + live_cost + estimated_cost
+
+        if total_debt > peer_row["max_debt_credits"]:
+            c.execute("ROLLBACK")
+            raise HTTPException(402, f"deuda total excede límite ({ledger_debt:.2f} + {live_cost:.2f} + {estimated_cost:.2f} > {peer_row['max_debt_credits']:.2f})")
+        # Insert recurso
+        cur = c.execute(
+            """INSERT INTO resources
+               (client_id, kind, ref_id, name, cpu, ram_mb, disk_gb,
+                status, host_id, node_id, interruptible)
+               SELECT ?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS (
+                 SELECT 1 FROM resources WHERE kind='vm' AND ref_id=? AND status NOT IN ('deleted','failed'))""",
+            (tech_user, "vm", str(vmid), name, body.cpu, body.ram_mb, body.disk_gb,
+             "provisioning", host_id, node["id"], 1, str(vmid))
+        )
+        if not cur.rowcount:
+            c.execute("ROLLBACK")
+            raise HTTPException(409, "vmid ya ocupado")
+
+        # Insert delegación
+        c.execute(
+            """INSERT INTO fed_delegations
+               (delegation_id, peer_id, user_ref, cpu, ram_mb, disk_gb,
+                status, local_vmid)
+               VALUES (?, ?, ?, ?, ?, ?, 'provisioning', ?)""",
+            (body.delegation_id, peer_id, body.user_ref,
+             body.cpu, body.ram_mb, body.disk_gb, str(vmid))
+        )
+
+        # W7.1: enqueue job igual que POST /vm
+        jobqueue.enqueue(
+            c,
+            kind="provision_vm",
+            resource_ref=str(vmid),
+            client_id=tech_user,
+            node_id=node["id"],
+            payload={
+                "vmid": vmid,
+                "name": name,
+                "ip": ip,
+                "host_id": host_id,
+                "is_gpu": False,
+                "mapping_id": None,
+                "cpu": body.cpu,
+                "ram_gb": body.ram_mb // 1024 or 1,
+                "disk_gb": body.disk_gb,
+                "image": TEMPLATE,
+                "gpu_model": "",
+                "ssh_keys": _sanitize_ssh_keys(body.ssh_keys),
+                "delegation_id": body.delegation_id,  # para actualizar fed_delegations
+            }
+        )
+
+    # Despertar al worker
+    _wake_provision_worker()
+
+    # W7.1: Responder con status=provisioning (el consumer hace poll)
+    return _fed_signed_response({
+        "delegation_id": body.delegation_id,
+        "status": "provisioning",
+        "ssh_reach": {},
+    }, request)
+
+
+@app.get("/fed/v1/delegations/{delegation_id}")
+async def fed_get_delegation(delegation_id: str, request: Request):
+    """Estado de una delegación (W7.1: respuesta firmada)."""
+    if not _fed_has_peers():
+        raise HTTPException(404, "federación no habilitada")
+
+    auth = _fed_auth(request)
+    await _fed_verify_signature(request, auth["peer_row"])
+    peer_id = auth["peer_id"]
+
+    with db() as c:
+        row = c.execute(
+            "SELECT d.*, r.status as vm_status FROM fed_delegations d "
+            "LEFT JOIN resources r ON r.ref_id = d.local_vmid AND r.kind = 'vm' "
+            "WHERE d.delegation_id=? AND d.peer_id=?",
+            (delegation_id, peer_id)
+        ).fetchone()
+
+    if not row:
+        raise HTTPException(404, "delegación no encontrada")
+
+    # W7.2: actualizar last_seen_at cuando el consumer consulta (mantiene el lease)
+    with db() as c:
+        c.execute(
+            "UPDATE fed_delegations SET last_seen_at=datetime('now') WHERE delegation_id=?",
+            (delegation_id,)
+        )
+
+    # W7.1: actualizar ssh_reach desde _ssh_target_for_vm si está running
+    vmid = int(row["local_vmid"]) if row["local_vmid"] else None
+    ssh_reach = json.loads(row["ssh_reach_json"] or "{}")
+    vm_status = row["vm_status"] or row["status"]
+
+    if vmid and vm_status == "running" and not ssh_reach:
+        tgt = _ssh_target_for_vm(vmid)
+        if tgt:
+            ssh_reach = {"host": tgt["host"], "port": tgt["port"]}
+            with db() as c:
+                c.execute(
+                    "UPDATE fed_delegations SET ssh_reach_json=? WHERE delegation_id=?",
+                    (json.dumps(ssh_reach), delegation_id)
+                )
+
+    return _fed_signed_response({
+        "delegation_id": row["delegation_id"],
+        "status": vm_status,
+        "ssh_reach": ssh_reach,
+    }, request)
+
+
+@app.post("/fed/v1/delegations/{delegation_id}/start")
+async def fed_start_delegation(delegation_id: str, request: Request):
+    """Start de una delegación (W7.1: respuesta firmada)."""
+    if not _fed_has_peers():
+        raise HTTPException(404, "federación no habilitada")
+
+    auth = _fed_auth(request)
+    await _fed_verify_signature(request, auth["peer_row"])
+    peer_id = auth["peer_id"]
+
+    with db() as c:
+        row = c.execute(
+            "SELECT * FROM fed_delegations WHERE delegation_id=? AND peer_id=?",
+            (delegation_id, peer_id)
+        ).fetchone()
+
+    if not row:
+        raise HTTPException(404, "delegación no encontrada")
+
+    vmid = int(row["local_vmid"])
+    tech_user = f"fed:{peer_id}"
+
+    # Start vía _admin_vm_action
+    result = await _admin_vm_action(vmid, "start", client_id=tech_user)
+
+    with db() as c:
+        c.execute(
+            "UPDATE fed_delegations SET status='running', updated_at=datetime('now') WHERE delegation_id=?",
+            (delegation_id,)
+        )
+
+    return _fed_signed_response({"delegation_id": delegation_id, "status": "running"}, request)
+
+
+@app.post("/fed/v1/delegations/{delegation_id}/stop")
+async def fed_stop_delegation(delegation_id: str, request: Request):
+    """Stop de una delegación (W7.1: respuesta firmada)."""
+    if not _fed_has_peers():
+        raise HTTPException(404, "federación no habilitada")
+
+    auth = _fed_auth(request)
+    await _fed_verify_signature(request, auth["peer_row"])
+    peer_id = auth["peer_id"]
+
+    with db() as c:
+        row = c.execute(
+            "SELECT * FROM fed_delegations WHERE delegation_id=? AND peer_id=?",
+            (delegation_id, peer_id)
+        ).fetchone()
+
+    if not row:
+        raise HTTPException(404, "delegación no encontrada")
+
+    vmid = int(row["local_vmid"])
+    tech_user = f"fed:{peer_id}"
+
+    result = await _admin_vm_action(vmid, "stop", client_id=tech_user)
+
+    with db() as c:
+        c.execute(
+            "UPDATE fed_delegations SET status='stopped', updated_at=datetime('now') WHERE delegation_id=?",
+            (delegation_id,)
+        )
+
+    return _fed_signed_response({"delegation_id": delegation_id, "status": "stopped"}, request)
+
+
+@app.post("/fed/v1/delegations/{delegation_id}/delete")
+async def fed_delete_delegation(delegation_id: str, request: Request):
+    """Delete de una delegación (W7.1: respuesta firmada)."""
+    if not _fed_has_peers():
+        raise HTTPException(404, "federación no habilitada")
+
+    auth = _fed_auth(request)
+    await _fed_verify_signature(request, auth["peer_row"])
+    peer_id = auth["peer_id"]
+
+    with db() as c:
+        row = c.execute(
+            "SELECT * FROM fed_delegations WHERE delegation_id=? AND peer_id=?",
+            (delegation_id, peer_id)
+        ).fetchone()
+
+    if not row:
+        raise HTTPException(404, "delegación no encontrada")
+
+    vmid = int(row["local_vmid"])
+    tech_user = f"fed:{peer_id}"
+
+    # Delete via admin_force_delete_resource
+    try:
+        await admin_force_delete_resource("vm", str(vmid))
+    except Exception:
+        pass  # Ya borrada o error del backend (irrelevante para la delegación)
+
+    with db() as c:
+        c.execute(
+            "UPDATE fed_delegations SET status='deleted', updated_at=datetime('now') WHERE delegation_id=?",
+            (delegation_id,)
+        )
+
+    return _fed_signed_response({"delegation_id": delegation_id, "status": "deleted"}, request)
+
+
+class UsageReportBody(BaseModel):
+    seq: int
+    prev_hash: str
+    delegation_id: str
+    period_from: str
+    period_to: str
+    cpu: int
+    ram_mb: int
+    credits: float
+    signature: str
+
+
+# W7.2: Tolerancia de créditos en UsageReports (default 5%)
+FED_USAGE_TOLERANCE = float(os.environ.get("FED_USAGE_TOLERANCE", "0.05"))
+
+
+@app.post("/fed/v1/usage-reports")
+async def fed_receive_usage_report(request: Request, body: UsageReportBody):
+    """Recibe un reporte de uso del provider (nosotros somos consumer).
+
+    W7.1:
+    - Verifica la firma del provider con su public_key
+    - Verifica que prev_hash sea el hash del asiento anterior
+    - Contra-firma y devuelve la contra-firma
+
+    W7.2:
+    - Valida que credits <= esperado * (1 + FED_USAGE_TOLERANCE)
+    - Valida que cpu/ram_mb coincidan con la delegación
+    - Si es inflado: status='disputed', sin contra-firma, 409
+    - Rechaza período futuro o solapado
+    """
+    if not _fed_has_peers():
+        raise HTTPException(404, "federación no habilitada")
+
+    auth = _fed_auth(request)
+    await _fed_verify_signature(request, auth["peer_row"])
+    peer_id = auth["peer_id"]
+    peer_row = auth["peer_row"]
+
+    # Solo providers envían reportes
+    if peer_row["role"] not in ("provider", "both"):
+        raise HTTPException(403, f"peer {peer_id} no es provider")
+
+    # Verificar que tenemos la delegación
+    with db() as c:
+        deleg = c.execute(
+            "SELECT * FROM fed_delegations WHERE delegation_id=? AND peer_id=?",
+            (body.delegation_id, peer_id)
+        ).fetchone()
+
+    if not deleg:
+        raise HTTPException(404, f"delegación {body.delegation_id} no encontrada")
+
+    # W7.2: Validar que cpu/ram coinciden con la delegación
+    if body.cpu != deleg["cpu"] or body.ram_mb != deleg["ram_mb"]:
+        raise HTTPException(400, f"cpu/ram no coinciden (delegación: {deleg['cpu']}/{deleg['ram_mb']}, reporte: {body.cpu}/{body.ram_mb})")
+
+    # W7.2: Validar que el período no sea futuro
+    try:
+        period_from_ts = lifecycle.parse_utc_datetime(body.period_from.replace("T", " ").split(".")[0])
+        period_to_ts = lifecycle.parse_utc_datetime(body.period_to.replace("T", " ").split(".")[0])
+    except Exception:
+        raise HTTPException(400, "período inválido")
+
+    now = time.time()
+    if period_to_ts > now + 60:  # 1 minuto de tolerancia
+        raise HTTPException(400, f"período futuro rechazado (period_to > now + 60s)")
+
+    # Verificar seq
+    with db() as c:
+        last = federation.get_last_ledger_entry(c, peer_id)
+
+    expected_seq = (last["seq"] + 1) if last else 1
+    if body.seq != expected_seq:
+        raise HTTPException(409, f"seq incorrecto (esperado {expected_seq}, recibido {body.seq})")
+
+    # W7.1: Verificar prev_hash (cadena de hashes)
+    if last:
+        # El hash del último asiento
+        last_entry_hash = federation.compute_entry_hash(
+            last["peer_id"], last["seq"], last["delegation_id"],
+            last["period_from"], last["period_to"],
+            last["cpu"], last["ram_mb"], last["credits"], last["prev_hash"]
+        )
+        expected_prev = f"sha256:{last_entry_hash}"
+    else:
+        expected_prev = "genesis"
+
+    if body.prev_hash != expected_prev:
+        raise HTTPException(400, f"prev_hash incorrecto (esperado {expected_prev[:40]}..., recibido {body.prev_hash[:40]}...)")
+
+    # W7.2: Validar que el período no se solapa con asientos anteriores de esta delegación
+    with db() as c:
+        overlap = c.execute(
+            """SELECT seq FROM fed_ledger
+               WHERE peer_id=? AND delegation_id=? AND status IN ('confirmed', 'disputed')
+               AND NOT (period_to <= ? OR period_from >= ?)""",
+            (peer_id, body.delegation_id, body.period_from, body.period_to)
+        ).fetchone()
+    if overlap:
+        raise HTTPException(409, f"período se solapa con asiento seq={overlap['seq']}")
+
+    # Calcular hash del asiento nuevo
+    entry_hash = federation.compute_entry_hash(
+        peer_id, body.seq, body.delegation_id,
+        body.period_from, body.period_to,
+        body.cpu, body.ram_mb, body.credits, body.prev_hash
+    )
+
+    # W7.1: Verificar firma del provider
+    if not federation.verify_signature(peer_row["public_key"], entry_hash.encode(), body.signature):
+        raise HTTPException(401, "firma del UsageReport inválida")
+
+    # Idempotencia: si ya existe el asiento, retornar ok
+    with db() as c:
+        existing = c.execute(
+            "SELECT consumer_signature, status FROM fed_ledger WHERE peer_id=? AND seq=?",
+            (peer_id, body.seq)
+        ).fetchone()
+
+    if existing:
+        return _fed_signed_response({
+            "status": existing["status"],
+            "seq": body.seq,
+            "consumer_signature": existing["consumer_signature"]
+        }, request)
+
+    # W7.2: Calcular créditos esperados basado en nuestro registro de running time
+    # Usamos el período reportado y la tasa del acuerdo
+    period_seconds = max(0, period_to_ts - period_from_ts)
+    period_hours = period_seconds / 3600
+    hourly_cost = vm_hourly_cost(deleg["cpu"], deleg["ram_mb"], deleg["disk_gb"], interruptible=True)
+    credit_rate = peer_row.get("credit_rate", 1.0)
+    expected_credits = period_hours * hourly_cost * credit_rate
+
+    # W7.2: Si credits > esperado * (1 + tolerancia), marcar como disputed
+    max_allowed = expected_credits * (1 + FED_USAGE_TOLERANCE)
+    if body.credits > max_allowed:
+        # Guardar como disputed, SIN contra-firma
+        with db() as c:
+            c.execute(
+                """INSERT INTO fed_ledger
+                   (peer_id, seq, prev_hash, delegation_id, period_from, period_to,
+                    cpu, ram_mb, credits, provider_signature, consumer_signature, status, entry_hash)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'disputed', ?)""",
+                (peer_id, body.seq, body.prev_hash, body.delegation_id,
+                 body.period_from, body.period_to, body.cpu, body.ram_mb,
+                 body.credits, body.signature, entry_hash)
+            )
+        raise HTTPException(409, detail={
+            "status": "disputed",
+            "expected": expected_credits,
+            "reported": body.credits,
+            "tolerance": FED_USAGE_TOLERANCE,
+        })
+
+    # Contra-firmar y guardar
+    consumer_sig = federation.sign_message(entry_hash.encode())
+
+    with db() as c:
+        c.execute(
+            """INSERT INTO fed_ledger
+               (peer_id, seq, prev_hash, delegation_id, period_from, period_to,
+                cpu, ram_mb, credits, provider_signature, consumer_signature, status, entry_hash)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'confirmed', ?)""",
+            (peer_id, body.seq, body.prev_hash, body.delegation_id,
+             body.period_from, body.period_to, body.cpu, body.ram_mb,
+             body.credits, body.signature, consumer_sig, entry_hash)
+        )
+
+    return _fed_signed_response({
+        "status": "confirmed",
+        "seq": body.seq,
+        "consumer_signature": consumer_sig
+    }, request)
+
+
+# ─── W7.1: Emisión de UsageReports (provider) ────────────────────────────
+FED_USAGE_INTERVAL = int(os.environ.get("FED_USAGE_INTERVAL", "3600"))  # segundos
+
+# W7.2: Tiempo sin consulta del consumer antes de que el provider borre la delegación
+FED_DELEGATION_LEASE_SECONDS = int(os.environ.get("FED_DELEGATION_LEASE_SECONDS", "3600"))
+
+
+async def fed_usage_report_loop():
+    """W7.1: Emite UsageReports a los consumers por cada delegación con uso nuevo."""
+    import logging
+    log = logging.getLogger("fed_usage")
+
+    # Esperar un poco antes del primer tick
+    await asyncio.sleep(5)
+
+    while True:
+        try:
+            await _fed_usage_report_tick()
+        except Exception as e:
+            import traceback
+            log.error(f"fed_usage_report_loop: {e}\n{traceback.format_exc()}")
+        await asyncio.sleep(FED_USAGE_INTERVAL)
+
+
+async def _fed_usage_report_tick():
+    """Una vuelta del emisor de UsageReports.
+
+    W7.2: También limpia delegaciones abandonadas (sin consulta del consumer por FED_DELEGATION_LEASE_SECONDS).
+    """
+    import logging
+    log = logging.getLogger("fed_usage")
+
+    # W7.2: Limpiar delegaciones abandonadas (provider-side)
+    await _cleanup_abandoned_delegations(log)
+
+    with db() as c:
+        # Delegaciones donde somos PROVIDER (el peer es 'consumer')
+        delegs = c.execute("""
+            SELECT d.*, p.endpoint, p.public_key
+            FROM fed_delegations d
+            JOIN fed_peers p ON p.peer_id = d.peer_id
+            WHERE d.status IN ('running', 'stopped', 'paused')
+              AND p.role IN ('consumer', 'both')
+              AND p.enabled = 1
+        """).fetchall()
+
+    # Obtener nuestra identidad (somos el provider)
+    our_instance_id = federation.get_instance_id()
+
+    for deleg in delegs:
+        consumer_peer_id = deleg["peer_id"]  # El peer es el consumer
+        delegation_id = deleg["delegation_id"]
+        local_vmid = deleg["local_vmid"]
+
+        # Calcular uso desde el último reporte
+        with db() as c:
+            # Obtener recurso y su estado
+            res = c.execute(
+                "SELECT * FROM resources WHERE kind='vm' AND ref_id=?",
+                (local_vmid,)
+            ).fetchone()
+            if not res or res["status"] in ("deleted", "failed"):
+                continue
+
+            # Obtener último asiento para este peer/delegación
+            # W7.1: El ledger usa NUESTRO instance_id como peer_id (el consumer nos ve como peer)
+            last = c.execute(
+                """SELECT * FROM fed_ledger WHERE peer_id=? AND delegation_id=?
+                   ORDER BY seq DESC LIMIT 1""",
+                (our_instance_id, delegation_id)
+            ).fetchone()
+
+        # Período: desde el último reporte o creación de la delegación
+        if last:
+            period_from = last["period_to"]
+            last_seq = last["seq"]
+            last_entry_hash = federation.compute_entry_hash(
+                last["peer_id"], last["seq"], last["delegation_id"],
+                last["period_from"], last["period_to"],
+                last["cpu"], last["ram_mb"], last["credits"], last["prev_hash"]
+            )
+            prev_hash = f"sha256:{last_entry_hash}"
+        else:
+            period_from = deleg["created_at"]
+            last_seq = 0
+            prev_hash = "genesis"
+
+        # W7.2: Usar timestamp consistente para period_to y cálculo de horas
+        # Truncar a segundos enteros para coincidir con cómo el consumer parsea el string
+        to_ts = int(time.time())
+        period_to = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(to_ts))
+
+        # Calcular créditos (W7.1: excluir horas pausadas)
+        # Simplificado: si está paused ahora, no cobrar este período
+        if res["status"] == "paused":
+            continue
+
+        # Calcular costo del período
+        try:
+            from_ts = lifecycle.parse_utc_datetime(period_from.replace("T", " ").split(".")[0])
+        except Exception:
+            from_ts = to_ts - FED_USAGE_INTERVAL
+        hours = max(0, (to_ts - from_ts) / 3600)
+
+        # Usar la tasa del acuerdo
+        with db() as c:
+            peer = c.execute("SELECT credit_rate FROM fed_peers WHERE peer_id=?", (consumer_peer_id,)).fetchone()
+        credit_rate = peer["credit_rate"] if peer else 1.0
+
+        # Costo base por hora (con descuento interrumpible)
+        hourly_cost = vm_hourly_cost(deleg["cpu"], deleg["ram_mb"], deleg["disk_gb"], interruptible=True)
+        credits = hours * hourly_cost * credit_rate
+
+        if credits < 0.0001:
+            continue  # Sin uso significativo
+
+        # Crear asiento
+        # W7.1: El peer_id en el hash es NUESTRO instance_id (somos el provider)
+        # El consumer también usa nuestro instance_id (lo saca de X-Fed-Instance)
+        new_seq = last_seq + 1
+        entry_hash = federation.compute_entry_hash(
+            our_instance_id, new_seq, delegation_id,
+            period_from, period_to,
+            deleg["cpu"], deleg["ram_mb"], credits, prev_hash
+        )
+
+        # Firmar el asiento
+        provider_sig = federation.sign_message(entry_hash.encode())
+
+        # Enviar al consumer
+        try:
+            # Obtener endpoint del consumer
+            with db() as c:
+                peer_row = c.execute("SELECT * FROM fed_peers WHERE peer_id=?", (consumer_peer_id,)).fetchone()
+            if not peer_row:
+                continue
+
+            body = {
+                "seq": new_seq,
+                "prev_hash": prev_hash,
+                "delegation_id": delegation_id,
+                "period_from": period_from,
+                "period_to": period_to,
+                "cpu": deleg["cpu"],
+                "ram_mb": deleg["ram_mb"],
+                "credits": credits,
+                "signature": provider_sig,
+            }
+
+            # Request firmado al consumer
+            body_bytes = json.dumps(body).encode()
+            headers = federation.sign_request("POST", "/fed/v1/usage-reports", body_bytes)
+            headers["Content-Type"] = "application/json"
+
+            verify = not federation.FED_ALLOW_HTTP_FOR_TESTS
+            async with httpx.AsyncClient(verify=verify, timeout=30) as client:
+                r = await client.post(
+                    f"{peer_row['endpoint']}/fed/v1/usage-reports",
+                    headers=headers,
+                    content=body_bytes
+                )
+
+            if r.status_code >= 400:
+                log.warning(f"fed_usage: consumer {consumer_peer_id} rechazó reporte: {r.status_code} {r.text[:200]}")
+                continue
+
+            # Verificar firma de la respuesta
+            resp_sig = r.headers.get("X-Fed-Signature")
+            if not resp_sig:
+                log.warning(f"fed_usage: respuesta de {consumer_peer_id} sin firma")
+                continue
+
+            # Parsear respuesta
+            resp_data = r.json()
+            consumer_sig = resp_data.get("consumer_signature")
+
+            if not consumer_sig:
+                log.warning(f"fed_usage: respuesta de {consumer_peer_id} sin contra-firma")
+                continue
+
+            # Guardar asiento con ambas firmas
+            # W7.1: El peer_id es nuestro instance_id (para coincidir con el consumer)
+            with db() as c:
+                c.execute(
+                    """INSERT OR REPLACE INTO fed_ledger
+                       (peer_id, seq, prev_hash, delegation_id, period_from, period_to,
+                        cpu, ram_mb, credits, provider_signature, consumer_signature, status, entry_hash)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'confirmed', ?)""",
+                    (our_instance_id, new_seq, prev_hash, delegation_id,
+                     period_from, period_to, deleg["cpu"], deleg["ram_mb"],
+                     credits, provider_sig, consumer_sig, entry_hash)
+                )
+
+            log.info(f"fed_usage: reporte {new_seq} para delegación {delegation_id} confirmado ({credits:.4f} cr)")
+
+        except Exception as e:
+            log.warning(f"fed_usage: error enviando reporte a {peer_id}: {e}")
+
+
+async def _cleanup_abandoned_delegations(log):
+    """W7.2: Provider borra delegaciones sin consulta del consumer por FED_DELEGATION_LEASE_SECONDS.
+
+    Si una delegación no recibe ninguna consulta firmada del consumer durante el lease,
+    el provider la borra (VM vía lifecycle + driver) y deja de reportar uso.
+    """
+    with db() as c:
+        # Delegaciones donde somos PROVIDER sin actividad reciente
+        abandoned = c.execute("""
+            SELECT d.*, p.endpoint
+            FROM fed_delegations d
+            JOIN fed_peers p ON p.peer_id = d.peer_id
+            WHERE d.status IN ('running', 'stopped', 'paused', 'provisioning')
+              AND p.role IN ('consumer', 'both')
+              AND d.last_seen_at IS NOT NULL
+              AND (julianday('now') - julianday(d.last_seen_at)) * 86400 > ?
+        """, (FED_DELEGATION_LEASE_SECONDS,)).fetchall()
+
+    for deleg in abandoned:
+        delegation_id = deleg["delegation_id"]
+        local_vmid = deleg["local_vmid"]
+        peer_id = deleg["peer_id"]
+        tech_user = f"fed:{peer_id}"
+
+        log.warning(f"fed_lease: delegación {delegation_id} sin actividad por > {FED_DELEGATION_LEASE_SECONDS}s, borrando")
+
+        try:
+            # Borrar la VM
+            await admin_force_delete_resource("vm", str(local_vmid))
+        except HTTPException:
+            pass  # Ya borrada
+
+        # Marcar delegación como deleted
+        with db() as c:
+            c.execute(
+                "UPDATE fed_delegations SET status='deleted', updated_at=datetime('now') WHERE delegation_id=?",
+                (delegation_id,)
+            )
+
+
+# ─── Arranque del facturador de créditos y heartbeat ────────────────────
 @app.on_event("startup")
-async def _start_credit_billing():
+async def _start_background_loops():
     asyncio.create_task(credit_billing_loop())
+    asyncio.create_task(node_heartbeat_loop())
+    asyncio.create_task(fed_usage_report_loop())

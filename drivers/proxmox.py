@@ -1,0 +1,680 @@
+"""ProxmoxDriver: implementación de NodeDriver para Proxmox VE.
+
+Este driver encapsula TODAS las llamadas a la API de Proxmox. Las funciones
+pve_get, pve_post, pve_delete, pve_put, pve_get_sync que antes estaban
+en app.py ahora viven aquí.
+
+El node_name sale de la fila `nodes` (con PVE_NODE como default para
+migración), no de una constante global.
+
+W4.3 B1: Token multinodo:
+- Si hay token_ref, se lee el env con ese nombre (formato completo user@realm!tokenid=uuid).
+- Si falta token_ref para pve-1, se usan los globales por compat.
+- Un token_ref que apunta a un env inexistente falla con motivo claro.
+- token_ref restringido a ^(PVE_TOKEN__|HARVESTER_TOKEN__)[A-Za-z0-9_]+$ o HARVESTER_TOKEN_VAL.
+- pve_node: columna nueva (default 'proxmox'); si vacía, se autodescubre con GET /nodes.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import ssl
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Optional
+
+import httpx
+
+from .base import DriverError, Capabilities
+
+
+# ─── Configuración (defaults de migración) ────────────────────────────────
+# Estos valores se usan como fallback si la fila `nodes` no tiene endpoint/token
+_PVE_HOST = os.environ.get("PVE_HOST", "https://pve.example:8006")
+_PVE_NODE = "proxmox"  # nombre del nodo en PVE
+_PVE_USER = "root@pam"
+_PVE_TOKEN = "cloud-api"
+_PVE_TOKEN_VAL = os.environ.get("PVE_TOKEN_VAL", "")
+
+# GPU passthrough
+GPU_VENDOR = "0x10de"  # NVIDIA
+GPU_MAP_PREFIX = "cloud-gpu"
+
+# W4.3 B1: Patrón permitido para token_ref (evita exfiltración de secretos arbitrarios)
+# Solo acepta: PVE_TOKEN__<suffix>, HARVESTER_TOKEN__<suffix>, HARVESTER_TOKEN_VAL (legacy)
+_TOKEN_REF_PATTERN = re.compile(r"^(PVE_TOKEN__|HARVESTER_TOKEN__)[A-Za-z0-9_]+$")
+_TOKEN_REF_LEGACY = "HARVESTER_TOKEN_VAL"  # único valor legacy permitido
+
+
+def _resolve_token(node_row: dict) -> str:
+    """Resuelve el token de autenticación para un nodo PVE.
+
+    W4.3 B1:
+    - Si hay token_ref, debe coincidir con _TOKEN_REF_PATTERN o ser _TOKEN_REF_LEGACY.
+    - Se lee el valor del env con ese nombre.
+    - El valor debe tener formato completo: user@realm!tokenid=uuid.
+    - Si token_ref apunta a un env inexistente, falla con motivo claro (no cae al global).
+    - Si no hay token_ref, solo para pve-1 se usan los globales (compat).
+
+    Returns: valor del token listo para el header Authorization
+    Raises: DriverError si el token_ref es inválido o el env no existe
+    """
+    token_ref = node_row.get("token_ref", "").strip()
+    node_id = node_row.get("id", "pve-1")
+
+    if token_ref:
+        # Validar que token_ref es un nombre de variable permitido
+        if token_ref != _TOKEN_REF_LEGACY and not _TOKEN_REF_PATTERN.match(token_ref):
+            raise DriverError(400, f"token_ref '{token_ref}' no permitido; "
+                                   f"debe coincidir con PVE_TOKEN__* o HARVESTER_TOKEN__* "
+                                   f"(evita exfiltración de secretos)")
+
+        # Leer el env
+        val = os.environ.get(token_ref, "")
+        if not val:
+            raise DriverError(503, f"nodo {node_id}: variable {token_ref} no definida o vacía")
+
+        return val
+
+    # Sin token_ref: solo para pve-1 se usan los globales por compat
+    if node_id == "pve-1":
+        return _PVE_TOKEN_VAL
+
+    # Otro nodo sin token_ref: error explícito
+    raise DriverError(503, f"nodo {node_id}: falta token_ref (no hay default para nodos != pve-1)")
+
+
+def _build_auth_header(token_val: str) -> str:
+    """Construye el header Authorization para PVE.
+
+    W4.3 B1: Si el token_val tiene formato completo (user@realm!tokenid=uuid),
+    se usa directamente. Si no, se asume el formato legacy y se construye
+    con los globales _PVE_USER y _PVE_TOKEN.
+
+    Returns: valor para el header Authorization (ej: "PVEAPIToken=user@realm!tokenid=uuid")
+    """
+    # El formato completo tiene '!' y '=' (user@realm!tokenid=uuid)
+    if "!" in token_val and "=" in token_val:
+        return f"PVEAPIToken={token_val}"
+
+    # Formato legacy: solo el uuid, construir con globals
+    return f"PVEAPIToken={_PVE_USER}!{_PVE_TOKEN}={token_val}"
+
+
+class ProxmoxDriver:
+    """Driver de Proxmox VE para un nodo específico.
+
+    Implementa NodeDriver y encapsula todas las llamadas pve_* que antes
+    estaban dispersas en app.py (42 call-sites fuera de PVEProvider).
+
+    W4.3 B1: Soporta token_ref y pve_node por fila (multinodo real).
+    """
+    kind = "pve"
+    IMPLEMENTED = True
+
+    def __init__(self, node_row: dict):
+        """Inicializa el driver con la fila de `nodes`.
+
+        node_row: fila de la tabla nodes (dict con id, kind, endpoint, token_ref, pve_node, ...)
+
+        W4.3 B1:
+        - Token: se resuelve de token_ref (env) o globales (solo pve-1 por compat).
+        - pve_node: nombre del nodo en PVE para los paths /nodes/{node}/... ;
+          si no viene, se usa el default _PVE_NODE. El autodescubrimiento
+          se hace en probe() si se necesita.
+        """
+        self._node_row = node_row
+        self._node_id = node_row.get("id", "pve-1")
+        # El endpoint de la API (default: PVE_HOST global)
+        self._base_url = (node_row.get("endpoint") or "").rstrip("/") or _PVE_HOST
+        # W4.3 B1: Nombre del nodo en PVE (columna pve_node o default)
+        self._node_name = node_row.get("pve_node") or _PVE_NODE
+        # W4.3 B1: Token de autenticación (resuelto de token_ref)
+        self._token_val = _resolve_token(node_row)
+        
+    # ─── Propiedades ──────────────────────────────────────────────────────
+    
+    @property
+    def node_id(self) -> str:
+        return self._node_id
+    
+    @property
+    def node_name(self) -> str:
+        return self._node_name
+    
+    @property
+    def base_url(self) -> str:
+        return self._base_url
+    
+    # ─── HTTP helpers (movidos desde app.py) ──────────────────────────────
+
+    def _headers(self) -> dict:
+        """W4.3 B1: Usa _build_auth_header para soportar formato completo o legacy."""
+        return {"Authorization": _build_auth_header(self._token_val)}
+    
+    async def _get(self, path: str) -> dict:
+        """GET a la API de PVE."""
+        async with httpx.AsyncClient(verify=False, timeout=30) as c:
+            r = await c.get(f"{self._base_url}/api2/json{path}", headers=self._headers())
+        if r.status_code >= 400:
+            raise DriverError(502, f"PVE error {r.status_code}: {r.text[:200]}")
+        return r.json()
+    
+    async def _post(self, path: str, data: dict) -> dict:
+        """POST a la API de PVE."""
+        async with httpx.AsyncClient(verify=False, timeout=120) as c:
+            r = await c.post(f"{self._base_url}/api2/json{path}", headers=self._headers(), data=data)
+        if r.status_code >= 400:
+            raise DriverError(502, f"PVE error {r.status_code}: {r.text[:200]}")
+        return r.json()
+    
+    async def _delete(self, path: str) -> dict:
+        """DELETE a la API de PVE."""
+        async with httpx.AsyncClient(verify=False, timeout=120) as c:
+            r = await c.delete(f"{self._base_url}/api2/json{path}", headers=self._headers())
+        if r.status_code >= 400:
+            raise DriverError(502, f"PVE error {r.status_code}: {r.text[:200]}")
+        return r.json()
+    
+    async def _put(self, path: str, data: dict) -> dict:
+        """PUT a la API de PVE."""
+        async with httpx.AsyncClient(verify=False, timeout=120) as c:
+            r = await c.put(f"{self._base_url}/api2/json{path}", headers=self._headers(), data=data)
+        if r.status_code >= 400:
+            raise DriverError(502, f"PVE error {r.status_code}: {r.text[:200]}")
+        return r.json()
+    
+    def _get_sync(self, path: str) -> dict:
+        """GET síncrono (para probe, que es sync)."""
+        url = f"{self._base_url}/api2/json{path}"
+        req = urllib.request.Request(url, headers=self._headers())
+        try:
+            ctx = ssl._create_unverified_context()
+            with urllib.request.urlopen(req, timeout=15, context=ctx) as r:
+                return json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            raise DriverError(502, f"PVE {e.code}")
+    
+    # ─── Consultas ────────────────────────────────────────────────────────
+    
+    async def exists_map(self, strict: bool = False) -> dict[str, str]:
+        """vmid(str)->kind de lo que existe en PVE.
+        
+        /cluster/resources devuelve una LISTA plana de items
+        {'type':'lxc'|'qemu'|..., 'vmid':N, ...}.
+        """
+        out = {}
+        try:
+            res = await self._get("/cluster/resources")
+        except DriverError:
+            if strict:
+                raise
+            return out
+        data = res.get("data") if isinstance(res, dict) else None
+        if strict and not isinstance(data, list):
+            raise DriverError(502, "PVE /cluster/resources sin lista de data")
+        items = data if isinstance(data, list) else []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            t = item.get("type")
+            if t in ("lxc", "qemu") and item.get("vmid") is not None:
+                out[str(item["vmid"])] = t
+        return out
+    
+    async def detect_kind(self, vmid: int, fallback: str = "") -> str:
+        """Kind REAL del vmid en PVE ('qemu'/'lxc'), o 'ninguno' si no existe."""
+        kind = (await self.exists_map()).get(str(vmid))
+        return kind or "ninguno"
+    
+    async def status(self, vmid: int, kind: str = "") -> dict:
+        """Estado actual de una VM/container."""
+        if not kind:
+            kind = await self.detect_kind(vmid, "lxc")
+            if kind == "ninguno":
+                return {"status": "absent"}
+        try:
+            st = await self._get(f"/nodes/{self._node_name}/{kind}/{vmid}/status/current")
+            return st.get("data", {}) or {}
+        except DriverError:
+            return {"status": "absent"}
+    
+    async def next_free_id(self, kind: str = "lxc", base: int = 6100,
+                          limit: int = 200, used: set = None) -> int:
+        """Siguiente vmid libre en el rango [base, base+limit)."""
+        used = used or set()
+        for i in range(base, base + limit):
+            if str(i) in used:
+                continue
+            try:
+                await self._get(f"/nodes/{self._node_name}/{kind}/{i}/config")
+                continue  # existe
+            except DriverError:
+                pass
+            # si es QEMU, también verificar que no hay LXC
+            if kind == "qemu":
+                try:
+                    await self._get(f"/nodes/{self._node_name}/lxc/{i}/config")
+                    continue
+                except DriverError:
+                    pass
+            return i
+        raise DriverError(500, "no hay vmid libre")
+    
+    # ─── Ciclo de vida ────────────────────────────────────────────────────
+    
+    async def start(self, vmid: int, kind: str = "") -> dict:
+        """Arranca una VM/container."""
+        if not kind:
+            kind = await self.detect_kind(vmid, "lxc")
+            if kind == "ninguno":
+                raise DriverError(404, f"VM {vmid} no existe en PVE")
+        await self._post(f"/nodes/{self._node_name}/{kind}/{vmid}/status/start", {})
+        return {"vmid": vmid, "status": "starting"}
+    
+    async def stop(self, vmid: int, kind: str = "") -> dict:
+        """Detiene una VM/container."""
+        if not kind:
+            kind = await self.detect_kind(vmid, "lxc")
+            if kind == "ninguno":
+                raise DriverError(404, f"VM {vmid} no existe en PVE")
+        await self._post(f"/nodes/{self._node_name}/{kind}/{vmid}/status/stop", {})
+        return {"vmid": vmid, "status": "stopping"}
+    
+    async def restart(self, vmid: int, kind: str = "") -> dict:
+        """Reinicia una VM/container (stop + start)."""
+        await self.stop(vmid, kind)
+        # Esperar un poco a que se detenga
+        for _ in range(10):
+            await asyncio.sleep(2)
+            st = await self.status(vmid, kind)
+            if st.get("status") == "stopped":
+                break
+        await self.start(vmid, kind)
+        return {"vmid": vmid, "status": "restarting"}
+    
+    async def destroy(self, vmid: int, kind: str = "") -> None:
+        """Destruye una VM/container (delete)."""
+        if not kind:
+            kind = await self.detect_kind(vmid, "lxc")
+            if kind == "ninguno":
+                return  # ya no existe
+        try:
+            await self._delete(f"/nodes/{self._node_name}/{kind}/{vmid}")
+        except DriverError as e:
+            if "does not exist" not in e.detail:
+                raise
+    
+    async def _vm_exists(self, vmid: int) -> bool:
+        """Cluster-wide: el vmid existe en PVE sin importar el kind."""
+        return str(vmid) in await self.exists_map()
+    
+    def _missing(self, e: DriverError) -> bool:
+        """True si el error indica que la VM/config ya no existe."""
+        det = str(e.detail)
+        return "does not exist" in det or "404" in det or "403" in det
+    
+    async def _gone(self, kind: str, vmid: int, retries: int = 14) -> bool:
+        """True si la VM desapareció de PVE; espera la tarea asíncrona."""
+        for _ in range(retries):
+            if not await self._vm_exists(vmid):
+                return True
+            await asyncio.sleep(5)
+        return False
+    
+    async def ensure_gone(self, vmid: int, kind: str = "") -> None:
+        """Garantiza que la VM/container no existe (stop + delete + verify).
+        
+        El kind del ledger NO es de fiar: se detecta el kind real en PVE.
+        """
+        real = await self.detect_kind(vmid, kind or "lxc")
+        if real == "ninguno":
+            return
+        kind = real
+        # detener
+        try:
+            await self._post(f"/nodes/{self._node_name}/{kind}/{vmid}/status/stop", {})
+            for _ in range(10):
+                try:
+                    st = await self._get(f"/nodes/{self._node_name}/{kind}/{vmid}/status/current")
+                except DriverError as e:
+                    if self._missing(e):
+                        if not await self._vm_exists(vmid):
+                            return
+                        kind = (await self.exists_map()).get(str(vmid), kind)
+                        break
+                    raise
+                if (st.get("data") or {}).get("status") == "stopped":
+                    break
+                await asyncio.sleep(3)
+        except DriverError as e:
+            if self._missing(e):
+                if not await self._vm_exists(vmid):
+                    return
+            elif "not running" not in str(e.detail).lower():
+                raise
+        # destruir
+        for attempt in range(2):
+            try:
+                await self._delete(f"/nodes/{self._node_name}/{kind}/{vmid}")
+                break
+            except DriverError as e:
+                if self._missing(e):
+                    if not await self._vm_exists(vmid):
+                        return
+                    real2 = (await self.exists_map()).get(str(vmid))
+                    if real2 and real2 != kind:
+                        kind = real2
+                        continue
+                    raise
+                if attempt == 0 and "running" in str(e.detail).lower():
+                    await asyncio.sleep(3)
+                    continue
+                raise
+        if not await self._gone(kind, vmid):
+            raise DriverError(500, f"la VM {vmid} sigue existiendo en PVE tras el borrado")
+    
+    # ─── GPU ──────────────────────────────────────────────────────────────
+    
+    async def _all_qemu_configs(self) -> dict:
+        """vmid -> config dict para todas las QEMU del cluster."""
+        try:
+            res = await self._get("/cluster/resources")
+            data = res.get("data")
+            vms = data if isinstance(data, list) else []
+        except DriverError:
+            return {}
+        out = {}
+        for v in vms:
+            if not isinstance(v, dict) or v.get("type") != "qemu":
+                continue
+            try:
+                c = await self._get(f"/nodes/{self._node_name}/qemu/{v['vmid']}/config")
+                out[v["vmid"]] = c.get("data", {}) or {}
+            except DriverError:
+                pass
+        return out
+    
+    async def _pci_mappings(self) -> dict:
+        """mapping id -> {addr, node, raw} para los mappings PCI del servicio."""
+        try:
+            res = await self._get("/cluster/mapping/pci")
+        except DriverError:
+            return {}
+        out = {}
+        for m in res.get("data", []):
+            if not m.get("id", "").startswith(GPU_MAP_PREFIX):
+                continue
+            for entry in m.get("map", []):
+                kv = dict(p.split("=", 1) for p in entry.split(",") if "=" in p)
+                out[m["id"]] = {"addr": kv.get("path"), "node": kv.get("node")}
+        return out
+    
+    def _gpu_model_label(self, device: str, device_name: str) -> str:
+        """Nombre amigable de la GPU para la UI."""
+        name = (device_name or "").strip()
+        m = re.search(r"\[([^\]]+)\]", name)
+        if m:
+            return m.group(1).strip()
+        if name:
+            return name
+        return f"GPU {device}"
+    
+    async def gpu_inventory(self) -> list:
+        """Inventario live de GPUs: [{addr, name, model, in_use_by: vmid|mapping|None}]."""
+        try:
+            # FIX: usar self._node_name en vez de hardcodear "proxmox"
+            pci = await self._get(f"/nodes/{self._node_name}/hardware/pci")
+            gpus = [d for d in pci.get("data", [])
+                    if d.get("vendor") == GPU_VENDOR
+                    and str(d.get("class", "")).startswith("0x03")]
+        except DriverError:
+            return []
+        qemu = await self._all_qemu_configs()
+        owner_by_addr, vm_by_mapping = {}, {}
+        for vmid, cfg in qemu.items():
+            for k, v in cfg.items():
+                if not str(k).startswith("hostpci"):
+                    continue
+                s = str(v)
+                if "mapping=" in s:
+                    vm_by_mapping[s.split("mapping=")[1].split(",")[0]] = vmid
+                else:
+                    for p in s.split(","):
+                        p = p.strip()
+                        if p.count(":") == 2:
+                            owner_by_addr[p] = vmid
+        mappings = await self._pci_mappings()
+        addr_by_mapping = {mid: info["addr"] for mid, info in mappings.items() if info.get("addr")}
+        out = []
+        for g in gpus:
+            addr = g["id"]
+            vm = owner_by_addr.get(addr)
+            if vm is None:
+                mid = next((m for m, a in addr_by_mapping.items() if a == addr), None)
+                if mid is not None:
+                    vm = vm_by_mapping.get(mid)
+            out.append({
+                "addr": addr, 
+                "name": g.get("device_name", ""),
+                "model": self._gpu_model_label(g.get("device", ""), g.get("device_name", "")),
+                "device": g.get("device", ""),
+                "subsystem_device": g.get("subsystem_device", ""),
+                "iommu": g.get("iommugroup"), 
+                "in_use_by": vm
+            })
+        return out
+    
+    async def free_gpus(self) -> list[dict]:
+        """Lista de GPUs libres en el nodo."""
+        inv = await self.gpu_inventory()
+        return [g for g in inv if g["in_use_by"] is None]
+    
+    def _gpu_pick_order(self, free: list, prefer_model: str) -> list:
+        """Ordena las GPUs libres: si pide un modelo, primero las que lo tengan."""
+        if not prefer_model:
+            return free
+        want = [g for g in free if g.get("model") == prefer_model]
+        rest = [g for g in free if g.get("model") != prefer_model]
+        return want + rest
+    
+    async def claim_gpu(self, prefer_model: str = "") -> dict:
+        """Reserva una GPU libre: crea el mapping PCI y devuelve {gpu, mapping_id}."""
+        inv = await self.gpu_inventory()
+        free = self._gpu_pick_order([g for g in inv if g["in_use_by"] is None], prefer_model)
+        if not free:
+            raise DriverError(409, "no hay GPUs disponibles en el cluster")
+        last_err = None
+        for g in free:
+            map_id = f"{GPU_MAP_PREFIX}-{g['addr'].replace(':', '-').replace('.', '-')}"
+            device = (g.get("device") or "").removeprefix("0x")
+            subsys = (g.get("subsystem_device") or "").removeprefix("0x")
+            vendor = GPU_VENDOR.removeprefix("0x")
+            entry = (f"node={self._node_name},path={g['addr']},id={vendor}:{device},"
+                     f"subsystem-id={vendor}:{subsys},iommugroup={g['iommu']}")
+            try:
+                await self._post("/cluster/mapping/pci", {"id": map_id, "map": entry})
+            except DriverError as e:
+                det = str(e.detail)
+                if "already defined" in det:
+                    maps = await self._pci_mappings()
+                    info = maps.get(map_id, {})
+                    referenced = False
+                    for cfg in (await self._all_qemu_configs()).values():
+                        for kk, vv in cfg.items():
+                            if str(kk).startswith("hostpci") and f"mapping={map_id}" in str(vv):
+                                referenced = True
+                                break
+                        if referenced:
+                            break
+                    if referenced:
+                        continue
+                    if info.get("addr") != g["addr"]:
+                        await self._delete(f"/cluster/mapping/pci/{map_id}")
+                        continue
+                    return {"gpu": g, "mapping_id": map_id}
+                last_err = e
+                continue
+            maps = await self._pci_mappings()
+            if maps.get(map_id, {}).get("addr") != g["addr"]:
+                await self._delete(f"/cluster/mapping/pci/{map_id}")
+                continue
+            return {"gpu": g, "mapping_id": map_id}
+        raise DriverError(409, "no hay GPUs disponibles en el cluster")
+    
+    async def release_gpu(self, mapping_id: str) -> None:
+        """Borra el mapping PCI (la GPU vuelve a estar libre)."""
+        try:
+            await self._delete(f"/cluster/mapping/pci/{mapping_id}")
+        except DriverError:
+            pass  # ya no existe
+    
+    # ─── Capacidad y salud ────────────────────────────────────────────────
+    
+    async def probe(self) -> dict:
+        """Estado del nodo (sync, para admin_probe_node)."""
+        st = self._get_sync(f"/nodes/{self._node_name}/status")
+        d = st.get("data") or {}
+        mem = d.get("memory") or {}
+        cpu = d.get("cpu") or {}
+        return {
+            "node": d.get("node"),
+            "mem_used": mem.get("used"),
+            "mem_total": mem.get("total"),
+            "cpu_load_1min": cpu.get("load_1min")
+        }
+    
+    # ─── Task waiting ─────────────────────────────────────────────────────
+    
+    async def wait_task(self, upid: str, timeout: int = 180) -> dict:
+        """Espera el UPID hasta terminarse y devuelve su estado."""
+        t0 = time.time()
+        last = {}
+        while time.time() - t0 < timeout:
+            up_enc = urllib.parse.quote(upid, safe=":")
+            try:
+                j = await self._get(f"/nodes/{self._node_name}/tasks/{up_enc}/status")
+            except DriverError as e:
+                last = {"note": f"task status no consultable: {e.detail}"}
+                await asyncio.sleep(1)
+                continue
+            d = j.get("data") or {}
+            if not isinstance(d, dict):
+                break
+            es = d.get("exitstatus")
+            if es == "OK":
+                return d
+            if es == "FAILED":
+                raise DriverError(502, f"tarea PVE falló: {d.get('message', '')[:300]}")
+            await asyncio.sleep(2)
+        return last
+    
+    async def wait_config(self, vmid: int, expected: dict, timeout: int = 90) -> dict:
+        """Espera que el config de la VM muestre los campos esperados."""
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            try:
+                resp = await self._get(f"/nodes/{self._node_name}/qemu/{vmid}/config")
+            except DriverError:
+                await asyncio.sleep(2)
+                continue
+            cfg = resp.get("data") if isinstance(resp, dict) else None
+            if not isinstance(cfg, dict):
+                await asyncio.sleep(2)
+                continue
+            ok = True
+            for k, v in expected.items():
+                actual = str(cfg.get(k, ""))
+                if str(v) not in actual:
+                    ok = False
+            if ok:
+                return cfg
+            await asyncio.sleep(2)
+        raise DriverError(502, f"VM {vmid}: PVE no aplicó {expected} en {timeout}s")
+    
+    # ─── Operaciones de creación ──────────────────────────────────────────
+    # (Usadas por _provision_vm_bg; más complejas, se implementan en app.py
+    # por ahora y el driver provee los helpers HTTP)
+    
+    async def create_lxc(self, data: dict) -> dict:
+        """Crea un LXC."""
+        return await self._post(f"/nodes/{self._node_name}/lxc", data)
+    
+    async def clone_qemu(self, template_vmid: int, new_vmid: int, name: str) -> dict:
+        """Clona una VM QEMU desde un template."""
+        return await self._post(f"/nodes/{self._node_name}/qemu/{template_vmid}/clone", {
+            "newid": str(new_vmid), "full": "1", "target": self._node_name,
+            "name": name[:15]
+        })
+    
+    async def configure_qemu(self, vmid: int, data: dict) -> dict:
+        """Configura una VM QEMU (POST /config)."""
+        return await self._post(f"/nodes/{self._node_name}/qemu/{vmid}/config", data)
+    
+    async def resize_disk(self, vmid: int, disk: str, size_gb: int) -> dict:
+        """Redimensiona un disco de VM QEMU."""
+        return await self._put(f"/nodes/{self._node_name}/qemu/{vmid}/resize", {
+            "size": f"{size_gb}G", "disk": disk
+        })
+    
+    async def get_config(self, vmid: int, kind: str = "qemu") -> dict:
+        """Obtiene la configuración de una VM."""
+        resp = await self._get(f"/nodes/{self._node_name}/{kind}/{vmid}/config")
+        return resp.get("data", {}) or {}
+    
+    async def get_agent_interfaces(self, vmid: int) -> list:
+        """Obtiene las interfaces de red del agente QEMU."""
+        try:
+            netr = await self._get(f"/nodes/{self._node_name}/qemu/{vmid}/agent/network-get-interfaces")
+            ifaces = netr.get("data") or []
+            if isinstance(ifaces, dict):
+                ifaces = ifaces.get("interfaces", [])
+            return ifaces
+        except DriverError:
+            return []
+    
+    # ─── Inject SSH (para LXC, no QEMU) ───────────────────────────────────
+    # La inyección real la hace el worker inject_host; el driver no la hace
+    async def inject_ssh(self, vmid: int, keys: str) -> dict:
+        """No-op: la inyección SSH la hace el worker, no el driver PVE."""
+        return {}
+    
+    async def exec_command(self, vmid: int, cmd: str) -> dict:
+        """No soportado directamente por el driver PVE."""
+        raise DriverError(501, "exec_command no soportado en ProxmoxDriver")
+
+    # ─── Operaciones adicionales (W2.5) ───────────────────────────────────
+
+    def system_info(self) -> dict:
+        """Estado del nodo para /admin/system (sync)."""
+        res = self._get_sync("/cluster/resources")
+        data = res.get("data")
+        items = data if isinstance(data, list) else []
+        node = next((n for n in items if n.get("type") == "node"
+                     and n.get("node") == self._node_name), None)
+        if node:
+            return {
+                "status": node.get("status"),
+                "cpu": node.get("cpu"),
+                "memory_used": node.get("mem"),
+                "memory_total": node.get("maxmem"),
+                "disk_used": node.get("disk"),
+                "disk_total": node.get("maxdisk"),
+            }
+        return {"error": f"nodo {self._node_name} no encontrado en cluster/resources"}
+
+    async def configure(self, vmid: int, kind: str, data: dict) -> dict:
+        """Configura una VM/LXC existente."""
+        return await self._post(f"/nodes/{self._node_name}/{kind}/{vmid}/config", data)
+
+
+# ─── Funciones de compatibilidad (para app.py durante la migración) ───────
+# Estas funciones mantienen la API anterior mientras se migra app.py
+
+def create_proxmox_driver(node_row: dict) -> ProxmoxDriver:
+    """Crea un ProxmoxDriver para un nodo."""
+    return ProxmoxDriver(node_row)

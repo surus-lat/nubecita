@@ -1,0 +1,4 @@
+provisioning agente usa create_lxc: MATADO
+_ssh_target_for_vm ignora heartbeat: MATADO
+delete en agente no llega al runtime: MATADO
+heartbeat escribe resources.status: MATADO

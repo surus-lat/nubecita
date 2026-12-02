@@ -1,0 +1,5 @@
+sacar CAS del enroll: MATADO
+sacar chequeo nodo en ack: MATADO
+sacar fencing ack tardio: MATADO
+heartbeat NO escribe status: verificado por ratchet AST (baseline 0)
+exists_map(strict) ignora antiguedad: MATADO

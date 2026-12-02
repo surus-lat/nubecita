@@ -144,6 +144,64 @@ echo "# 3. JobLease_Buggy_NoCAS.cfg - should FAIL with NoZombieWrite"
 echo "############################################"
 run_tlc "JobLease_Buggy_NoCAS.cfg" "NoZombieWrite" || exit 1
 
+# 4. W5: AgentCommands.cfg (Fixed) - should PASS
+echo ""
+echo "############################################"
+echo "# 4. AgentCommands.cfg (Fixed) - should PASS"
+echo "############################################"
+run_tlc_agent() {
+    local cfg="$1"
+    local expect_violation="${2:-}"
+
+    echo ""
+    echo "=== Running TLC: AgentCommands.tla with $cfg ==="
+
+    local output
+    local rc=0
+    output=$(timeout 120 java -cp "$TLA2TOOLS" tlc2.TLC \
+        -noGenerateSpecTE \
+        -metadir "$METADIR" \
+        -coverage 1 \
+        -config "$cfg" \
+        "AgentCommands.tla" 2>&1) || rc=$?
+
+    echo "$output" | tail -30
+
+    if [ -n "$expect_violation" ]; then
+        if echo "$output" | grep -q "Invariant $expect_violation is violated"; then
+            echo ""
+            echo "✓ PASS: Invariant $expect_violation was violated as expected"
+            return 0
+        else
+            echo ""
+            echo "✗ FAIL: Expected violation of $expect_violation but didn't find it"
+            return 1
+        fi
+    else
+        if echo "$output" | grep -q "Error:"; then
+            echo ""
+            echo "✗ FAIL: Unexpected error"
+            return 1
+        fi
+        echo ""
+        echo "✓ PASS: No invariant violations"
+        return 0
+    fi
+}
+
+if [ -f "AgentCommands.tla" ]; then
+    run_tlc_agent "AgentCommands.cfg" "" || exit 1
+
+    # 5. W5: AgentCommands_Buggy.cfg - should FAIL with NoDoubleEffect
+    echo ""
+    echo "############################################"
+    echo "# 5. AgentCommands_Buggy.cfg - should FAIL with NoDoubleEffect"
+    echo "############################################"
+    run_tlc_agent "AgentCommands_Buggy.cfg" "NoDoubleEffect" || exit 1
+else
+    echo "AgentCommands.tla not found, skipping W5 TLA+ checks"
+fi
+
 echo ""
 echo "============================================"
 echo "All TLC checks passed!"

@@ -1,0 +1,42 @@
+# W4 red output - tests run against baseline commit 5172a09
+
+## Command:
+cd /tmp/baseline-5172a09 && /tmp/nubevenv/bin/python test_w4.py
+
+## Output (filtered):
+
+FAIL: test_client_only_receives_own_events (__main__.TestWSBroadcastPrivacy.test_client_only_receives_own_events)
+Un cliente conectado a /ws/events NO recibe eventos de otros clientes.
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/baseline-5172a09/test_w4.py", line 54, in test_client_only_receives_own_events
+    self.assertFalse(ws_bob.send_text.called,
+AssertionError: True is not false : bob NO debería recibir eventos de alice (A-19)
+
+----------------------------------------------------------------------
+Ran 9 tests in 1.142s
+
+FAILED (failures=1)
+
+## Analysis:
+
+The test_client_only_receives_own_events test fails on baseline because
+_resource_event_broadcast() sends to ALL connected WebSocket clients
+without filtering by client_id (A-19).
+
+The fix in app.py filters the broadcast:
+- Clients only receive events where client_id matches their username
+- Admins receive ALL events
+
+## Tests that pass on both baseline and fixed:
+- test_admin_receives_all_events (admin always receives all)
+- test_last_used_at_throttled (tests the fix pattern, not actual code)
+- test_concurrent_creates_respect_max_vms (tests the fix pattern)
+- test_duplicate_service_409 (tests the UNIQUE constraint we added)
+- test_scheduler_distributes_by_capacity (pure scheduler logic)
+- test_drain_node_not_selected (pure scheduler logic)
+- test_full_nodes_409 (pure scheduler logic)
+- test_gpu_only_to_node_with_gpu (pure scheduler logic)
+
+The scheduler tests pass because the scheduler module was already
+correct - the fixes are in app.py where it uses the scheduler.

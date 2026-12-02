@@ -2956,6 +2956,51 @@ def _agent_auth(authorization: str = Header(default="")) -> dict:
     return {"node_id": row["node_id"]}
 
 
+def _valid_ssh_reach_entry(e) -> dict | None:
+    """W5.3: {host, port} seguro para el gateway SSH, o None.
+    host: IP literal (v4/v6), no loopback/link-local/multicast/unspecified/reservada, y fuera de la
+    red interna de VMs PVE (VM_NET_PREFIX.0/24) — un agente no puede apuntar el gateway a hosts internos."""
+    import ipaddress
+    if not isinstance(e, dict):
+        return None
+    host, port = e.get("host"), e.get("port", 22)
+    if not isinstance(host, str) or not isinstance(port, int) or isinstance(port, bool):
+        return None
+    if not (1 <= port <= 65535):
+        return None
+    try:
+        ip = ipaddress.ip_address(host.strip())
+    except ValueError:
+        return None
+    if str(ip) != host.strip():
+        return None
+    if ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_unspecified or ip.is_reserved:
+        return None
+    try:
+        if ip.version == 4 and ip in ipaddress.ip_network(f"{VM_NET_PREFIX}.0/24", strict=False):
+            return None
+    except ValueError:
+        pass
+    return {"host": str(ip), "port": port}
+
+
+def _sanitize_ssh_reach(raw: dict, my_vmids: set) -> dict:
+    """W5.3: deja solo 'default' y vmids propios, cada uno validado."""
+    out = {}
+    if not isinstance(raw, dict):
+        return out
+    if "host" in raw:  # formato legacy plano
+        v = _valid_ssh_reach_entry(raw)
+        if v:
+            out["default"] = v
+    for k, e in raw.items():
+        if k == "default" or (isinstance(k, str) and k in my_vmids):
+            v = _valid_ssh_reach_entry(e)
+            if v:
+                out[k] = v
+    return out
+
+
 class AgentHeartbeatBody(BaseModel):
     # Capacidad libre actual
     cpu_free: int = 0
@@ -3010,7 +3055,7 @@ def agent_heartbeat(body: AgentHeartbeatBody, agent: dict = Depends(_agent_auth)
                  "disk_free_gb": body.disk_free_gb,
                  "gpus": body.gpus
              }),
-             json.dumps(body.ssh_reach),
+             json.dumps(_sanitize_ssh_reach(body.ssh_reach, set(my_vmids))),
              node_id)
         )
 
@@ -5008,12 +5053,8 @@ def _ssh_target_for_vm(vmid: int) -> dict | None:
         # o formato viejo: {"mode": "direct", "host": ip, "port": p}
         # Primero buscar override por vmid, si no, usar default/legacy
         vm_reach = ssh_reach.get(str(vmid)) or ssh_reach.get("default") or ssh_reach
-        host = vm_reach.get("host")
-        port = vm_reach.get("port", 22)
-        # Rechazo explícito de loopback: el agente debe reportar su IP real
-        if not host or host in ("127.0.0.1", "localhost", "::1", ""):
-            return None
-        return {"host": host, "port": int(port)}
+        # W5.3: revalidar al leer (filas previas a la validacion en el heartbeat)
+        return _valid_ssh_reach_entry(vm_reach)
     else:
         # PVE: IP derivada del vmid, puerto 22
         ip = vmIp_of(vmid)

@@ -24,6 +24,9 @@ IP=$(echo "$RES" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("i
 # W5.2: destino real (nodos agent: host:port del heartbeat del agente; PVE: IP derivada, 22)
 PORT=$(echo "$RES" | python3 -c 'import sys,json;print(int(json.load(sys.stdin).get("port",22)))' 2>/dev/null)
 case "$PORT" in ''|*[!0-9]*) PORT=22 ;; esac
+# W5.3: el destino viene (para agentes) de un heartbeat no confiable: solo IP literal, nunca '-opcion'.
+case "$IP" in -*|*[!0-9a-fA-F.:]*) echo "destino invalido" >&2; exit 1 ;; esac
+[ "$PORT" -ge 1 ] && [ "$PORT" -le 65535 ] || { echo "puerto invalido" >&2; exit 1; }
 [ -n "$VMID" ] && [ -n "$IP" ] || { echo "sin vmid/ip" >&2; exit 1; }
 KEY="/var/sshgw/vm$VMID.key"
 [ -r "$KEY" ] || { echo "sin clave de salto" >&2; exit 1; }
@@ -31,7 +34,7 @@ SSHOPTS=(-i "$KEY"
   -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
   -o LogLevel=ERROR -o IdentitiesOnly=yes -p "$PORT")
 if [ -n "$CMD" ]; then
-  exec ssh "${SSHOPTS[@]}" root@"$IP" "$CMD"
+  exec ssh "${SSHOPTS[@]}" -- root@"$IP" "$CMD"
 else
-  exec ssh "${SSHOPTS[@]}" -tt root@"$IP"
+  exec ssh "${SSHOPTS[@]}" -tt -- root@"$IP"
 fi

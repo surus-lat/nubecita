@@ -34,7 +34,11 @@ na._http_request = _http_via_testclient
 def AgentOverTestClient(tc, node_id, cred, rt):
     global _TC
     _TC = tc
-    return na.Agent("http://nubecita.test", node_id, cred, rt)
+    a = na.Agent("http://nubecita.test", node_id, cred, rt)
+    # W5.3: nubecita.test no resuelve -> el agente caeria a 0.0.0.0 (rechazado por el server, correcto).
+    # Equivale a --advertise-host de un admin en una red sin DNS.
+    a._advertise_host = "192.0.2.50"
+    return a
 
 
 class ClientToAgentE2E(unittest.TestCase):

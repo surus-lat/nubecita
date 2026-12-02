@@ -348,6 +348,7 @@ def main():
         ("test_w5.py", "test_w5"),  # W5: agentes
         ("test_w51.py", "test_w51"),  # W5.1: e2e cliente->agente
         ("test_w52.py", "test_w52"),  # W5.2: gateway SSH hacia agentes
+        ("test_w53.py", "test_w53"),  # W5.3: agente hostil vs gateway SSH
         ("test_harvester.py", "test_harvester"),
         ("test_tickets.py", "test_tickets"),
     ]

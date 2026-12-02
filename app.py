@@ -1658,7 +1658,12 @@ def gw_user(host_id: str, request: Request):
         if not r:
             raise HTTPException(404, "no vm")
         k = c.execute("SELECT ssh_key FROM users WHERE username=?", (r["client_id"],)).fetchone()
-    return {"vmid": int(r["ref_id"]), "ip": vmIp_of(int(r["ref_id"])), "keys": (k["ssh_key"] if k else "")}
+    vmid_i = int(r["ref_id"])
+    tgt = _ssh_target_for_vm(vmid_i) or {"host": vmIp_of(vmid_i), "port": 22}
+    # W5.2: 'ip' se mantiene (compat con gwssh viejo); host/port es el destino real
+    # (para nodos agent sale del heartbeat del agente).
+    return {"vmid": vmid_i, "ip": tgt["host"], "host": tgt["host"], "port": int(tgt["port"]),
+            "keys": (k["ssh_key"] if k else "")}
 
 def sshgw_port(vmid: int) -> int:
     return 2200 + (vmid - VM_ID_BASE)
@@ -4023,13 +4028,23 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
             drv = _driver_for_node(node["id"])
             if getattr(drv, "kind", "") == "agent":
                 # W5.1: provisioning para nodos agent — usa create_vm del driver
+                # W5.2: el runtime lee ssh_keys (lista): clave del cliente + clave de salto
+                # del gateway SSH (sin la de salto, gwssh no puede entrar a la VM).
+                keys = [k for k in (client.get("ssh_key") or "").splitlines() if k.strip()]
+                try:
+                    await _sshgw_local_setup(vmid, host_id)
+                    jp = f"/opt/sshgw/vm{vmid}.key.pub"
+                    if os.path.exists(jp):
+                        keys.append(open(jp).read().strip())
+                except Exception as e:  # noqa: BLE001
+                    log.warning(f"sshgw local setup vm {vmid} (agent): {e}")
                 spec = {
                     "vmid": vmid,
                     "name": name,
                     "cpu": body.cpu,
                     "ram_mb": body.ram_gb * 1024,
                     "disk_gb": body.disk_gb,
-                    "ssh_key": client["ssh_key"] or "",
+                    "ssh_keys": keys,
                     "image": body.image,
                     "ip": ip,
                 }
@@ -4956,10 +4971,6 @@ async def ws_ssh(websocket: WebSocket, vmid: int):
 
 def vmIp_of(vmid: int) -> str:
     """IP actual de la VM segun la LAN del cliente dueño (subnet del cliente)."""
-    with db() as c:
-        r = c.execute("SELECT cl.subnet FROM resources r JOIN clients cl ON cl.id=r.client_id "
-                      "WHERE r.kind='vm' AND r.ref_id=? AND r.status NOT IN ('deleted','failed') LIMIT 1",
-                      (str(vmid),)).fetchone()
     return f"{VM_NET_PREFIX}.{vmid - VM_ID_BASE + 2}"
 
 

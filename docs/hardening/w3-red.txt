@@ -1,0 +1,54 @@
+test_crash_recovery_retry_succeeds (test_jobqueue.TestCrashSimulation.test_crash_recovery_retry_succeeds)
+Crash: el job queda running, otro worker lo toma, el reintento ... ok
+test_create_vm_response_fields (test_jobqueue.TestCreateVMCharacterization.test_create_vm_response_fields)
+create_vm devuelve los mismos campos que antes de W3. ... ok
+test_create_vm_enqueues_job (test_jobqueue.TestCreateVMUsesJobQueue.test_create_vm_enqueues_job)
+create_vm debe crear un job en la tabla jobs (no usar asyncio.create_task directo). ... FAIL
+test_enqueue_in_same_transaction (test_jobqueue.TestEnqueueAtomicWithRow.test_enqueue_in_same_transaction)
+El enqueue se hace en la misma transacción que el INSERT. ... ok
+test_enqueue_rollback_if_insert_fails (test_jobqueue.TestEnqueueAtomicWithRow.test_enqueue_rollback_if_insert_fails)
+Si el INSERT de la fila falla, el enqueue tampoco queda. ... ok
+test_claim_takes_queued_job (test_jobqueue.TestJobQueueModule.test_claim_takes_queued_job)
+claim() toma un job 'queued'. ... ok
+test_enqueue_creates_job (test_jobqueue.TestJobQueueModule.test_enqueue_creates_job)
+enqueue() crea un job en estado 'queued'. ... ok
+test_enqueue_duplicate_fails (test_jobqueue.TestJobQueueModule.test_enqueue_duplicate_fails)
+enqueue() con recurso activo falla (índice único). ... ok
+test_expired_lease_takeover (test_jobqueue.TestJobQueueModule.test_expired_lease_takeover)
+Un lease vencido es tomado por otro owner. ... ok
+test_expired_owner_cannot_finish (test_jobqueue.TestJobQueueModule.test_expired_owner_cannot_finish)
+Owner que perdió el lease no puede finish(). ... ok
+test_expired_owner_cannot_renew (test_jobqueue.TestJobQueueModule.test_expired_owner_cannot_renew)
+Owner que perdió el lease no puede renew(). ... ok
+test_finish_done (test_jobqueue.TestJobQueueModule.test_finish_done)
+finish() con state='done' marca el job correctamente. ... ok
+test_finish_failed (test_jobqueue.TestJobQueueModule.test_finish_failed)
+finish() con state='failed' guarda el error. ... ok
+test_max_attempts_marks_failed (test_jobqueue.TestJobQueueModule.test_max_attempts_marks_failed)
+MAX_ATTEMPTS agotado → job pasa a 'failed'. ... ok
+test_two_owners_compete_one_wins (test_jobqueue.TestJobQueueModule.test_two_owners_compete_one_wins)
+Dos owners compiten por claim: uno gana, el otro recibe None. ... ok
+test_max_attempts_triggers_rollback (test_jobqueue.TestMaxAttemptsRollback.test_max_attempts_triggers_rollback)
+Job que excede MAX_ATTEMPTS debe marcar el recurso como failed. ... ok
+test_orphan_older_than_15min_marked_failed (test_jobqueue.TestOrphanReconcile.test_orphan_older_than_15min_marked_failed)
+Fila provisioning sin job > 15 min → failed + rollback. ... ok
+test_orphan_with_backend_down_not_changed (test_jobqueue.TestOrphanReconcile.test_orphan_with_backend_down_not_changed)
+Huérfano con backend caído: no cambia nada. ... ok
+test_provisioning_with_active_job_not_touched (test_jobqueue.TestOrphanReconcile.test_provisioning_with_active_job_not_touched)
+Fila provisioning con job vivo: no se toca. ... ok
+test_worker_claims_and_processes_job (test_jobqueue.TestWorkerProcessesJobs.test_worker_claims_and_processes_job)
+El worker debe reclamar jobs de la cola y procesarlos. ... ok
+
+======================================================================
+FAIL: test_create_vm_enqueues_job (test_jobqueue.TestCreateVMUsesJobQueue.test_create_vm_enqueues_job)
+create_vm debe crear un job en la tabla jobs (no usar asyncio.create_task directo).
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/home/agent/nubecita-wt-scheduler/test_jobqueue.py", line 973, in test_create_vm_enqueues_job
+    self.assertEqual(len(jobs), 1,
+AssertionError: 0 != 1 : create_vm debe encolar un job (no usar asyncio.create_task directo)
+
+----------------------------------------------------------------------
+Ran 20 tests in 1.567s
+
+FAILED (failures=1)

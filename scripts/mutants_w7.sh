@@ -43,6 +43,44 @@ mutant() {
     fi
 }
 
+run_test_w72() {
+    local name="$1"
+    CLOUDAPI_DB=/tmp/mut-$$.db FED_INSTANCE_KEY_FILE=/tmp/mut-$$.key FED_ALLOW_HTTP_FOR_TESTS=1 \
+        timeout 300 $PYTHON -m pytest test_w72.py test_w73.py -x -q 2>/dev/null
+    return $?
+}
+
+mutant_w72() {
+    local name="$1"
+    local file="$2"
+    local orig="$3"
+    local mut="$4"
+
+    echo -n "$name: "
+
+    # Apply mutation
+    cp "$file" "$file.mutbak"
+    sed -i "s|$orig|$mut|g" "$file"
+    if cmp -s "$file" "$file.mutbak"; then echo "NO-APLICADO (BAD)"; rm -f "$file.mutbak"; return 1; fi
+
+    # Run tests
+    if run_test_w72 "$name"; then
+        echo "SOBREVIVE (BAD)"
+        # Revert
+        mv "$file.mutbak" "$file"
+        return 1
+    else
+        echo "MATADO"
+        # Revert
+        mv "$file.mutbak" "$file"
+        return 0
+    fi
+}
+
+echo "=== Mutantes W7.2 ==="
+
+# W7.2-1: sin chequeo de credits vs esperado
+
 # 1. No verificar firma
 mutant "no verificar firma" \
     "app.py" \
@@ -74,10 +112,10 @@ mutant "ledger sin chequeo de seq" \
     'if False and body.seq != expected_seq:'
 
 # 6. Provider ignora max_debt
-mutant "provider ignora max_debt" \
+mutant_w72 "provider ignora max_debt" \
     "app.py" \
-    'if balance\["total_credits"\] >= peer_row\["max_debt_credits"\]:' \
-    'if False and balance\["total_credits"\] >= peer_row\["max_debt_credits"\]:'
+    'if total_debt > peer_row\["max_debt_credits"\]:' \
+    'if False and total_debt > peer_row["max_debt_credits"]:'
 
 # 7. Consumer acepta ssh_reach sin validar
 mutant "consumer acepta ssh_reach sin validar" \
@@ -88,8 +126,8 @@ mutant "consumer acepta ssh_reach sin validar" \
 # 8. Peer opera delegación ajena (ownership check)
 mutant "peer opera delegacion ajena" \
     "app.py" \
-    '"SELECT \* FROM fed_delegations WHERE delegation_id=\? AND peer_id=\?"' \
-    '"SELECT * FROM fed_delegations WHERE delegation_id=?"'
+    '"SELECT \* FROM fed_delegations WHERE delegation_id=[?] AND peer_id=[?]"' \
+    '"SELECT * FROM fed_delegations WHERE delegation_id=? AND (peer_id=? OR 1=1)"'
 
 # ═══════════════════════════════════════════════════════════════════════════
 # W7.1: Mutantes adicionales
@@ -138,10 +176,11 @@ mutant_w71 "federated fuera de PROVIDER_KINDS" \
     '# MUTADO: _PROVIDER_KINDS["federated"] = FederatedDriver'
 
 # W7.1-2: consumer acepta respuesta sin firma
-mutant_w71 "consumer acepta respuesta sin firma" \
+# (removido 'acepta respuesta sin firma': equivalente, verify_signature(None) igual rechaza)
+mutant_w72 "consumer no verifica firma de la respuesta" \
     "drivers/federated.py" \
-    'if not resp_sig:' \
-    'if False and not resp_sig:'
+    'if not fed.verify_signature(peer\["public_key"\], msg, resp_sig):' \
+    'if False and not fed.verify_signature(peer["public_key"], msg, resp_sig):'
 
 # W7.1-3: consumer no verifica firma del UsageReport
 mutant_w71 "consumer no verifica firma UsageReport" \
@@ -168,10 +207,10 @@ mutant_w71 "par muerto no falla VM" \
     "if False and age > FED_PEER_DEAD_SECONDS:"
 
 # W7.1-7: tope de deuda con >= sin costo nuevo
-mutant_w71 "tope deuda sin costo estimado" \
+mutant_w72 "tope deuda sin costo estimado" \
     "app.py" \
-    'if balance\["total_credits"\] + estimated_cost > peer_row\["max_debt_credits"\]:' \
-    'if balance["total_credits"] >= peer_row["max_debt_credits"]:'
+    'total_debt = ledger_debt + live_cost + estimated_cost' \
+    'total_debt = ledger_debt + live_cost'
 
 echo "=== Fin mutantes W7.1 ==="
 
@@ -179,43 +218,6 @@ echo "=== Fin mutantes W7.1 ==="
 # W7.2: Mutantes adicionales para cierre de cold review
 # ═══════════════════════════════════════════════════════════════════════════
 
-run_test_w72() {
-    local name="$1"
-    CLOUDAPI_DB=/tmp/mut-$$.db FED_INSTANCE_KEY_FILE=/tmp/mut-$$.key FED_ALLOW_HTTP_FOR_TESTS=1 \
-        timeout 180 $PYTHON -m pytest test_w72.py -x -q 2>/dev/null
-    return $?
-}
-
-mutant_w72() {
-    local name="$1"
-    local file="$2"
-    local orig="$3"
-    local mut="$4"
-
-    echo -n "$name: "
-
-    # Apply mutation
-    cp "$file" "$file.mutbak"
-    sed -i "s|$orig|$mut|g" "$file"
-    if cmp -s "$file" "$file.mutbak"; then echo "NO-APLICADO (BAD)"; rm -f "$file.mutbak"; return 1; fi
-
-    # Run tests
-    if run_test_w72 "$name"; then
-        echo "SOBREVIVE (BAD)"
-        # Revert
-        mv "$file.mutbak" "$file"
-        return 1
-    else
-        echo "MATADO"
-        # Revert
-        mv "$file.mutbak" "$file"
-        return 0
-    fi
-}
-
-echo "=== Mutantes W7.2 ==="
-
-# W7.2-1: sin chequeo de credits vs esperado
 mutant_w72 "sin chequeo credits vs esperado" \
     "app.py" \
     'if body.credits > max_allowed:' \

@@ -869,6 +869,7 @@ class TestShareEnabledMutant(unittest.TestCase):
         }
         result = signed_call(self.B, self.A.url, "POST", "/fed/v1/delegations", body)
         self.assertEqual(result["code"], 409, f"Delegation created with share_enabled=False: {result}")
+        self.assertIn("sharing no habilitado", result["text"], f"409 por otra causa: {result}")
 
 
 class TestMaxCpuMutant(unittest.TestCase):

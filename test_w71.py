@@ -224,18 +224,43 @@ class Federation(unittest.TestCase):
         self.assertGreater(bal["confirmed_credits"], 0, bal)
 
     def test_6_report_con_firma_falsa_o_cadena_rota_se_rechaza(self):
-        last = self.A.q("SELECT * FROM fed_ledger ORDER BY seq DESC LIMIT 1")[0]
+        """Cada defensa aislada: (a) cadena correcta + firma falsa, (b) firma REAL de B + cadena rota.
+        El emisor de B sigue corriendo: si el seq quedo viejo (409 seq) se reintenta con el ultimo asiento."""
+        import federation as fedmod
         d = self.A.q("SELECT delegation_id FROM fed_delegations WHERE local_vmid=?", (str(self.vmid),))[0]
-        base = {"seq": last["seq"] + 1, "delegation_id": d["delegation_id"], "period_from": "2026-12-02T00:00:00",
-                "period_to": "2026-12-02T01:00:00", "cpu": 1, "ram_mb": 1024, "credits": 999.0}
-        n0 = len(self.A.q("SELECT 1 FROM fed_ledger"))
-        r1 = signed_call(self.B, self.A.url, "POST", "/fed/v1/usage-reports",
-                         dict(base, prev_hash=last.get("entry_hash") or last["prev_hash"], signature="AAAA"))
-        r2 = signed_call(self.B, self.A.url, "POST", "/fed/v1/usage-reports",
-                         dict(base, prev_hash="sha256:no-cierra", signature="AAAA"))
-        self.assertGreaterEqual(r1["code"], 400, f"firma falsa aceptada: {r1}")
-        self.assertGreaterEqual(r2["code"], 400, f"prev_hash roto aceptado: {r2}")
-        self.assertEqual(len(self.A.q("SELECT 1 FROM fed_ledger")), n0)
+
+        def attempt(kind):
+            for _ in range(8):
+                last = self.A.q("SELECT * FROM fed_ledger ORDER BY seq DESC LIMIT 1")[0]
+                good_prev = "sha256:" + fedmod.compute_entry_hash(
+                    last["peer_id"], last["seq"], last["delegation_id"], last["period_from"], last["period_to"],
+                    last["cpu"], last["ram_mb"], last["credits"], last["prev_hash"])
+                base = {"seq": last["seq"] + 1, "delegation_id": d["delegation_id"],
+                        "period_from": "2026-11-01T00:00:00", "period_to": "2026-11-01T01:00:00",
+                        "cpu": 1, "ram_mb": 1024, "credits": 0.01}
+                if kind == "firma":
+                    body = dict(base, prev_hash=good_prev, signature="AAAA")
+                else:
+                    bad_prev = "sha256:no-cierra"
+                    h = fedmod.compute_entry_hash(self.ib["instance_id"], base["seq"], base["delegation_id"],
+                                                  base["period_from"], base["period_to"], base["cpu"],
+                                                  base["ram_mb"], base["credits"], bad_prev)
+                    out = subprocess.run(
+                        [PY, "-c", "import sys,federation;print(federation.sign_message(sys.argv[1].encode()))", h],
+                        cwd=ROOT, env=self.B.env, capture_output=True, text=True, timeout=60)
+                    assert out.returncode == 0, out.stderr[-1000:]
+                    body = dict(base, prev_hash=bad_prev, signature=out.stdout.strip().splitlines()[-1])
+                r = signed_call(self.B, self.A.url, "POST", "/fed/v1/usage-reports", body)
+                if r["code"] == 409 and "seq incorrecto" in r["text"]:
+                    continue
+                return r, body["seq"]
+            self.fail("no se pudo aislar el chequeo: el seq siempre quedo viejo")
+
+        for kind in ("firma", "cadena"):
+            r, seq = attempt(kind)
+            self.assertGreaterEqual(r["code"], 400, f"{kind} invalida aceptada: {r}")
+            self.assertFalse(self.A.q("SELECT 1 FROM fed_ledger WHERE seq=? AND period_from='2026-11-01T00:00:00'",
+                                      (seq,)), f"{kind}: quedo un asiento con el report invalido")
 
     def test_7_retry_de_delegacion_no_duplica(self):
         body = {"delegation_id": "del_w71_retry", "cpu": 1, "ram_mb": 1024, "disk_gb": 10,

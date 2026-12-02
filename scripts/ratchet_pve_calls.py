@@ -9,6 +9,8 @@ import sys
 
 PVE_FUNCS = {"pve_get", "pve_post", "pve_delete", "pve_put", "pve_get_sync"}
 NODE_PATH_PAT = re.compile(r"/nodes/\{")
+# Patrón para rutas FastAPI que NO son llamadas a PVE
+FASTAPI_ROUTE_PAT = re.compile(r"^/admin/nodes/\{|^/nodes/\{node_id")
 
 
 def _extract_strings(node):
@@ -44,12 +46,15 @@ def count_pve_calls(path):
 
 
 def count_node_paths(path):
-    """Cuenta strings con /nodes/{ pattern."""
+    """Cuenta strings con /nodes/{ pattern (excluyendo rutas FastAPI)."""
     tree = ast.parse(open(path, encoding="utf-8").read(), path)
     hits = []
     for node in ast.walk(tree):
         for lineno, txt in _extract_strings(node):
             if NODE_PATH_PAT.search(txt):
+                # Ignorar rutas FastAPI (decoradores @app.*)
+                if FASTAPI_ROUTE_PAT.search(txt):
+                    continue
                 hits.append((lineno, f"path:/nodes/{{"))
     return sorted(set(hits))
 

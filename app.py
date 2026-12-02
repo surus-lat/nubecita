@@ -353,15 +353,17 @@ async def credit_billing_loop():
                 # A-14: si saldo agotado, primero stop FÍSICO, después transición
                 if bal <= 0:
                     vmid = int(r['ref_id'])
+                    # W2.5: usar driver del nodo del recurso
+                    drv = _driver_for_resource(r)
                     # A-13: detectar kind real (qemu si tiene gpu_mapping, sino detectar)
                     gmap = r["gpu_mapping"] if "gpu_mapping" in r.keys() else None
-                    api = "qemu" if gmap else await _pve_detect_kind(vmid, "lxc")
+                    api = "qemu" if gmap else await drv.detect_kind(vmid, "lxc")
                     if api == "ninguno":
                         api = "lxc"  # fallback
                     log.warning(f"saldo agotado para {username}: deteniendo VM {vmid} ({api})")
                     try:
-                        # PRIMERO: stop físico en PVE
-                        await pve_post(f"/nodes/{PVE_NODE}/{api}/{vmid}/status/stop", {})
+                        # PRIMERO: stop físico en el backend
+                        await drv.stop(vmid, api)
                         # DESPUÉS: transición en el ledger (CAS: solo si sigue running)
                         with db() as c:
                             ok = lifecycle.transition(
@@ -369,7 +371,7 @@ async def credit_billing_loop():
                                 event="billing_stop", expected="running")
                         if ok:
                             asyncio.create_task(_resource_event_broadcast("vm", str(vmid), "stopped", username))
-                    except HTTPException as e:
+                    except (HTTPException, drivers.DriverError) as e:
                         # A-14: si el stop falla, el ledger queda running (se reintenta en el próximo tick)
                         log.error(f"no se pudo detener VM {vmid}: {e}")
         except Exception as e:
@@ -378,48 +380,62 @@ async def credit_billing_loop():
 
 
 async def _reconcile_running_vs_pve(log):
-    """A-15: VMs running en el ledger que no existen en PVE.
+    """A-15: VMs running en el ledger que no existen en su backend.
 
-    Si una VM 'running' no existe en PVE en 3 sweeps consecutivos, se marca
+    Si una VM 'running' no existe en su nodo en 3 sweeps consecutivos, se marca
     'deleted' con status_reason='gone_from_backend'. Nunca destruye nada.
-    Si pve_get falla (backend caído), NO cuenta como ausencia.
+    Si el driver falla (backend caído), NO cuenta como ausencia (F-2 W1).
+
+    W2.5: soporta múltiples nodos — agrupa VMs por node_id y consulta cada
+    driver. Un nodo caído NO afecta las VMs de otros nodos.
     """
     with db() as c:
-        rows = c.execute("""SELECT client_id, ref_id, gone_sweep_count
+        rows = c.execute("""SELECT client_id, ref_id, gone_sweep_count, node_id
                            FROM resources WHERE kind='vm' AND status='running'""").fetchall()
     if not rows:
         return
-    # Obtener VMs existentes en PVE (si falla, salimos sin contar ausencias)
-    try:
-        existing = await _pve_existing_in_range(strict=True)
-    except HTTPException:
-        log.warning("reconcile running-vs-PVE: backend caído, saltando sweep")
-        return
-    if not existing:
-        # Lista vacía con VMs running en el ledger = casi seguro permisos/token
-        # del API recortados, no "se borraron todas". No contar ausencias.
-        log.warning("reconcile running-vs-PVE: PVE devolvió 0 recursos con VMs running en ledger; saltando sweep")
-        return
+
+    # Agrupar por node_id
+    by_node: dict = {}
     for r in rows:
-        vmid = r["ref_id"]
-        if str(vmid) in existing:
-            # VM existe en PVE: resetear contador
-            if r["gone_sweep_count"] > 0:
+        nid = _row_node_id(r)
+        by_node.setdefault(nid, []).append(r)
+
+    # Para cada nodo, consultar el driver
+    for node_id, node_rows in by_node.items():
+        try:
+            drv = _driver_for_node(node_id)
+            existing = await drv.exists_map(strict=True)
+        except (HTTPException, drivers.DriverError) as e:
+            # F-2: backend caído NO cuenta como ausencia
+            log.warning(f"reconcile running-vs-{node_id}: backend caído ({e}), saltando sweep para este nodo")
+            continue
+
+        if not existing and node_rows:
+            # Lista vacía con VMs running en el ledger = casi seguro permisos/token
+            # del API recortados, no "se borraron todas". No contar ausencias.
+            log.warning(f"reconcile running-vs-{node_id}: devolvió 0 recursos con VMs running; saltando sweep")
+            continue
+
+        for r in node_rows:
+            vmid = r["ref_id"]
+            if str(vmid) in existing:
+                # VM existe: resetear contador
+                if r["gone_sweep_count"] > 0:
+                    with db() as c:
+                        c.execute("UPDATE resources SET gone_sweep_count=0 WHERE kind='vm' AND ref_id=?", (vmid,))
+            else:
+                # VM no existe: incrementar contador
                 with db() as c:
-                    c.execute("UPDATE resources SET gone_sweep_count=0 WHERE kind='vm' AND ref_id=?", (vmid,))
-        else:
-            # VM no existe en PVE: incrementar contador
-            with db() as c:
-                c.execute("UPDATE resources SET gone_sweep_count=gone_sweep_count+1 WHERE kind='vm' AND ref_id=?", (vmid,))
-                # Si llegamos a 3, marcar como gone_from_backend
-                row = c.execute("SELECT gone_sweep_count FROM resources WHERE kind='vm' AND ref_id=?", (vmid,)).fetchone()
-                if row and row[0] >= 3:
-                    ok = lifecycle.transition(
-                        c, client_id=r["client_id"], kind="vm", ref_id=str(vmid),
-                        event="gone_from_backend", expected="running",
-                        extra_set={"status_reason": "gone_from_backend", "gone_sweep_count": 0})
-                    if ok:
-                        log.warning(f"VM {vmid} desapareció de PVE tras 3 sweeps: marcada deleted")
+                    c.execute("UPDATE resources SET gone_sweep_count=gone_sweep_count+1 WHERE kind='vm' AND ref_id=?", (vmid,))
+                    row = c.execute("SELECT gone_sweep_count FROM resources WHERE kind='vm' AND ref_id=?", (vmid,)).fetchone()
+                    if row and row[0] >= 3:
+                        ok = lifecycle.transition(
+                            c, client_id=r["client_id"], kind="vm", ref_id=str(vmid),
+                            event="gone_from_backend", expected="running",
+                            extra_set={"status_reason": "gone_from_backend", "gone_sweep_count": 0})
+                        if ok:
+                            log.warning(f"VM {vmid} desapareció de {node_id} tras 3 sweeps: marcada deleted")
 
 # ─── DB ────────────────────────────────────────────────────────────────
 def _init_db():
@@ -766,49 +782,6 @@ def _check_container_quota(client: dict, cpu: int, ram_mb: int, disk_gb: int=0):
         raise HTTPException(403, f"disk_quota superado: {u['c_disk']}+{disk_gb}>{client['disk_quota_gb']}")
 
 # ─── Proxmox client (W2: wrappers que usan drivers.proxmox) ───────────────
-# Estas funciones se mantienen por compatibilidad durante la migración.
-# El ratchet de CI exige que bajen a 0 progresivamente (meta: W2 completo).
-def pve_headers():
-    return {"Authorization": f"PVEAPIToken={PVE_USER}!{PVE_TOKEN}={PVE_TOKEN_VAL}"}
-
-def _default_pve_driver():
-    """Driver PVE del nodo default (pve-1). W2: todas las llamadas pve_*
-    deberían ir al driver del nodo del recurso, no al default."""
-    from drivers.proxmox import ProxmoxDriver
-    return ProxmoxDriver({"id": "pve-1", "kind": "pve", "endpoint": PVE_HOST})
-
-async def pve_get(path: str) -> dict:
-    """W2 DEPRECATED: usar driver._get() directamente."""
-    d = _default_pve_driver()
-    try:
-        return await d._get(path)
-    except drivers.DriverError as e:
-        raise HTTPException(e.status_code, e.detail)
-
-async def pve_post(path: str, data: dict) -> dict:
-    """W2 DEPRECATED: usar driver._post() directamente."""
-    d = _default_pve_driver()
-    try:
-        return await d._post(path, data)
-    except drivers.DriverError as e:
-        raise HTTPException(e.status_code, e.detail)
-
-async def pve_delete(path: str) -> dict:
-    """W2 DEPRECATED: usar driver._delete() directamente."""
-    d = _default_pve_driver()
-    try:
-        return await d._delete(path)
-    except drivers.DriverError as e:
-        raise HTTPException(e.status_code, e.detail)
-
-async def pve_put(path: str, data: dict) -> dict:
-    """W2 DEPRECATED: usar driver._put() directamente."""
-    d = _default_pve_driver()
-    try:
-        return await d._put(path, data)
-    except drivers.DriverError as e:
-        raise HTTPException(e.status_code, e.detail)
-
 def _row_node_id(row) -> str:
     """Nodo dueño de una fila del ledger (default pve-1 para filas históricas)."""
     try:
@@ -835,25 +808,22 @@ def _require_pve_row(row, vmid) -> None:
 # HarvesterProvider queda declarado con IMPLEMENTED=False hasta tener el
 # nodo fisico (S2); mientras, _pick_node nunca lo elige.
 class PVEProvider:
+    """W2.5: wrapper legacy que delega al ProxmoxDriver."""
     kind = "pve"
 
     def __init__(self, node: dict):
         self.node = node
+        self._driver = drivers.driver_for(node)
 
     async def vm_status(self, ref_id: str, vkind: str):
         try:
-            st = await pve_get(f"/nodes/{PVE_NODE}/{vkind}/{int(ref_id)}/status/current")
-            return (st.get("data") or {}).get("status")
-        except HTTPException:
+            st = await self._driver.status(int(ref_id), vkind)
+            return st.get("status")
+        except drivers.DriverError:
             return None
 
     def node_probe(self) -> dict:
-        st = pve_get_sync(f"/nodes/{PVE_NODE}/status")
-        d = st.get("data") or {}
-        mem = d.get("memory") or {}
-        cpu = d.get("cpu") or {}
-        return {"node": d.get("node"), "mem_used": mem.get("used"),
-                "mem_total": mem.get("total"), "cpu_load_1min": cpu.get("load_1min")}
+        return self._driver.probe() if hasattr(self._driver, 'probe') else {}
 
 
 class HarvesterProvider:
@@ -1107,6 +1077,30 @@ def _driver_for_node(node_id: str):
         return drivers.driver_for(row)
     except ValueError as e:
         raise HTTPException(500, str(e))
+
+
+def _driver_for_resource(res_row) -> "drivers.NodeDriver":
+    """Obtiene el driver para un recurso existente (por node_id de la fila)."""
+    node_id = _row_node_id(res_row)
+    return _driver_for_node(node_id)
+
+
+async def _online_drivers() -> list:
+    """Lista de drivers de nodos online con backend operativo (para reconcile)."""
+    with db() as c:
+        rows = c.execute("SELECT * FROM nodes WHERE status='online'").fetchall()
+    out = []
+    for r in rows:
+        row = dict(r)
+        cls = _PROVIDER_KINDS.get(row.get("kind", "pve"))
+        if cls is None or not getattr(cls, "IMPLEMENTED", True):
+            continue
+        try:
+            drv = drivers.driver_for(row)
+            out.append(drv)
+        except ValueError:
+            pass
+    return out
 
 
 def provider_of(node_id: str):
@@ -1452,25 +1446,26 @@ def ensure_ssh_user(vmid: int) -> None:
 # sobre /mapping/pci/<id>. El token cloud-api tiene rol 'gpu-mgr' con
 # Mapping.Modify/Use/Audit en /mapping/pci, así que el backend crea el
 # mapping, asigna la VM con mapping= y lo borra al eliminar la VM.
-async def _all_qemu_configs() -> dict:
+async def _all_qemu_configs(drv=None) -> dict:
     """vmid -> config dict para todas las QEMU del cluster (con error -> omitido).
 
     /cluster/resources devuelve una LISTA plana de items.
+    W2.5: usa el driver pasado o el default pve-1.
     """
+    if drv is None:
+        drv = _driver_for_node("pve-1")
     try:
-        res = await pve_get("/cluster/resources")
-        data = res.get("data")
-        vms = data if isinstance(data, list) else []
-    except HTTPException:
+        existing = await drv.exists_map()
+    except drivers.DriverError:
         return {}
     out = {}
-    for v in vms:
-        if not isinstance(v, dict) or v.get("type") != "qemu":
+    for vmid_s, kind in existing.items():
+        if kind != "qemu":
             continue
         try:
-            c = await pve_get(f"/nodes/{PVE_NODE}/qemu/{v['vmid']}/config")
-            out[v["vmid"]] = c.get("data", {}) or {}
-        except HTTPException:
+            cfg = await drv.get_config(int(vmid_s), "qemu")
+            out[int(vmid_s)] = cfg
+        except drivers.DriverError:
             pass
     return out
 
@@ -1490,11 +1485,18 @@ def _gpu_model_label(device: str, device_name: str) -> str:
     return f"GPU {device}"
 
 
-async def _pci_mappings() -> dict:
-    """mapping id -> {addr, node, raw} para los mappings PCI del servicio."""
+async def _pci_mappings(drv=None) -> dict:
+    """mapping id -> {addr, node, raw} para los mappings PCI del servicio.
+    W2.5: usa el driver pasado o el default pve-1."""
+    if drv is None:
+        drv = _driver_for_node("pve-1")
     try:
-        res = await pve_get("/cluster/mapping/pci")
-    except HTTPException:
+        # ProxmoxDriver tiene _pci_mappings interno; usarlo si existe
+        if hasattr(drv, "_pci_mappings"):
+            return await drv._pci_mappings()
+        # Fallback: llamar al endpoint directamente
+        res = await drv._get("/cluster/mapping/pci")
+    except drivers.DriverError:
         return {}
     out = {}
     for m in res.get("data", []):
@@ -1534,51 +1536,18 @@ async def gpu_inventory() -> list:
     `model` es un nombre amigable para la UI (ej. "RTX A5000") derivado del
     device_name de PVE; si no se reconoce, se usa el device PCI.
     La UI NUNCA muestra la info de ocupación; se usa solo al crear.
+    W2.5: usa driver del nodo pve-1 (único con GPUs actualmente).
     """
+    drv = _driver_for_node("pve-1")
     try:
-        pci = await pve_get("/nodes/proxmox/hardware/pci")
-        gpus = [d for d in pci.get("data", [])
-                if d.get("vendor") == GPU_VENDOR
-                and str(d.get("class", "")).startswith("0x03")]
-    except HTTPException:
+        inv = await drv.gpu_inventory()
+    except drivers.DriverError:
         return []
-    qemu = await _all_qemu_configs()
-    # addr -> dueño (vmid directo)  |  mapping -> vmid
-    owner_by_addr, vm_by_mapping = {}, {}
-    for vmid, cfg in qemu.items():
-        for k, v in cfg.items():
-            if not str(k).startswith("hostpci"):
-                continue
-            s = str(v)
-            if "mapping=" in s:
-                vm_by_mapping[s.split("mapping=")[1].split(",")[0]] = vmid
-            else:
-                for p in s.split(","):
-                    p = p.strip()
-                    if p.count(":") == 2:
-                        owner_by_addr[p] = vmid
-    mappings = await _pci_mappings()
+    # Enriquecer con _gpu_health (estado eléctrico via worker)
     health = await _gpu_health()
-    # addr -> mapping id (para saber qué GPU toma un mapping del servicio)
-    addr_by_mapping = {mid: info["addr"] for mid, info in mappings.items() if info.get("addr")}
-    out = []
-    for g in gpus:
-        addr = g["id"]
-        vm = owner_by_addr.get(addr)
-        if vm is None:
-            # ¿algún mapping del servicio apunta a esta GPU?
-            mid = next((m for m, a in addr_by_mapping.items() if a == addr), None)
-            if mid is not None:
-                # Solo cuenta como ocupada si ALGUNA VM la referencia.
-                # Un mapping huérfano (sin VM) NO consume el dispositivo.
-                vm = vm_by_mapping.get(mid)
-        out.append({"addr": addr, "name": g.get("device_name", ""),
-                    "model": _gpu_model_label(g.get("device", ""), g.get("device_name", "")),
-                    "device": g.get("device", ""),
-                    "subsystem_device": g.get("subsystem_device", ""),
-                    "iommu": g.get("iommugroup"), "in_use_by": vm,
-                    "dead": health.get(addr, {}).get("alive", True) is False})
-    return out
+    for g in inv:
+        g["dead"] = health.get(g.get("addr", ""), {}).get("alive", True) is False
+    return inv
 
 
 def _gpu_pick_order(free: list, prefer_model: str) -> list:
@@ -1596,71 +1565,30 @@ async def _claim_free_gpu(prefer_model: str = "") -> dict:
 
     Si prefer_model se indica, intenta ANTES una tarjeta de ese modelo (y si no
     queda ninguna de ese modelo, usa la siguiente libre). Si no hay ninguna
-    libre: 409. Si PVE la rechaza (competencia/estado): prueba la siguiente; si
-    ninguna queda, 409.
+    libre: 409. W2.5: delega al driver del nodo GPU (pve-1).
     """
-    inv = await gpu_inventory()
-    # GPUs electricamente muertas (config space ff) salen del pool: asignarlas
-    # da una VM corriendo sin GPU (nvidia-smi: "No NVIDIA GPU found").
-    free = _gpu_pick_order([g for g in inv
-                            if g["in_use_by"] is None and not g.get("dead")],
-                           prefer_model)
-    if not free:
-        raise HTTPException(409, "no hay GPUs disponibles en el cluster")
-    last_err = None
-    for g in free:
-        # pve-configid NO permite puntos: 0000:e1:00.0 -> 0000-e1-00-0
-        map_id = f"{GPU_MAP_PREFIX}-{g['addr'].replace(':', '-').replace('.', '-')}"
-        # id/subsystem-id desde los PCI reales del device (no hardcodear por
-        # modelo: al agregar otra GPU debe seguir funcionando). PVE espera el
-        # formato sin prefijo 0x (10de:2231), los campos de hardware/pci llegan
-        # con 0x → normalizar.
-        device = (g.get("device") or "").removeprefix("0x")
-        subsys = (g.get("subsystem_device") or "").removeprefix("0x")
-        vendor = GPU_VENDOR.removeprefix("0x")
-        entry = (f"node={PVE_NODE},path={g['addr']},id={vendor}:{device},"
-                 f"subsystem-id={vendor}:{subsys},iommugroup={g['iommu']}")
-        try:
-            await pve_post("/cluster/mapping/pci", {"id": map_id, "map": entry})
-        except HTTPException as e:
-            det = str(e.detail)
-            if "already defined" in det:
-                # El mapping ya existe: reutilizar SOLO si ninguna VM lo
-                # referencia (huérfano de una creación abortada). Si otra VM
-                # lo usa, probar la siguiente GPU.
-                maps = await _pci_mappings()
-                info = maps.get(map_id, {})
-                # ¿alguna VM referencia este mapping?
-                referenced = False
-                for cfg in (await _all_qemu_configs()).values():
-                    for kk, vv in cfg.items():
-                        if str(kk).startswith("hostpci") and f"mapping={map_id}" in str(vv):
-                            referenced = True
-                            break
-                    if referenced:
-                        break
-                if referenced:
-                    continue  # otra VM la tomó a la vez; probar la siguiente
-                # huérfano: reutilizar (verificar que mapea la GPU correcta)
-                if info.get("addr") != g["addr"]:
-                    await pve_delete(f"/cluster/mapping/pci/{map_id}")
-                    continue
-                return {"gpu": g, "mapping_id": map_id}
-            last_err = e
-            continue
-        # verificar que el mapping quedó mapeando la GPU correcta
-        maps = await _pci_mappings()
-        if maps.get(map_id, {}).get("addr") != g["addr"]:
-            await pve_delete(f"/cluster/mapping/pci/{map_id}")
-            continue
-        return {"gpu": g, "mapping_id": map_id}
-    raise HTTPException(409, "no hay GPUs disponibles en el cluster")
+    drv = _driver_for_node("pve-1")
+    try:
+        result = await drv.claim_gpu(prefer_model)
+        # Enriquecer la GPU con estado de salud
+        health = await _gpu_health()
+        g = result.get("gpu", {})
+        g["dead"] = health.get(g.get("addr", ""), {}).get("alive", True) is False
+        if g.get("dead"):
+            # Si la GPU está muerta, liberar y lanzar error
+            await drv.release_gpu(result["mapping_id"])
+            raise HTTPException(409, "la GPU seleccionada está eléctricamente muerta")
+        return result
+    except drivers.DriverError as e:
+        raise HTTPException(e.status_code, e.detail)
+
 
 async def _release_gpu(mapping_id: str):
-    """Borra el mapping PCI (la GPU vuelve a estar libre)."""
+    """Borra el mapping PCI (la GPU vuelve a estar libre). W2.5: usa driver."""
+    drv = _driver_for_node("pve-1")
     try:
-        await pve_delete(f"/cluster/mapping/pci/{mapping_id}")
-    except HTTPException:
+        await drv.release_gpu(mapping_id)
+    except drivers.DriverError:
         pass  # ya no existe; no bloquear
 
 class VMCreate(BaseModel):
@@ -2043,26 +1971,20 @@ def admin_set_ssh_key(username: str, body: SSHKeyUpdate):
 def legacy_web_users():
     return list_users()
 
-def pve_get_sync(path: str) -> dict:
-    """W2 DEPRECATED: usar driver._get_sync() directamente."""
-    d = _default_pve_driver()
+def _pve_vm_status(vmid: int, kind: str = "lxc", node_id: str = "pve-1") -> dict:
+    """Estado de una VM vía driver (sync, para admin_list_resources). W2.5."""
+    drv = _driver_for_node(node_id)
+    # El driver tiene status() async; para sync usamos probe que es sync
+    # o hacemos run(). Esto es legacy para drift detection.
+    import asyncio
     try:
-        return d._get_sync(path)
-    except drivers.DriverError as e:
-        raise HTTPException(e.status_code, e.detail)
-
-def _pve_vm_status(vmid: int, kind: str = "lxc") -> dict:
+        loop = asyncio.get_event_loop()
+    except RuntimeError:
+        loop = asyncio.new_event_loop()
     try:
-        st = pve_get_sync(f"/nodes/{PVE_NODE}/{kind}/{vmid}/status/current")
-        return st.get("data", {}) or {}
-    except Exception:
-        # si no existe del tipo indicado, podría ser del otro tipo
-        other = "qemu" if kind == "lxc" else "lxc"
-        try:
-            st = pve_get_sync(f"/nodes/{PVE_NODE}/{other}/{vmid}/status/current")
-            return st.get("data", {}) or {}
-        except Exception:
-            return {"status": "absent"}
+        return loop.run_until_complete(drv.status(vmid, kind))
+    except drivers.DriverError:
+        return {"status": "absent"}
 
 @app.get("/admin/resources", dependencies=[Depends(admin_auth)])
 def admin_list_resources():
@@ -2078,10 +2000,8 @@ def admin_list_resources():
         if d["kind"] == "vm" and d["status"] != "deleted":
             try:
                 vkind = "qemu" if d.get("gpu_mapping") else "lxc"
-                if (d.get("node_id") or "pve-1") == "pve-1":
-                    live = _pve_vm_status(int(d["ref_id"]), vkind).get("status")
-                else:
-                    live = None   # nodos no-PVE: status via su provider (S2)
+                node_id = _row_node_id(d)
+                live = _pve_vm_status(int(d["ref_id"]), vkind, node_id).get("status")
             except Exception:
                 live = None
         d["pve_status"] = live
@@ -2186,6 +2106,7 @@ def admin_set_rates(body: RateUpdate):
             "gpu_overrides": {k[4:]: v for k, v in CREDIT_RATES.items() if k.startswith("gpu:")}}
 
 async def _admin_vm_action(vmid: int, action: str, client_id: str | None = None):
+    """Start/stop/restart de una VM. W2.5: usa driver del nodo del recurso."""
     # client_id: scoping de ownership — si se pasa, la VM debe ser de ese cliente
     with db() as c:
         if client_id is not None:
@@ -2203,12 +2124,15 @@ async def _admin_vm_action(vmid: int, action: str, client_id: str | None = None)
         raise HTTPException(409, f"la VM {vmid} se está eliminando")
     if row:
         _require_pve_row(row, vmid)
+
+    # W2.5: usar driver del nodo del recurso
+    drv = _driver_for_resource(row) if row else _driver_for_node("pve-1")
     api = "qemu" if (row and row["gpu_mapping"]) else "lxc"
     try:
-        st = await pve_get(f"/nodes/{PVE_NODE}/{api}/{vmid}/status/current")
-        cur = (st.get("data") or {}).get("status")
-    except HTTPException:
-        raise HTTPException(404, f"VM {vmid} no existe en PVE")
+        st = await drv.status(vmid, api)
+        cur = st.get("status")
+    except drivers.DriverError:
+        raise HTTPException(404, f"VM {vmid} no existe en el backend")
     if action == "stop" and cur == "stopped":
         return {"vmid": vmid, "status": "stopped"}
     if action == "start" and cur == "running":
@@ -2219,26 +2143,35 @@ async def _admin_vm_action(vmid: int, action: str, client_id: str | None = None)
                         (str(vmid),)).fetchone()
     if res and _user_credits(res["client_id"]) <= 0:
         raise HTTPException(402, "el cliente no tiene créditos; hacé un top-up antes de arrancar la VM")
-    await pve_post(f"/nodes/{PVE_NODE}/{api}/{vmid}/status/{action}", {})
+    # Ejecutar la acción
+    try:
+        if action == "start":
+            await drv.start(vmid, api)
+        elif action == "stop":
+            await drv.stop(vmid, api)
+        elif action == "restart":
+            await drv.restart(vmid, api)
+    except drivers.DriverError as e:
+        raise HTTPException(e.status_code, e.detail)
     want = {"start": "running", "stop": "stopped", "restart": "running"}[action]
     timeout_reached = True
     for _ in range(24):
         await asyncio.sleep(5)
         try:
-            st = await pve_get(f"/nodes/{PVE_NODE}/{api}/{vmid}/status/current")
-            cur = (st.get("data") or {}).get("status")
+            st = await drv.status(vmid, api)
+            cur = st.get("status")
             if cur == want:
                 timeout_reached = False
                 break
-        except HTTPException:
-            raise HTTPException(502, f"VM {vmid} desapareció de PVE durante la operación")
+        except drivers.DriverError:
+            raise HTTPException(502, f"VM {vmid} desapareció del backend durante la operación")
     # A-10: escribir el estado OBSERVADO, no el querido; si timeout, no cambiar ledger
     if timeout_reached:
         # El polling agotó el tiempo: el ledger NO cambia, la respuesta indica el estado real
         return {"vmid": vmid, "status": cur, "timeout": True, "note": "operación no confirmada en 120s"}
     # Usar lifecycle para la transición CAS
     with db() as c:
-        # F-6: el evento sale del estado OBSERVADO en PVE, no de la acción
+        # F-6: el evento sale del estado OBSERVADO en el backend, no de la acción
         # pedida (restart de una VM que el ledger tenía stopped -> start).
         ok = False
         if cur == "running":
@@ -2417,27 +2350,19 @@ def _admin_system_fresh() -> bool:
 
 @app.get("/admin/system", dependencies=[Depends(admin_auth)])
 def admin_system():
-    """Salud del plano de control: PVE node, Nomad, ssh gateways."""
+    """Salud del plano de control: PVE node, Nomad, ssh gateways. W2.5: usa driver."""
     with _SYSTEM_CACHE_LOCK:
         if _admin_system_fresh():
             return _SYSTEM_CACHE["data"]
     import subprocess
     out = {}
     try:
-        # El estado plano por nodo (status/cpu/mem/disco) vive en
-        # /cluster/resources: /nodes/{node} lista SUBRECURSOS de la API
-        # (devuelve una LISTA, no el estado) y /status no trae disco.
-        res = pve_get_sync("/cluster/resources")
-        data = res.get("data")
-        items = data if isinstance(data, list) else []
-        node = next((n for n in items if n.get("type") == "node"
-                     and n.get("node") == PVE_NODE), None)
-        if node:
-            out["pve_node"] = {"status": node.get("status"), "cpu": node.get("cpu"),
-                               "memory_used": node.get("mem"), "memory_total": node.get("maxmem"),
-                               "disk_used": node.get("disk"), "disk_total": node.get("maxdisk")}
+        # W2.5: usar driver del nodo pve-1
+        drv = _driver_for_node("pve-1")
+        if hasattr(drv, "system_info"):
+            out["pve_node"] = drv.system_info()
         else:
-            out["pve_node"] = {"error": "nodo no encontrado en cluster/resources"}
+            out["pve_node"] = {"error": "driver no soporta system_info"}
     except Exception as e:
         out["pve_node"] = {"error": str(e)[:200]}
     try:
@@ -2462,31 +2387,16 @@ def admin_system():
         _SYSTEM_CACHE["data"] = out
     return out
 
-async def _pve_existing_in_range(strict: bool = False) -> dict:
-    """vmid(str)->kind ('lxc'/'qemu') para lo que existe en PVE.
-
-    /cluster/resources devuelve una LISTA plana de items
-    {'type':'lxc'|'qemu'|..., 'vmid':N, ...}.
-    """
-    out = {}
+async def _pve_existing_in_range(strict: bool = False, node_id: str = "pve-1") -> dict:
+    """vmid(str)->kind ('lxc'/'qemu') para lo que existe en un nodo.
+    W2.5: usa driver del nodo especificado (default pve-1 para compat)."""
+    drv = _driver_for_node(node_id)
     try:
-        res = await pve_get("/cluster/resources")
-    except HTTPException:
+        return await drv.exists_map(strict=strict)
+    except drivers.DriverError as e:
         if strict:
-            raise
-        return out
-    data = res.get("data") if isinstance(res, dict) else None
-    if strict and not isinstance(data, list):
-        # respuesta sin lista = no sabemos qué existe: NO es "nada existe"
-        raise HTTPException(502, "PVE /cluster/resources sin lista de data")
-    items = data if isinstance(data, list) else []
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        t = item.get("type")
-        if t in ("lxc", "qemu") and item.get("vmid") is not None:
-            out[str(item["vmid"])] = t
-    return out
+            raise HTTPException(e.status_code, e.detail)
+        return {}
 
 async def reconcile_deleted_vms() -> dict:
     """Destruye en PVE cualquier VM del servicio (6100+) que el ledger marque
@@ -2592,185 +2502,65 @@ def _pve_missing(e: HTTPException) -> bool:
     det = str(e.detail)
     return "does not exist" in det or "404" in det or "403" in det
 
-async def _pve_vm_exists(vmid: int) -> bool:
-    """Cluster-wide: el vmid existe en PVE sin importar el kind."""
-    return str(vmid) in await _pve_existing_in_range()
+async def _pve_vm_exists(vmid: int, node_id: str = "pve-1") -> bool:
+    """Cluster-wide: el vmid existe en el nodo sin importar el kind. W2.5."""
+    drv = _driver_for_node(node_id)
+    return str(vmid) in await drv.exists_map()
 
-async def _pve_detect_kind(vmid: int, fallback: str) -> str:
-    """Kind REAL del vmid en PVE ('qemu'/'lxc'), o 'ninguno' si no existe.
+
+async def _pve_detect_kind(vmid: int, fallback: str, node_id: str = "pve-1") -> str:
+    """Kind REAL del vmid en el nodo ('qemu'/'lxc'), o 'ninguno' si no existe.
+    W2.5: usa driver del nodo especificado.
 
     No confiar en el ledger para elegir la API de borrado: gpu_mapping queda
     NULL tras un remapeo manual y una VM QEMU se borraría por la API de LXC
     (bug 24/10: DELETE respondió OK, PVE dijo 'config does not exist' para el
     kind equivocado, y la QEMU quedó viva facturando con ledger 'deleted').
     """
-    kind = (await _pve_existing_in_range()).get(str(vmid))
-    return kind or "ninguno"
+    drv = _driver_for_node(node_id)
+    return await drv.detect_kind(vmid, fallback)
 
-async def _pve_ensure_gone(kind: str, vmid: int) -> None:
-    """Detiene y destruye la VM hasta que desaparezca de PVE.
 
-    El `kind` del ledger NO es de fiar (gpu_mapping NULL tras remapeo manual
-    -> qemu tratada como lxc). Se detecta el kind real en PVE y, si el vmid
-    no existe, se sale temprano.
-    """
-    real = await _pve_detect_kind(vmid, kind)
-    if real == "ninguno":
-        return
-    kind = real
-    # detener (ignorar si ya no existe o está detenido)
+async def _pve_ensure_gone(kind: str, vmid: int, node_id: str = "pve-1") -> None:
+    """Detiene y destruye la VM hasta que desaparezca del backend.
+    W2.5: delega al driver que maneja la lógica de ensure_gone correctamente."""
+    drv = _driver_for_node(node_id)
     try:
-        await pve_post(f"/nodes/{PVE_NODE}/{kind}/{vmid}/status/stop", {})
-        for _ in range(10):
-            try:
-                st = await pve_get(f"/nodes/{PVE_NODE}/{kind}/{vmid}/status/current")
-            except HTTPException as e:
-                if _pve_missing(e):
-                    if not await _pve_vm_exists(vmid):
-                        return  # ya no existe
-                    kind = (await _pve_existing_in_range()).get(str(vmid), kind)
-                    break  # kind cambió: seguir al delete con el correcto
-                raise
-            if (st.get("data") or {}).get("status") == "stopped":
-                break
-            await asyncio.sleep(3)
-    except HTTPException as e:
-        if _pve_missing(e):
-            if not await _pve_vm_exists(vmid):
-                return  # no existe
-        elif "not running" not in str(e.detail).lower():
-            raise
-        # 'not running' = ya estaba detenida: NO retornar, continuar al delete
-        # (bug 07/10: el return temprano se saltaba el destroy y la VM quedaba
-        #  stopped en PVE con el ledger en 'deleted')
-    # destruir (reintentar una vez si sigue corriendo)
-    for attempt in range(2):
-        try:
-            await pve_delete(f"/nodes/{PVE_NODE}/{kind}/{vmid}")
-            break
-        except HTTPException as e:
-            if _pve_missing(e):
-                if not await _pve_vm_exists(vmid):
-                    return  # ya no existe
-                # 'does not exist' en el kind supuesto pero el vmid VIVE en el
-                # otro kind: reintentar con el kind real (bug 24/10)
-                real2 = (await _pve_existing_in_range()).get(str(vmid))
-                if real2 and real2 != kind:
-                    kind = real2
-                    continue
-                raise
-            if attempt == 0 and "running" in str(e.detail).lower():
-                await asyncio.sleep(3)
-                continue
-            raise
-    if not await _pve_gone(kind, vmid):
-        raise HTTPException(500, f"la VM {vmid} sigue existiendo en PVE tras el borrado")
+        await drv.ensure_gone(vmid, kind)
+    except drivers.DriverError as e:
+        raise HTTPException(e.status_code, e.detail)
 
-async def _next_vmid(kind: str = "lxc") -> int:
+async def _next_vmid(kind: str = "lxc", node_id: str = "pve-1") -> int:
     """Buscar siguiente vmid libre en 6100+ (kind: 'lxc' o 'qemu').
-
-    Libre = sin fila VIVA en el ledger y sin ese vmid en PVE. El pool es
-    rotativo y RECICLA vmids 'deleted' (a ~150 creates/día de caos el rango
-    6100-6299 se agotaba en meses). La reconciliación de arranque corre
-    ANTES de servir (destruye huérfanas 'deleted'/'deleting' vivas en PVE) y
-    solo toca vmids sin fila viva, así que el reciclado no puede destruir una
-    VM activa (bug histórico 01/10 23:36: reconciliar a ciegas un vmid
-    reutilizado destruyó VMs vivas).
-    Nota: se usa /config como chequeo de existencia porque
-    GET /nodes/{node}/{kind}/{vmid} (sin /config) SIEMPRE devuelve 200
-    con una lista de subdirs, incluso si la VM no existe.
-    """
+    W2.5: delega al driver del nodo especificado."""
     # Estados terminales que liberan el vmid (failed se trata igual que deleted)
     terminal_states = ','.join(f"'{s}'" for s in sorted(lifecycle.TERMINAL))
     with db() as c:
-        used = [r["ref_id"] for r in c.execute(
-            f"SELECT ref_id FROM resources WHERE kind='vm' AND status NOT IN ({terminal_states})")]
-    for i in range(6100, 6100+200):
-        if str(i) in used:
-            continue
-        try:
-            await pve_get(f"/nodes/{PVE_NODE}/{kind}/{i}/config")
-            continue  # ya existe en PVE (de ese tipo)
-        except HTTPException:
-            pass
-        # si es para QEMU, también verificar que no hay LXC con ese vmid
-        if kind == "qemu":
-            try:
-                await pve_get(f"/nodes/{PVE_NODE}/lxc/{i}/config")
-                continue
-            except HTTPException:
-                pass
-        return i
-    raise HTTPException(500, "no hay vmid libre")
-
-async def _wait_task(upid: str, timeout: int = 180) -> dict:
-    """Espera el UPID hasta terminarse y devuelve su estado.
-
-    GET /nodes/{node}/tasks/{upid}/status devuelve un dict con:
-      exitstatus: 'OK' | 'FAILED' | None (todavía corriendo)
-      message: detalles si falló
-    """
-    t0 = time.time()
-    last = {}
-    while time.time() - t0 < timeout:
-        up_enc = urllib.parse.quote(upid, safe=":")
-        try:
-            j = await pve_get(f"/nodes/{PVE_NODE}/tasks/{up_enc}/status")
-        except HTTPException as e:
-            # PVE NO deja consultar el status de un qmconfig worker por UPID
-            # ("unable to parse worker upid" → 400). NO es 404: el task existe
-            # y sigue corriendo. No romper el wait aquí: seguir el loop hasta
-            # el timeout (el timeout de qmconfig es ~30s en PVE).
-            last = {"note": f"task status no consultable: {e.detail}"}
-            await asyncio.sleep(1)
-            continue
-        d = j.get("data") or {}
-        if not isinstance(d, dict):
-            break
-        es = d.get("exitstatus")
-        if es == "OK":
-            return d
-        if es == "FAILED":
-            raise HTTPException(502, f"tarea PVE falló: {d.get('message', '')[:300]}")
-        await asyncio.sleep(2)
-    return last
+        used_set = {r["ref_id"] for r in c.execute(
+            f"SELECT ref_id FROM resources WHERE kind='vm' AND status NOT IN ({terminal_states})")}
+    drv = _driver_for_node(node_id)
+    try:
+        return await drv.next_free_id(kind=kind, base=6100, limit=200, used=used_set)
+    except drivers.DriverError as e:
+        raise HTTPException(e.status_code, e.detail)
 
 
-async def _wait_config(vmid: int, expected: dict, timeout: int = 90) -> dict:
-    """Espera que el config EFFECTIVO de la VM muestre los campos esperados.
+async def _wait_task(upid: str, timeout: int = 180, node_id: str = "pve-1") -> dict:
+    """Espera el UPID hasta terminarse y devuelve su estado. W2.5: usa driver."""
+    drv = _driver_for_node(node_id)
+    try:
+        return await drv.wait_task(upid, timeout)
+    except drivers.DriverError as e:
+        raise HTTPException(e.status_code, e.detail)
 
-    PVE no deja consultar el status de un task qmconfig por UPID (400
-    "unable to parse worker upid"), así que esperar por UPID en un POST
-    /config es inútil: el GET responde 400 siempre y el wait se rompe o
-    se duerme hasta el timeout. Lo robusto es leer la config real y
-    esperar a que los campos aplicados aparezcan (el qmconfig termina
-    en ~5-30s). expected: {campo: valor_o_prefixo_str}.
-    """
-    t0 = time.time()
-    while time.time() - t0 < timeout:
-        try:
-            resp = await pve_get(f"/nodes/{PVE_NODE}/qemu/{vmid}/config")
-        except HTTPException:
-            # la VM aún no existe/está visible (clone en curso) → seguir esperando
-            await asyncio.sleep(2)
-            continue
-        # la API devuelve {"data": {…campos…}} — los campos van bajo "data"
-        cfg = resp.get("data") if isinstance(resp, dict) else None
-        if not isinstance(cfg, dict):
-            await asyncio.sleep(2)
-            continue
-        ok = True
-        for k, v in expected.items():
-            actual = str(cfg.get(k, ""))
-            # matching flex: si el valor esperado es substring del real, ok.
-            # PVE devuelve net0 como "virtio=MAC,bridge=vmbr-cloud" (no
-            # "virtio,bridge=..."), y cores/memory como int→str.
-            if str(v) not in actual:
-                ok = False
-        if ok:
-            return cfg
-        await asyncio.sleep(2)
-    raise HTTPException(502, f"VM {vmid}: PVE no aplicó {expected} en {timeout}s (task qmconfig revertido o colgado)")
+
+async def _wait_config(vmid: int, expected: dict, timeout: int = 90, node_id: str = "pve-1") -> dict:
+    """Espera que el config de la VM muestre los campos esperados. W2.5: usa driver."""
+    drv = _driver_for_node(node_id)
+    try:
+        return await drv.wait_config(vmid, expected, timeout)
+    except drivers.DriverError as e:
+        raise HTTPException(e.status_code, e.detail)
 
 
 
@@ -2824,78 +2614,52 @@ fi
     )
 
 async def _create_qemu_gpu_vm(vmid: int, client: dict, body: VMCreate,
-                             name: str, ip: str, mapping_id: str) -> str:
-    """Crea una QEMU con GPU passthrough (mapping) + cloud-init.
+                             name: str, ip: str, mapping_id: str, node_id: str = "pve-1") -> str:
+    """Crea una QEMU con GPU passthrough (mapping) + cloud-init. W2.5: usa driver."""
+    drv = _driver_for_node(node_id)
 
-    Orden crítico: aplicar TODA la config con la VM detenida (PVE no aplica
-    cores/memory/net0 en caliente, los apila en [PENDING]). Por eso:
-      1) clone linked (VM queda detenida)
-      2) POST /config con GPU, cores, ram, net0, sshkeys, cloud-init
-      3) start
-    """
     # 1) clone linked del template QEMU base (queda detenida)
-    # full="1": linked NO funciona desde un template con disco full propio
-    # (PVE: "Linked clone feature is not supported"). Full de 8GB toma ~1 min.
-    clone = await pve_post(f"/nodes/{PVE_NODE}/qemu/{GPU_TEMPLATE_VID}/clone", {
-        "newid": str(vmid), "full": "1", "target": PVE_NODE,
-        "name": name[:15],
-    })
-    if isinstance(clone, dict) and clone.get("data"):
-        await _wait_task(clone["data"])
+    try:
+        clone = await drv.clone_qemu(GPU_TEMPLATE_VID, vmid, name)
+        if isinstance(clone, dict) and clone.get("data"):
+            await drv.wait_task(clone["data"])
+    except drivers.DriverError as e:
+        raise HTTPException(e.status_code, e.detail)
+
     # asegurar que está detenida antes de configurar
     try:
-        st = await pve_get(f"/nodes/{PVE_NODE}/qemu/{vmid}/status/current")
-        if (st.get("data") or {}).get("status") == "running":
-            stopr = await pve_post(f"/nodes/{PVE_NODE}/qemu/{vmid}/status/stop", {})
-            if isinstance(stopr, dict) and stopr.get("data"):
-                await _wait_task(stopr["data"])
-    except HTTPException:
-        pass  # ya no existe
+        st = await drv.status(vmid, "qemu")
+        if st.get("status") == "running":
+            await drv.stop(vmid, "qemu")
+    except drivers.DriverError:
+        pass
 
-    # 1b) redimensionar el disco al tamaño pedido. El clone full trae el
-    #     tamaño del template (8G); sin esto la VM queda con 8G aunque el
-    #     cliente pida más (bug real 02/10: test2 pidió 25G y salió 8G).
-    #     El resize de qcow2 es extender (no copia datos): rápido. PVE NO
-    #     achica ("shrinking disks is not supported"); <8G se rechaza ya
-    #     en create_vm (400).
+    # 1b) redimensionar el disco
     if body.disk_gb > 8:
         want_mb = int(body.disk_gb) * 1024
         got_mb = -1
         for attempt in (1, 2):
-            rs = await pve_put(f"/nodes/{PVE_NODE}/qemu/{vmid}/resize",
-                               {"size": f"{int(body.disk_gb)}G", "disk": "scsi0"})
-            if isinstance(rs, dict) and rs.get("data"):
-                await _wait_task(rs["data"], timeout=300)
-            # verificar el tamaño RESULTANTE: un resize sobre disco saturado
-            # puede fallar con timeout ("qemu-img resize ... got timeout") y
-            # el wait termina igualmente → sin esto la VM queda running con
-            # drift (bug real 03/10: 6149 pidió 21G y quedó 8.2G).
-            cfg = (await pve_get(f"/nodes/{PVE_NODE}/qemu/{vmid}/config")).get("data") or {}
-            # PVE reporta size en la unidad que usó: 8396M, 40G, 1T —
-            # buscar solo "M" fallaba para ≥10G (got_mb=-1 → rollback
-            # falso y VM deleted aunque el resize SÍ había aplicado;
-            # bug real 03/10: VM GPU de 40G autodestruida).
+            try:
+                rs = await drv.resize_disk(vmid, "scsi0", body.disk_gb)
+                if isinstance(rs, dict) and rs.get("data"):
+                    await drv.wait_task(rs["data"], timeout=300)
+            except drivers.DriverError:
+                pass
+            cfg = await drv.get_config(vmid, "qemu")
             m = re.search(r"size=(\d+)([MGTP]?)", cfg.get("scsi0") or "")
             got_mb = int(m.group(1)) * {"": 1, "M": 1, "G": 1024, "T": 1024 * 1024, "P": 1024 ** 3}.get(m.group(2), 1) if m else -1
             if got_mb >= want_mb * 0.98:
                 break
             if attempt == 1:
-                await asyncio.sleep(5)  # dar respiro al disco tras el clone full
+                await asyncio.sleep(5)
         if got_mb < want_mb * 0.98:
             raise HTTPException(500, f"resize a {want_mb}M falló: el disco quedó {got_mb}M")
 
-    # 2) update config (VM detenida → se aplica completo, sin [PENDING]).
-    #    IMPORTANTE (bug real 01/10): PVE NO aplica net0+ipconfig0 si el mismo
-    #    POST incluye hostpci0 (el task falla parcial: aplica hostpci/cores pero
-    #    deja el net0 del template → la VM bootea en vmbr0 con dhcp y SIN GPU
-    #    usable). Por eso se hace en 2 pasos: 2a) red, 2b) GPU.
+    # 2) update config
     ipcfg = f"ip={ip.split('/')[0]}/24,gw={CLOUD_GW}"
 
-    # 2a) red (solo net0/ipconfig0: SÍ aplica)
+    # 2a) red
     net_data = {
-        # SIN firewall=1: el PVE firewall en la NIC mete el tráfico del VM en un
-        # network namespace propio y el MASQUERADE del host deja de aplicarse
-        # → el VM queda sin internet. Las claves SSH van al cloud-init.
         "net0": f"virtio,bridge={BRIDGE}",
         "ipconfig0": ipcfg,
         "ciuser": "root", "onboot": "0",
@@ -2913,89 +2677,76 @@ async def _create_qemu_gpu_vm(vmid: int, client: dict, body: VMCreate,
         keys.append(sp)
     if keys:
         net_data["sshkeys"] = urllib.parse.quote("\n".join(keys), safe="")
-    cfg = await pve_post(f"/nodes/{PVE_NODE}/qemu/{vmid}/config", net_data)
-    # NO usar _wait_task aquí: PVE no deja consultar el status de un task
-    # qmconfig por UPID (400). Esperar el config efectivo vía _wait_config.
-    await _wait_config(vmid, {"net0": f"bridge={BRIDGE}", "ipconfig0": ipcfg})
+    try:
+        await drv.configure_qemu(vmid, net_data)
+        await drv.wait_config(vmid, {"net0": f"bridge={BRIDGE}", "ipconfig0": ipcfg})
+    except drivers.DriverError as e:
+        raise HTTPException(e.status_code, e.detail)
 
-    # 2b) GPU + sizing (sin net0: PVE aplica todo).
-    #    SIN ide2: el template 9000 YA trae el disco cloudinit (vm-<vmid>-
-    #    cloudinit.qcow2 en INTELSSD0) y re-crear ese path aborta el task
-    #    ("already exists"), revirtiendo también cores/memory/hostpci0.
+    # 2b) GPU + sizing
     gpu_data = {
         "hostpci0": f"mapping={mapping_id},rombar=0",
         "cores": str(body.cpu), "memory": str(body.ram_gb * 1024), "cpu": "host",
     }
-    await pve_post(f"/nodes/{PVE_NODE}/qemu/{vmid}/config", gpu_data)
-    await _wait_config(vmid, {"hostpci0": f"mapping={mapping_id}",
-                              "cores": str(body.cpu),
-                              "memory": str(body.ram_gb * 1024)})
-
-    # 3a) user-data cloud-init con driver NVIDIA (VM detenida; cloud-init
-    #     corre en el primer boot e reinicia). ANTES del start: PVE no
-    #     aplica cloud-init en caliente.
     try:
-        await pve_post(f"/nodes/{PVE_NODE}/qemu/{vmid}/config",
-                       {"cloudinit": _gpu_cloudinit_user_data()})
-    except HTTPException:
-        pass  # defensivo: sin user-data sigue el flujo, sin driver
+        await drv.configure_qemu(vmid, gpu_data)
+        await drv.wait_config(vmid, {"hostpci0": f"mapping={mapping_id}",
+                                      "cores": str(body.cpu),
+                                      "memory": str(body.ram_gb * 1024)})
+    except drivers.DriverError as e:
+        raise HTTPException(e.status_code, e.detail)
+
+    # 3a) user-data cloud-init
+    try:
+        await drv.configure_qemu(vmid, {"cloudinit": _gpu_cloudinit_user_data()})
+    except drivers.DriverError:
+        pass
 
     # 3) arrancar
     try:
-        start = await pve_post(f"/nodes/{PVE_NODE}/qemu/{vmid}/status/start", {})
-        if isinstance(start, dict) and start.get("data"):
-            await _wait_task(start["data"], timeout=300)
-    except HTTPException:
+        await drv.start(vmid, "qemu")
+    except drivers.DriverError:
         pass
 
-    # 3b) verificación defensiva: comprobar que la VM está en la red esperada
-    # (ipconfig0). Si arrancó con el net0 del template (qmset quedó [PENDING]),
-    # el guest aún usa dhcp/vmbr0; se detecta por su IP real vía guest-agent.
+    # 3b) verificación defensiva: comprobar la IP via guest-agent
     try:
         exp_ip = ip.split("/")[0]
         ok = False
         for _ in range(12):
             try:
-                netr = await pve_get(f"/nodes/{PVE_NODE}/qemu/{vmid}/agent/network-get-interfaces")
-                ifaces = netr.get("data") or []
-                if isinstance(ifaces, dict):
-                    ifaces = ifaces.get("interfaces", [])
+                ifaces = await drv.get_agent_interfaces(vmid)
                 for i in ifaces:
                     if i.get("name") == "eth0":
                         addrs = [a.get("address") for a in i.get("ipv4-addresses", [])]
                         if exp_ip in addrs:
                             ok = True
                         break
-            except HTTPException:
+            except drivers.DriverError:
                 pass
             if ok:
                 break
             await asyncio.sleep(5)
         if not ok:
-            # No forzar restart: la VM GPU tiene 'reboot: true' en cloud-init y
-            # puede estar reiniciando mientras instala el driver; un restart
-            # ahi cortaria la instalacion a medias. Se espera a que el PVE
-            # vuelva a reportar running (~5 min) y se sigue con el flujo normal.
             for _ in range(36):
                 await asyncio.sleep(5)
                 try:
-                    st = (await pve_get(f"/nodes/{PVE_NODE}/qemu/{vmid}/status/current")).get("data") or {}
+                    st = await drv.status(vmid, "qemu")
                     if st.get("status") == "running":
                         break
-                except HTTPException:
+                except drivers.DriverError:
                     pass
     except Exception:
-        pass  # defensivo: si no se puede verificar, seguir (el arranque ya corrió)
+        pass
 
     observed = "starting"
     for _ in range(36):
         await asyncio.sleep(5)
         try:
-            st = await pve_get(f"/nodes/{PVE_NODE}/qemu/{vmid}/status/current")
-            observed = (st.get("data") or {}).get("status", observed)
+            st = await drv.status(vmid, "qemu")
+            observed = st.get("status", observed)
             if observed == "running":
                 break
-        except HTTPException:
+        except drivers.DriverError:
             pass
     return observed
 
@@ -3099,7 +2850,7 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
     else:
         raise HTTPException(409, "no se pudo reservar un vmid libre (concurrencia alta)")
     # El trabajo real corre en background (no bloquea al cliente)
-    asyncio.create_task(_provision_vm_bg(client["id"], vmid, name, ip, host_id, is_gpu, mapping_id, body))
+    asyncio.create_task(_provision_vm_bg(client["id"], vmid, name, ip, host_id, is_gpu, mapping_id, body, node))
     return {"name": name, "cpu": body.cpu, "ram_gb": body.ram_gb,
             "disk_gb": body.disk_gb, "ip": ip.split("/")[0], "status": "provisioning",
             "host_id": host_id, "ssh_url": None, "gpu": is_gpu,
@@ -3107,15 +2858,22 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
 
 
 async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
-                           host_id: str, is_gpu: bool, mapping_id: str, body: VMCreate):
+                           host_id: str, is_gpu: bool, mapping_id: str, body: VMCreate,
+                           node: dict = None):
     """Trabajo real de la creación (background). Actualiza status en el ledger:
-    'provisioning' → 'running' | 'failed'."""
+    'provisioning' → 'running' | 'failed'. W2.5: recibe el nodo."""
     import logging
     log = logging.getLogger("cloudapi.provision")
     # re-leer ssh_key del usuario (podría cambiar entre el POST y el bg task)
     with db() as c:
         row = c.execute("SELECT ssh_key FROM users WHERE username=?", (client_id,)).fetchone()
     client = {"id": client_id, "ssh_key": row[0] if row else None}
+    # W2.5: si no se pasó node, leer del ledger
+    if node is None:
+        with db() as c:
+            res_row = c.execute("SELECT node_id FROM resources WHERE kind='vm' AND ref_id=?", (str(vmid),)).fetchone()
+        node_id = res_row["node_id"] if res_row else "pve-1"
+        node = {"id": node_id}
     ssh_url = None
     ok = False
     try:
@@ -3131,6 +2889,8 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
             except HTTPException:
                 pass
         else:
+            # W2.5: usar driver para crear LXC
+            drv = _driver_for_node(node["id"])
             data = {
                 "ostemplate": body.image, "vmid": vmid, "hostname": name[:15],
                 "cores": body.cpu, "memory": body.ram_gb * 1024, "swap": 512,
@@ -3138,21 +2898,24 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
                 "net0": f"name=eth0,bridge={BRIDGE},ip={ip},gw={CLOUD_GW}",
                 "unprivileged": "1", "onboot": "1",
             }
-            await pve_post(f"/nodes/{PVE_NODE}/lxc", data)
             try:
-                await pve_post(f"/nodes/{PVE_NODE}/lxc/{vmid}/status/start", {})
-            except HTTPException:
+                await drv.create_lxc(data)
+            except drivers.DriverError as e:
+                raise HTTPException(e.status_code, e.detail)
+            try:
+                await drv.start(vmid, "lxc")
+            except drivers.DriverError:
                 pass
             observed = "running"
             for _ in range(18):
                 await asyncio.sleep(5)
                 try:
-                    st = await pve_get(f"/nodes/{PVE_NODE}/lxc/{vmid}/status/current")
-                    cur = st.get("data", {}) or {}
+                    st = await drv.status(vmid, "lxc")
+                    cur = st or {}
                     if cur.get("status") == "running":
                         break
                     observed = cur.get("status", observed)
-                except HTTPException:
+                except drivers.DriverError:
                     pass
             if client["ssh_key"]:
                 try:
@@ -3185,19 +2948,22 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
             # de GPU, sshgw_down). Antes la VM y el mapping PCI quedaban vivos.
             raise HTTPException(500, f"VM {vmid} no llegó a running (observado: {observed!r})")
         final_status = "running"
-    except (HTTPException, httpx.HTTPError, Exception) as e:
+    except (HTTPException, httpx.HTTPError, drivers.DriverError, Exception) as e:
         # catch-all: cualquier excepción (httpx.ConnectError del worker caído,
         # etc.) debe cerrar el ciclo — si no, la fila queda 'provisioning'
         # para siempre (bug 07/10: worker cloud-inject muerto tras reboot PVE)
         detail = getattr(e, "detail", None) or f"{type(e).__name__}: {e}"
         log.error(f"provision vm {vmid} falló: {detail}")
+        # W2.5: rollback usando driver
         try:
-            await pve_post(f"/nodes/{PVE_NODE}/{'qemu' if is_gpu else 'lxc'}/{vmid}/status/stop", {})
-        except HTTPException:
+            drv = _driver_for_node(node["id"])
+            await drv.stop(vmid, "qemu" if is_gpu else "lxc")
+        except (drivers.DriverError, Exception):
             pass
         try:
-            await pve_delete(f"/nodes/{PVE_NODE}/{'qemu' if is_gpu else 'lxc'}/{vmid}")
-        except HTTPException:
+            drv = _driver_for_node(node["id"])
+            await drv.destroy(vmid, "qemu" if is_gpu else "lxc")
+        except (drivers.DriverError, Exception):
             pass
         if is_gpu and mapping_id:
             await _release_gpu(mapping_id)
@@ -3844,7 +3610,7 @@ def get_ssh_keys(client: dict = Depends(current_client)):
 
 @app.put("/vm/{vmid}/ssh-keys")
 async def refresh_vm_ssh_keys(vmid: int, client: dict = Depends(current_client)):
-    """Reinyecta las claves SSH del cliente en una VM existente."""
+    """Reinyecta las claves SSH del cliente en una VM existente. W2.5: usa driver."""
     with db() as c:
         r = c.execute("SELECT * FROM resources WHERE client_id=? AND kind='vm' AND ref_id=? AND status!='deleted' LIMIT 1",
                       (client["id"], str(vmid))).fetchone()
@@ -3856,9 +3622,14 @@ async def refresh_vm_ssh_keys(vmid: int, client: dict = Depends(current_client))
     gmap = r["gpu_mapping"] if "gpu_mapping" in r.keys() else None
     is_qemu = bool(gmap)
     ensure_ssh_user(vmid)
+    # W2.5: usar driver del nodo del recurso
+    drv = _driver_for_resource(r)
     if is_qemu:
         # QEMU: la clave va al cloud-init drive vía config (requiere VM stop)
-        st = (await pve_get(f"/nodes/{PVE_NODE}/qemu/{vmid}/status/current")).get("data") or {}
+        try:
+            st = await drv.status(vmid, "qemu")
+        except drivers.DriverError:
+            st = {}
         if st.get("status") == "running":
             raise HTTPException(409, "pará la VM para actualizar las claves SSH (QEMU)")
         keys = [l for l in (r2["ssh_key"] or "").splitlines() if l.strip()]
@@ -3869,7 +3640,10 @@ async def refresh_vm_ssh_keys(vmid: int, client: dict = Depends(current_client))
         if keys:
             data["sshkeys"] = urllib.parse.quote("\n".join(keys), safe="")
         if data:
-            await pve_post(f"/nodes/{PVE_NODE}/qemu/{vmid}/config", data)
+            try:
+                await drv.configure_qemu(vmid, data)
+            except drivers.DriverError as e:
+                raise HTTPException(e.status_code, e.detail)
     else:
         # ⚠ el worker REEMPLAZA authorized_keys (pct push): inyectar solo la
         # clave del usuario borra la clave de salto del gateway (jump-{vmid})

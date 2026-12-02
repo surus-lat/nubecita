@@ -39,6 +39,7 @@ from pydantic import BaseModel, StrictInt
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import scheduler  # placement de recursos (modulo puro, test_scheduler.py)
 import lifecycle  # máquina de estados del ciclo de vida (lifecycle.py)
+import drivers    # abstracción de backends (W2)
 
 # ─── Config ────────────────────────────────────────────────────────────
 DB = os.environ.get("CLOUDAPI_DB", "/opt/cloudapi/cloud.db")
@@ -764,37 +765,49 @@ def _check_container_quota(client: dict, cpu: int, ram_mb: int, disk_gb: int=0):
     if u["c_disk"] + disk_gb > client["disk_quota_gb"]:
         raise HTTPException(403, f"disk_quota superado: {u['c_disk']}+{disk_gb}>{client['disk_quota_gb']}")
 
-# ─── Proxmox client ────────────────────────────────────────────────────
+# ─── Proxmox client (W2: wrappers que usan drivers.proxmox) ───────────────
+# Estas funciones se mantienen por compatibilidad durante la migración.
+# El ratchet de CI exige que bajen a 0 progresivamente (meta: W2 completo).
 def pve_headers():
     return {"Authorization": f"PVEAPIToken={PVE_USER}!{PVE_TOKEN}={PVE_TOKEN_VAL}"}
 
+def _default_pve_driver():
+    """Driver PVE del nodo default (pve-1). W2: todas las llamadas pve_*
+    deberían ir al driver del nodo del recurso, no al default."""
+    from drivers.proxmox import ProxmoxDriver
+    return ProxmoxDriver({"id": "pve-1", "kind": "pve", "endpoint": PVE_HOST})
+
 async def pve_get(path: str) -> dict:
-    async with httpx.AsyncClient(verify=False, timeout=30) as c:
-        r = await c.get(f"{PVE_HOST}/api2/json{path}", headers=pve_headers())
-    if r.status_code >= 400:
-        raise HTTPException(502, f"PVE error {r.status_code}: {r.text[:200]}")
-    return r.json()
+    """W2 DEPRECATED: usar driver._get() directamente."""
+    d = _default_pve_driver()
+    try:
+        return await d._get(path)
+    except drivers.DriverError as e:
+        raise HTTPException(e.status_code, e.detail)
 
 async def pve_post(path: str, data: dict) -> dict:
-    async with httpx.AsyncClient(verify=False, timeout=120) as c:
-        r = await c.post(f"{PVE_HOST}/api2/json{path}", headers=pve_headers(), data=data)
-    if r.status_code >= 400:
-        raise HTTPException(502, f"PVE error {r.status_code}: {r.text[:200]}")
-    return r.json()
+    """W2 DEPRECATED: usar driver._post() directamente."""
+    d = _default_pve_driver()
+    try:
+        return await d._post(path, data)
+    except drivers.DriverError as e:
+        raise HTTPException(e.status_code, e.detail)
 
 async def pve_delete(path: str) -> dict:
-    async with httpx.AsyncClient(verify=False, timeout=120) as c:
-        r = await c.delete(f"{PVE_HOST}/api2/json{path}", headers=pve_headers())
-    if r.status_code >= 400:
-        raise HTTPException(502, f"PVE error {r.status_code}: {r.text[:200]}")
-    return r.json()
+    """W2 DEPRECATED: usar driver._delete() directamente."""
+    d = _default_pve_driver()
+    try:
+        return await d._delete(path)
+    except drivers.DriverError as e:
+        raise HTTPException(e.status_code, e.detail)
 
 async def pve_put(path: str, data: dict) -> dict:
-    async with httpx.AsyncClient(verify=False, timeout=120) as c:
-        r = await c.put(f"{PVE_HOST}/api2/json{path}", headers=pve_headers(), data=data)
-    if r.status_code >= 400:
-        raise HTTPException(502, f"PVE error {r.status_code}: {r.text[:200]}")
-    return r.json()
+    """W2 DEPRECATED: usar driver._put() directamente."""
+    d = _default_pve_driver()
+    try:
+        return await d._put(path, data)
+    except drivers.DriverError as e:
+        raise HTTPException(e.status_code, e.detail)
 
 def _row_node_id(row) -> str:
     """Nodo dueño de una fila del ledger (default pve-1 para filas históricas)."""
@@ -1073,6 +1086,9 @@ class HarvesterProvider:
         raise HTTPException(501, "probe sincronico no aplica a harvester (usar node_usage)")
 
 
+# Registrar HarvesterProvider en el registry de drivers (W2)
+drivers.register_driver_class("harvester", HarvesterProvider)
+
 _PROVIDER_KINDS = {"pve": PVEProvider, "harvester": HarvesterProvider}
 
 
@@ -1082,7 +1098,19 @@ def _node_row(node_id: str):
     return dict(r) if r else None
 
 
+def _driver_for_node(node_id: str):
+    """Obtiene el driver para un nodo (W2: usa drivers.driver_for con cache)."""
+    row = _node_row(node_id) or _node_row("pve-1")
+    if row is None:
+        raise HTTPException(500, f"nodo {node_id} no registrado")
+    try:
+        return drivers.driver_for(row)
+    except ValueError as e:
+        raise HTTPException(500, str(e))
+
+
 def provider_of(node_id: str):
+    """DEPRECATED: usar _driver_for_node(). Mantiene compat con PVEProvider/HarvesterProvider."""
     row = _node_row(node_id) or _node_row("pve-1")
     if row is None:
         raise HTTPException(500, f"nodo {node_id} no registrado")
@@ -1955,19 +1983,12 @@ def legacy_web_users():
     return list_users()
 
 def pve_get_sync(path: str) -> dict:
-    import ssl
-    import urllib.request
-    url = f"{PVE_HOST}/api2/json{path}"
-    req = urllib.request.Request(url, headers=pve_headers())
+    """W2 DEPRECATED: usar driver._get_sync() directamente."""
+    d = _default_pve_driver()
     try:
-        # Cert auto-firmado de la API de PVE: mismo trato que el resto de
-        # llamadas (httpx verify=False). Sin esto urllib falla con
-        # CERTIFICATE_VERIFY_FAILED.
-        with urllib.request.urlopen(req, timeout=15,
-                                    context=ssl._create_unverified_context()) as r:
-            return json.loads(r.read().decode())
-    except urllib.error.HTTPError as e:
-        raise HTTPException(502, f"PVE {e.code}")
+        return d._get_sync(path)
+    except drivers.DriverError as e:
+        raise HTTPException(e.status_code, e.detail)
 
 def _pve_vm_status(vmid: int, kind: str = "lxc") -> dict:
     try:

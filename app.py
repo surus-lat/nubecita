@@ -2156,6 +2156,7 @@ LANDING_FILES = {
     "support.js": "application/javascript",
     "assets/favicon.svg": "image/svg+xml",
     "assets/og.png": "image/png",
+    "assets/consola.png": "image/png",
 }
 
 @app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)

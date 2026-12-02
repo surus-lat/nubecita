@@ -28,7 +28,7 @@ class SiteRoutes(unittest.TestCase):
             self.assertIn('id="login"', r.text, p)
 
     def test_landing_assets(self):
-        for p, ct in (("/support.js", "javascript"), ("/assets/favicon.svg", "svg"), ("/assets/og.png", "png")):
+        for p, ct in (("/support.js", "javascript"), ("/assets/favicon.svg", "svg"), ("/assets/og.png", "png"), ("/assets/consola.png", "png")):
             r = self.c.get(p)
             self.assertEqual(r.status_code, 200, p)
             self.assertIn(ct, r.headers["content-type"], p)

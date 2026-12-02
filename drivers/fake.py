@@ -50,9 +50,13 @@ class FakeDriver:
             {"addr": "0000:02:00.0", "model": "RTX 2080 Ti", "in_use_by": None, "mapping_id": None},
         ]
         self._next_vmid = 6100
-        
+
         # Para verificar llamadas en tests
         self.calls: list[tuple] = []
+
+        # H2: simulación de errores para tests
+        self._fail_exists_map: bool = False
+        self._fail_ensure_gone: bool = False
     
     @property
     def node_id(self) -> str:
@@ -75,6 +79,11 @@ class FakeDriver:
     
     async def exists_map(self, strict: bool = False) -> dict[str, str]:
         self.calls.append(("exists_map", strict))
+        # H2: si está configurado para fallar y strict=True, lanzar error
+        if self._fail_exists_map:
+            if strict:
+                raise DriverError(502, "backend unavailable (simulated)")
+            return {}  # sin strict, devuelve vacío (bug que H2 corrige)
         return {str(vm.vmid): vm.kind for vm in self._vms.values()}
     
     async def detect_kind(self, vmid: int, fallback: str = "") -> str:
@@ -148,6 +157,9 @@ class FakeDriver:
     
     async def ensure_gone(self, vmid: int, kind: str = "") -> None:
         self.calls.append(("ensure_gone", vmid, kind))
+        # H2: si está configurado para fallar, lanzar error
+        if self._fail_ensure_gone:
+            raise DriverError(502, "ensure_gone failed (simulated)")
         self._vms.pop(vmid, None)
     
     # ─── GPU ──────────────────────────────────────────────────────────────

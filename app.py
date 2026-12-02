@@ -2700,16 +2700,15 @@ async def _provision_vm_from_job(job: dict, payload: dict):
 
     drv = _driver_for_node(node_id)
 
-    # Idempotencia: si el vmid ya existe, destruirlo primero
-    existing = await drv.exists_map()
+    # H2: Idempotencia con strict=True - si el backend falla, el intento falla.
+    # Si exists_map falla o ensure_gone falla, NO creamos sobre un vmid existente.
+    existing = await drv.exists_map(strict=True)  # H2: strict=True
     if str(vmid) in existing:
         import logging
         log = logging.getLogger("cloudapi.provision")
         log.warning(f"reintento: vmid {vmid} ya existe en backend, destruyendo")
-        try:
-            await drv.ensure_gone(vmid, existing[str(vmid)])
-        except Exception:
-            pass
+        # H2: NO silenciar errores de ensure_gone - si falla, el intento falla
+        await drv.ensure_gone(vmid, existing[str(vmid)])
 
     # Ahora ejecutar el provisioning real
     class BodyProxy:

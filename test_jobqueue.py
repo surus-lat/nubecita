@@ -1065,5 +1065,46 @@ class TestWorkerProcessesJobs(unittest.TestCase):
         conn.close()
 
 
+class TestH2StrictExistsMap(unittest.TestCase):
+    """H2: exists_map con strict=True falla si el backend está caído."""
+
+    def test_exists_map_strict_raises_on_failure(self):
+        """exists_map(strict=True) debe lanzar DriverError si el backend falla."""
+        from drivers.fake import FakeDriver
+        from drivers.base import DriverError
+
+        drv = FakeDriver({"id": "pve-1", "kind": "fake"})
+        drv._fail_exists_map = True
+
+        # Con strict=True debe lanzar
+        import asyncio
+        with self.assertRaises(DriverError):
+            asyncio.run(drv.exists_map(strict=True))
+
+        # Sin strict devuelve {} (bug que H2 corrige en el caller)
+        result = asyncio.run(drv.exists_map(strict=False))
+        self.assertEqual(result, {})
+
+    def test_ensure_gone_failure_propagates(self):
+        """H2: ensure_gone que falla NO debe silenciarse."""
+        from drivers.fake import FakeDriver
+        from drivers.base import DriverError
+
+        drv = FakeDriver({"id": "pve-1", "kind": "fake"})
+        # Crear una VM
+        import asyncio
+        asyncio.run(drv.create_vm({"vmid": 6100, "kind": "lxc"}))
+
+        # Configurar para que falle
+        drv._fail_ensure_gone = True
+
+        # Debe lanzar
+        with self.assertRaises(DriverError):
+            asyncio.run(drv.ensure_gone(6100))
+
+        # La VM sigue existiendo (no se borró)
+        self.assertIsNotNone(drv.get_vm(6100))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

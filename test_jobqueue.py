@@ -1168,6 +1168,77 @@ class TestH1ZombieFence(unittest.TestCase):
         self.assertEqual(row["lease_owner"], "B")
 
 
+class TestH3RetryAndCoherence(unittest.TestCase):
+    """H3: Coherencia recurso/job y política de MAX_ATTEMPTS."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="h3_test_")
+        self.db_path = os.path.join(self.tmp, "test.db")
+        self.conn = sqlite3.connect(self.db_path)
+        self.conn.row_factory = sqlite3.Row
+        import jobqueue
+        jobqueue.migrate(self.conn)
+        self.conn.commit()
+
+    def tearDown(self):
+        self.conn.close()
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_exactly_max_attempts_executions(self):
+        """H3: Con MAX_ATTEMPTS=3, hay exactamente 3 ejecuciones reales."""
+        import jobqueue
+
+        jobqueue.enqueue(
+            self.conn,
+            kind="provision_vm",
+            resource_ref="6100",
+            client_id="test",
+            node_id="pve-1",
+            payload={}
+        )
+        self.conn.commit()
+
+        t = time.time()
+        running_count = 0
+        for i in range(10):
+            job = jobqueue.claim(self.conn, owner=f"w{i}", now=t, lease_s=1)
+            self.conn.commit()
+            if job is None:
+                break
+            if job["state"] == "running":
+                running_count += 1
+            elif job["state"] == "failed":
+                break
+            t += 2  # expire lease
+
+        # Exactamente MAX_ATTEMPTS ejecuciones (state=running)
+        self.assertEqual(running_count, jobqueue.MAX_ATTEMPTS)
+
+    def test_job_failed_after_max_attempts(self):
+        """H3: Job queda 'failed' después de MAX_ATTEMPTS + 1 claims."""
+        import jobqueue
+
+        jobqueue.enqueue(
+            self.conn,
+            kind="provision_vm",
+            resource_ref="6100",
+            client_id="test",
+            node_id="pve-1",
+            payload={}
+        )
+        self.conn.commit()
+
+        t = time.time()
+        for i in range(jobqueue.MAX_ATTEMPTS + 1):
+            jobqueue.claim(self.conn, owner=f"w{i}", now=t, lease_s=1)
+            self.conn.commit()
+            t += 2
+
+        row = self.conn.execute("SELECT state FROM jobs WHERE resource_ref='6100'").fetchone()
+        self.assertEqual(row["state"], "failed")
+
+
 class TestH2StrictExistsMap(unittest.TestCase):
     """H2: exists_map con strict=True falla si el backend está caído."""
 

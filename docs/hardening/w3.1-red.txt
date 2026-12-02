@@ -1,0 +1,102 @@
+# W3.1 Hardening — Evidencia de ROJO (corridas contra 12b8df9)
+# Fecha: 2026-12-02
+# Commit base: 12b8df9
+
+================================================================================
+H5: Tests que no corren — test_create_vm_enqueues_job salteado
+================================================================================
+enqueue() crea un job en estado 'queued'. ... ok
+test_enqueue_duplicate_fails (__main__.TestJobQueueModule.test_enqueue_duplicate_fails)
+enqueue() con recurso activo falla (índice único). ... ok
+test_expired_lease_takeover (__main__.TestJobQueueModule.test_expired_lease_takeover)
+Un lease vencido es tomado por otro owner. ... ok
+test_expired_owner_cannot_finish (__main__.TestJobQueueModule.test_expired_owner_cannot_finish)
+Owner que perdió el lease no puede finish(). ... ok
+test_expired_owner_cannot_renew (__main__.TestJobQueueModule.test_expired_owner_cannot_renew)
+Owner que perdió el lease no puede renew(). ... ok
+test_finish_done (__main__.TestJobQueueModule.test_finish_done)
+finish() con state='done' marca el job correctamente. ... ok
+test_finish_failed (__main__.TestJobQueueModule.test_finish_failed)
+finish() con state='failed' guarda el error. ... ok
+test_max_attempts_marks_failed (__main__.TestJobQueueModule.test_max_attempts_marks_failed)
+MAX_ATTEMPTS agotado → job pasa a 'failed'. ... ok
+test_two_owners_compete_one_wins (__main__.TestJobQueueModule.test_two_owners_compete_one_wins)
+Dos owners compiten por claim: uno gana, el otro recibe None. ... ok
+test_max_attempts_triggers_rollback (__main__.TestMaxAttemptsRollback.test_max_attempts_triggers_rollback)
+Job que excede MAX_ATTEMPTS debe marcar el recurso como failed. ... ok
+test_orphan_older_than_15min_marked_failed (__main__.TestOrphanReconcile.test_orphan_older_than_15min_marked_failed)
+Fila provisioning sin job > 15 min → failed + rollback. ... ok
+test_orphan_with_backend_down_not_changed (__main__.TestOrphanReconcile.test_orphan_with_backend_down_not_changed)
+Huérfano con backend caído: no cambia nada. ... ok
+test_provisioning_with_active_job_not_touched (__main__.TestOrphanReconcile.test_provisioning_with_active_job_not_touched)
+Fila provisioning con job vivo: no se toca. ... ok
+
+----------------------------------------------------------------------
+Ran 18 tests in 0.918s
+
+OK
+
+PROBLEMA: 20 tests definidos (grep "def test_" | wc -l), pero solo 18 corrieron.
+unittest.main() en linea 858 termina la ejecución ANTES de TestCreateVMUsesJobQueue
+(linea 862) y TestWorkerProcessesJobs (linea 983).
+
+Tests NO ejecutados:
+- TestCreateVMUsesJobQueue.test_create_vm_enqueues_job (linea 921)
+- TestWorkerProcessesJobs.test_worker_claims_and_processes_job (linea 1032)
+
+
+================================================================================
+H2: exists_map sin strict=True — el backend caído devuelve {} en vez de error
+================================================================================
+En el código original (12b8df9), _provision_vm_from_job usa:
+  existing = await drv.exists_map()  # sin strict=True
+
+Si el backend falla, exists_map devuelve {} y la VM existente NO se detecta.
+Luego intenta crear sobre un vmid que ya existe.
+
+Además, ensure_gone tenía:
+  except Exception:
+      pass
+
+Esto silenciaba errores y la VM zombie seguía viva.
+
+FIX: strict=True + no silenciar errores de ensure_gone.
+
+
+================================================================================
+H1: El zombie sigue escribiendo (12b8df9)
+================================================================================
+En el código original:
+1. _renew_lease_loop pierde el lease -> raise CancelledError
+2. PERO _provision_vm_from_job sigue corriendo como await directo
+3. El worker hace renew_task.cancel() en el finally DESPUÉS de que provision termine
+4. Si A pierde el lease mientras _provision_vm_bg está corriendo, B toma el job,
+   pero A sigue y escribe lifecycle.transition(provision_ok) sin verificar
+
+FIX:
+1. _provision_vm_from_job corre como su propia task
+2. _renew_lease_loop recibe la provision_task y la cancela al perder el lease
+3. jobqueue.fence() verifica el lease antes de escribir
+4. _provision_vm_bg recibe can_commit callback para fence
+
+
+================================================================================
+H3: Decisión de retry y coherencia recurso/job
+================================================================================
+Decisión: mantener fail inmediato (sin retry con backoff).
+
+Justificación:
+- El provisioning es complejo y stateful (crea VM en PVE, configura red, etc.)
+- Un error transitorio del driver ya se maneja con reintentos internos (polls)
+- Si falla, es probable que haya un problema real que no se resuelve solo
+- El MAX_ATTEMPTS protege contra crashes del worker, no contra errores de driver
+- Retry con backoff complicaría el estado: ¿la VM quedó a medio crear?
+
+Coherencia verificada:
+- _provision_vm_bg falla → resource='failed' (en su except)
+- Worker recibe excepción → job='failed' (en su except)
+- MAX_ATTEMPTS excedido → _handle_failed_job → resource='failed', job ya es 'failed'
+
+Off-by-one: NO hay off-by-one. Con MAX_ATTEMPTS=3, hay exactamente 3 ejecuciones
+reales (attempts 1,2,3). La 4ta claim devuelve state='failed' sin ejecutar.
+

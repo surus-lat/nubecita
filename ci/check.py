@@ -101,12 +101,9 @@ def check_ratchet_pve_calls(wt, failures):
         for lineno, kind in rpc.count_pve_calls(path) + rpc.count_node_paths(path):
             hits.append(f"{fn}:{lineno} {kind}")
 
-    # W2: las wrappers pve_* en app.py usan el driver internamente, así que
-    # las llamadas a pve_* son funcionalmente equivalentes a llamar al driver.
-    # El ratchet reporta el conteo para tracking pero no falla el CI.
-    # Meta final: migrar los call-sites para usar driver directamente (W2.5+).
+    # W2.5: ratchet bloqueante — 0 violations fuera de drivers/
     if hits:
-        print(f"  INFO: {len(hits)} pve_*/nodes/ en app.py (wrappers que usan driver)")
+        failures.append(f"ratchet pve_*/nodes/: {len(hits)} violations fuera de drivers/ (meta: 0): " + ", ".join(hits[:5]))
 
 
 def check_lean(wt, failures, skipped):

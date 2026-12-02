@@ -1,14 +1,16 @@
 # website/ — landing de nubecita
 
-Sitio estático servido por Cloudflare Pages (proyecto `nubecita-web`, dominio https://nubecita.lat;
-https://nubecita-web.pages.dev). Independiente del backend: no lo sirve `app.py`.
+Un solo sitio con la consola: `app.py` sirve la landing en `/` y la consola SPA (`web/`)
+en `/consola`. Se deploya con el mismo hook post-receive que el backend (sin deploy aparte).
 
-- `public/` es lo que se publica tal cual (sin build).
+- `public/` se sirve tal cual (sin build), con allowlist en `app.py` (`LANDING_FILES`):
+  `/`, `/support.js`, `/assets/favicon.svg`, `/assets/og.png`. Un archivo nuevo en
+  `public/` hay que sumarlo a esa allowlist.
 - `public/index.html` — landing (formato x-dc); `public/support.js` — runtime x-dc
   (React/Babel por CDN). No editar `support.js`.
-- Deploy: `.github/workflows/website-deploy.yml` corre al mergear a `main` cambios en
-  `website/**`. Cambios al backend no disparan este workflow.
-- Para actualizar la landing: reemplazar `public/index.html` en una rama + PR.
+- "Ingresar" lleva a `/consola`; el login de la consola tiene "Conocé nubecita" → `/`.
+- Si `website/public/index.html` no está deployado, `/` cae a la consola (nada se rompe).
+- Test: `test_site.py` (corre en `ci/check.py`).
 
 ## Identidad (Minka 3b · Vivid Textile Band)
 

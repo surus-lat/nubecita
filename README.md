@@ -81,7 +81,8 @@ worker cloud-inject (en el host) ◄── HTTP local ──┘
 
 ```
 app.py                    backend FastAPI (API, billing, aprovisionamiento, Cloudflare)
-web/index.html            SPA (vistas cliente y admin)
+web/index.html            SPA de la consola (vistas cliente y admin), servida en /consola
+website/public/           landing pública, servida en / (ver website/README.md)
 web/app-admin.js          bundle admin (carga diferida)
 web-react/                isla React del wizard (build con Vite)
 worker/inject_worker.py   worker HTTP en el host (claves SSH, límites de tmpfs)

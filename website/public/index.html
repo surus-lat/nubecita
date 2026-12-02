@@ -62,7 +62,7 @@
 <sc-if value="{{ notNarrow }}" hint-placeholder-val="{{ true }}"><div style="display:flex;justify-content:center;flex:1 1 auto;min-width:0"><a href="https://surus.lat" target="_blank" rel="noopener noreferrer" style="font:400 13px 'IBM Plex Mono',monospace;white-space:nowrap;color:rgba(36,26,58,.55);padding:6px 10px" style-hover="color:#241a3a">by SURUS</a></div></sc-if>
 <div style="display:flex;align-items:center;gap:8px;flex:none">
 <sc-if value="{{ notNarrow }}" hint-placeholder-val="{{ true }}"><a href="https://github.com/surus-lat/nubecita" target="_blank" rel="noopener noreferrer" aria-label="Nubecita en GitHub" style="display:flex;align-items:center;opacity:.75;margin-right:6px" style-hover="opacity:1"><svg viewBox="0 0 16 16" width="20" height="20" aria-hidden="true" style="display:block;fill:#241a3a"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.88.51-1.08-1.78-.2-2.91-.88-2.91-2.77 0-.54.19-1.05.51-1.45-.05-.12-.22-.63.05-1.31 0 0 .61-.19 2 .75a4.9 4.9 0 0 1 2.66 0c1.39-.95 2-.75 2-.75.27.68.1 1.19.05 1.31.32.4.51.9.51 1.45 0 1.9-1.13 2.57-2.92 2.77.29.26.55.75.55 1.52 0 1.09-.01 1.97-.01 2.24 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"></path></svg></a></sc-if>
-<sc-if value="{{ notNarrow }}" hint-placeholder-val="{{ true }}"><a href="#sumar" style="border-radius:999px;background:rgba(36,26,58,.06);font-size:16px;padding:7px 16px;white-space:nowrap" style-hover="background:rgba(36,26,58,.12);color:#241a3a">Ingresar</a></sc-if>
+<sc-if value="{{ notNarrow }}" hint-placeholder-val="{{ true }}"><a href="/consola" style="border-radius:999px;background:rgba(36,26,58,.06);font-size:16px;padding:7px 16px;white-space:nowrap" style-hover="background:rgba(36,26,58,.12);color:#241a3a">Ingresar</a></sc-if>
 <a href="#sumar" style="border-radius:999px;background:#241a3a;color:#f6efe4;font-size:16px;padding:7px 16px;white-space:nowrap" style-hover="background:#a62868;color:#fbf8f3">{{ navCta }}</a>
 </div>
 </nav>
@@ -290,7 +290,7 @@ datos: nunca salen los tuyos</p></div>
 <input placeholder="Correo institucional" style="width:100%;border:1px solid #e0d6c6;background:#fff;border-radius:10px;box-shadow:inset 0 1px 2px rgba(36,26,58,.05);padding:13px 16px;font:400 15px 'IBM Plex Sans',sans-serif;color:#241a3a;outline:none">
 <input placeholder="Institución" style="width:100%;border:1px solid #e0d6c6;background:#fff;border-radius:10px;box-shadow:inset 0 1px 2px rgba(36,26,58,.05);padding:13px 16px;font:400 15px 'IBM Plex Sans',sans-serif;color:#241a3a;outline:none">
 <a href="#sumar" style="display:inline-flex;align-items:center;justify-content:center;border-radius:999px;background:#241a3a;color:#f6efe4;padding:13px 28px;font-size:16px;box-shadow:0 8px 20px -8px rgba(36,26,58,.45)" style-hover="background:#a62868;color:#fbf8f3">Sumar mi institución</a>
-<p style="margin:2px 0 0;font-size:13px;line-height:1.5;color:#7a6a5a">¿Ya tenés un nodo? <a href="#sumar" style="color:#241a3a;text-decoration:underline;text-underline-offset:3px">Ingresar a la consola</a></p>
+<p style="margin:2px 0 0;font-size:13px;line-height:1.5;color:#7a6a5a">¿Ya tenés un nodo? <a href="/consola" style="color:#241a3a;text-decoration:underline;text-underline-offset:3px">Ingresar a la consola</a></p>
 </div>
 </div>
 </section>
@@ -346,10 +346,6 @@ class Component extends DCLogic {
       };
       mk('plug', 'plug'); mk('use', 'slow'); mk('tune', 'rebuild', { intensity: 0.65 }); mk('give', 'hub'); mk('take', 'terrain', { intensity: 0.7 });
     }).catch(e => console.warn('hairline', e));
-    import('./solar-figs.js').then(F => {
-      if (this.dead) return;
-      const go = (k, fn, o) => { const el = this.r[k].current; if (el) this.figs.push(F[fn](el, Object.assign({ intensity: 0.6 }, o || {}))); };
-    }).catch(e => console.warn('solar', e));
     this.pillarGo(0);
   }
   pillarGo(i, manual) {

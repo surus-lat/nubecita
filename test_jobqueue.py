@@ -953,6 +953,7 @@ class TestCreateVMUsesJobQueue(unittest.TestCase):
                 gpu_model = ""
                 name = "test-vm"
                 image = "local:vztmpl/debian.tar.xz"
+                interruptible = False  # W6
 
             result = asyncio.run(app.create_vm(client, Body()))
 

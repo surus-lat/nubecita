@@ -198,13 +198,18 @@ def _gpu_rate(gpu_model: str = "") -> float:
 
 
 def vm_hourly_cost(cpu: int, ram_mb: int, disk_gb: int, gpu: int = 0,
-                   gpu_model: str = "") -> float:
+                   gpu_model: str = "", interruptible: bool = False) -> float:
     """Creditos/hora segun lo asignado (tasas en CREDIT_RATES). gpu_model
-    permite override por modelo: gpu:<modelo> (plan harvester 8.4)."""
-    return ((cpu or 0) * CREDIT_RATES["cpu"]
+    permite override por modelo: gpu:<modelo> (plan harvester 8.4).
+    W6: interruptible=True aplica descuento configurable (default 50%)."""
+    base = ((cpu or 0) * CREDIT_RATES["cpu"]
             + (ram_mb or 0) / 1024 * CREDIT_RATES["ram_gb"]
             + (disk_gb or 0) * CREDIT_RATES["disk_gb"]
             + (gpu or 0) * _gpu_rate(gpu_model))
+    if interruptible:
+        discount = CREDIT_RATES.get("interruptible_discount", 0.5)
+        return base * discount
+    return base
 
 def _gpu_units(r) -> int:
     """GPU facturable de una fila de resources: 1 si tiene gpu_mapping activo.
@@ -357,9 +362,12 @@ async def credit_billing_loop():
                         created = now - 1
                     last_ts = max(created, now - BILL_MAX_CATCHUP)
                 dt = min(max(now - last_ts, 0.0), BILL_MAX_CATCHUP)
+                # W6: leer interruptible de la fila (default 0 para filas viejas)
+                is_interruptible = bool(r["interruptible"]) if "interruptible" in r.keys() else False
                 cost = vm_hourly_cost(r["cpu"], r["ram_mb"], r["disk_gb"],
                                       _gpu_units(r),
-                                      r["gpu_model"] if "gpu_model" in r.keys() else "") * dt / 3600
+                                      r["gpu_model"] if "gpu_model" in r.keys() else "",
+                                      interruptible=is_interruptible) * dt / 3600
                 if cost <= 0:
                     continue
                 username = r["client_id"]
@@ -589,6 +597,9 @@ def _init_db():
         conn.execute("ALTER TABLE resources ADD COLUMN status_reason TEXT")
     if "gone_sweep_count" not in cols:
         conn.execute("ALTER TABLE resources ADD COLUMN gone_sweep_count INTEGER DEFAULT 0")
+    # W6: columna interruptible (default 0 = False)
+    if "interruptible" not in cols:
+        conn.execute("ALTER TABLE resources ADD COLUMN interruptible INTEGER NOT NULL DEFAULT 0")
     conn.commit()
     conn.close()
 
@@ -888,6 +899,18 @@ def _migrate_agent_tables():
         free_capacity_json TEXT NOT NULL DEFAULT '{}',
         ssh_reach_json TEXT NOT NULL DEFAULT '{}'
     )""")
+
+    # W6: columnas para owner_active (migración idempotente)
+    inv_cols = [r[1] for r in conn.execute("PRAGMA table_info(agent_inventory)").fetchall()]
+    if "owner_active" not in inv_cols:
+        conn.execute("ALTER TABLE agent_inventory ADD COLUMN owner_active INTEGER NOT NULL DEFAULT 0")
+    if "owner_reason" not in inv_cols:
+        conn.execute("ALTER TABLE agent_inventory ADD COLUMN owner_reason TEXT NOT NULL DEFAULT ''")
+    if "owner_active_since" not in inv_cols:
+        conn.execute("ALTER TABLE agent_inventory ADD COLUMN owner_active_since TEXT")
+    # W6.1: contador de heartbeats inactivos consecutivos para antiflapping
+    if "inactive_heartbeat_count" not in inv_cols:
+        conn.execute("ALTER TABLE agent_inventory ADD COLUMN inactive_heartbeat_count INTEGER NOT NULL DEFAULT 0")
 
     conn.commit()
     conn.close()
@@ -1913,6 +1936,7 @@ class VMCreate(BaseModel):
     image: str = TEMPLATE
     gpu: bool = False          # VM con GPU passthrough (QEMU). LXC no lo soporta.
     gpu_model: str = ""        # Modelo de GPU pedido (ej. "RTX A5000"). Vacio = cualquiera de las libres.
+    interruptible: bool = False  # W6: VM interrumpible (más barata, puede ser pausada por el dueño del nodo)
 
 
 class ServiceCreate(BaseModel):
@@ -2723,6 +2747,8 @@ class NodePatch(BaseModel):
     net_bridge: Optional[str] = None
     net_gw: Optional[str] = None
     net_prefix: Optional[str] = None
+    # W6: labels para el scheduler (class=dedicated|shared, origin=local|federated)
+    labels: Optional[dict] = None
 
 
 @app.put("/admin/nodes/{node_id}", dependencies=[Depends(admin_auth)])
@@ -2731,6 +2757,7 @@ def admin_update_node(node_id: str, body: NodePatch):
 
     F1: status='drain' hace que el nodo no reciba VMs nuevas, pero sigue
     operando las existentes.
+    W6: labels.class=shared marca el nodo como compartido.
     """
     if not _node_row(node_id):
         raise HTTPException(404, "nodo inexistente")
@@ -2742,10 +2769,20 @@ def admin_update_node(node_id: str, body: NodePatch):
         v = getattr(body, f, None)
         if v is not None:
             sets.append(f"{f}=?"); vals.append(v)
+    # W6: labels se serializa a JSON
+    if body.labels is not None:
+        sets.append("labels_json=?")
+        vals.append(json.dumps(body.labels))
     if sets:
         with db() as c:
             c.execute(f"UPDATE nodes SET {', '.join(sets)} WHERE id=?", (*vals, node_id))
     return _node_row(node_id)
+
+
+@app.patch("/admin/nodes/{node_id}", dependencies=[Depends(admin_auth)])
+def admin_patch_node(node_id: str, body: NodePatch):
+    """PATCH alias de PUT para actualizar nodos (W6)."""
+    return admin_update_node(node_id, body)
 
 
 @app.post("/admin/nodes/{node_id}/probe", dependencies=[Depends(admin_auth)])
@@ -3001,25 +3038,143 @@ def _sanitize_ssh_reach(raw: dict, my_vmids: set) -> dict:
     return out
 
 
+# ═══════════════════════════════════════════════════════════════════════════
+# W6: Dueño-primero (preempción)
+# ═══════════════════════════════════════════════════════════════════════════
+
+# Número de heartbeats consecutivos con owner_active=False antes de resume
+OWNER_INACTIVE_THRESHOLD = int(os.environ.get("OWNER_INACTIVE_THRESHOLD", "3"))
+
+
+async def _process_owner_active(node_id: str, log) -> None:
+    """W6: Cuando el dueño está activo, suspende las VMs interrumpibles running.
+
+    Solo para nodos class=shared. Las VMs NO interrumpibles nunca se tocan.
+    La regla W1: primero el efecto físico (suspend), después el ledger (paused).
+    """
+    # Verificar que el nodo es shared
+    with db() as c:
+        node = c.execute("SELECT labels_json FROM nodes WHERE id=?", (node_id,)).fetchone()
+    if not node:
+        return
+    labels = json.loads(node["labels_json"] or "{}")
+    if labels.get("class") != "shared":
+        return  # Solo para nodos shared
+
+    # Buscar VMs interrumpibles running en este nodo
+    with db() as c:
+        vms = c.execute(
+            """SELECT ref_id, client_id FROM resources
+               WHERE node_id=? AND kind='vm' AND status='running' AND interruptible=1""",
+            (node_id,)
+        ).fetchall()
+
+    if not vms:
+        return
+
+    log.info(f"nodo {node_id} owner_active: suspendiendo {len(vms)} VMs interrumpibles")
+
+    # Encolar comandos suspend para cada VM (con dedup)
+    for vm in vms:
+        vmid = int(vm["ref_id"])
+        client_id = vm["client_id"]
+        try:
+            # W6.1: Dedup - no encolar si ya hay un suspend pending/leased para este vmid
+            with db() as c:
+                existing = c.execute(
+                    """SELECT 1 FROM agent_commands
+                       WHERE node_id=? AND op='suspend' AND state IN ('pending', 'leased')
+                       AND CAST(json_extract(args_json, '$.vmid') AS INTEGER)=?""",
+                    (node_id, vmid)
+                ).fetchone()
+                if existing:
+                    continue  # Ya hay un suspend activo
+                c.execute(
+                    """INSERT INTO agent_commands (node_id, op, args_json, state, created_at)
+                       VALUES (?, 'suspend', ?, 'pending', datetime('now'))""",
+                    (node_id, json.dumps({"vmid": vmid}))
+                )
+            log.info(f"encolado suspend para VM {vmid} (nodo {node_id})")
+        except Exception as e:
+            log.error(f"error encolando suspend para VM {vmid}: {e}")
+
+
+async def _process_owner_inactive(node_id: str, log) -> None:
+    """W6: Cuando el dueño deja de estar activo, resume las VMs pausadas.
+
+    Se espera N heartbeats con owner_active=False para evitar flapping.
+    La regla W1: primero el efecto físico (resume), después el ledger (running).
+    """
+    # Verificar que el nodo es shared
+    with db() as c:
+        node = c.execute("SELECT labels_json FROM nodes WHERE id=?", (node_id,)).fetchone()
+    if not node:
+        return
+    labels = json.loads(node["labels_json"] or "{}")
+    if labels.get("class") != "shared":
+        return
+
+    # Buscar VMs interrumpibles pausadas en este nodo
+    with db() as c:
+        vms = c.execute(
+            """SELECT ref_id, client_id FROM resources
+               WHERE node_id=? AND kind='vm' AND status='paused' AND interruptible=1""",
+            (node_id,)
+        ).fetchall()
+
+    if not vms:
+        return
+
+    log.info(f"nodo {node_id} owner_inactive: resumiendo {len(vms)} VMs pausadas")
+
+    # Encolar comandos resume para cada VM (con dedup)
+    for vm in vms:
+        vmid = int(vm["ref_id"])
+        client_id = vm["client_id"]
+        try:
+            # W6.1: Dedup - no encolar si ya hay un resume pending/leased para este vmid
+            with db() as c:
+                existing = c.execute(
+                    """SELECT 1 FROM agent_commands
+                       WHERE node_id=? AND op='resume' AND state IN ('pending', 'leased')
+                       AND CAST(json_extract(args_json, '$.vmid') AS INTEGER)=?""",
+                    (node_id, vmid)
+                ).fetchone()
+                if existing:
+                    continue  # Ya hay un resume activo
+                c.execute(
+                    """INSERT INTO agent_commands (node_id, op, args_json, state, created_at)
+                       VALUES (?, 'resume', ?, 'pending', datetime('now'))""",
+                    (node_id, json.dumps({"vmid": vmid}))
+                )
+            log.info(f"encolado resume para VM {vmid} (nodo {node_id})")
+        except Exception as e:
+            log.error(f"error encolando resume para VM {vmid}: {e}")
+
+
 class AgentHeartbeatBody(BaseModel):
     # Capacidad libre actual
     cpu_free: int = 0
     ram_free_mb: int = 0
     disk_free_gb: int = 0
     gpus: list = []
-    # Inventario de VMs observado: {vmid: "running"|"stopped"|"absent"}
+    # Inventario de VMs observado: {vmid: "running"|"stopped"|"absent"|"paused"}
     vm_states: dict = {}
     # SSH reach info (W5): {"mode": "direct", "host": ip, "port": p}
     ssh_reach: dict = {}
+    # W6: Dueño-primero
+    owner_active: bool = False    # True si el dueño de la máquina la está usando
+    owner_reason: str = ""        # "idle_off" | "schedule" | "manual"
 
 
 @app.post("/agent/heartbeat")
-def agent_heartbeat(body: AgentHeartbeatBody, agent: dict = Depends(_agent_auth)):
+async def agent_heartbeat(body: AgentHeartbeatBody, agent: dict = Depends(_agent_auth)):
     """Heartbeat del agente: actualiza last_seen e inventario.
 
     - El inventario observado se guarda en agent_inventory.
     - El heartbeat NUNCA escribe resources.status directamente.
     - Un vmid reportado que no es del nodo se ignora y se loggea.
+    - W6: Si owner_active=True y el nodo es shared, encola suspend para VMs interrumpibles.
     """
     node_id = agent["node_id"]
     import logging
@@ -3040,13 +3195,40 @@ def agent_heartbeat(body: AgentHeartbeatBody, agent: dict = Depends(_agent_auth)
         else:
             log.warning(f"agente {node_id} reportó vmid {vmid_str} que no le pertenece; ignorado")
 
+    # W6: Leer estado anterior de owner_active para detectar transición
+    with db() as c:
+        prev_row = c.execute(
+            "SELECT owner_active, owner_active_since, inactive_heartbeat_count FROM agent_inventory WHERE node_id=?",
+            (node_id,)
+        ).fetchone()
+        prev_owner_active = bool(prev_row["owner_active"]) if prev_row else False
+        prev_owner_since = prev_row["owner_active_since"] if prev_row else None
+        prev_inactive_count = int(prev_row["inactive_heartbeat_count"]) if prev_row else 0
+
+    # Calcular owner_active_since y inactive_heartbeat_count
+    owner_active_since = None
+    inactive_count = 0  # Reset on any active heartbeat
+    if body.owner_active:
+        if prev_owner_active and prev_owner_since:
+            owner_active_since = prev_owner_since  # mantener el timestamp original
+        else:
+            owner_active_since = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
+        inactive_count = 0  # Reset counter on active
+    else:
+        # Owner inactive: increment counter
+        inactive_count = prev_inactive_count + 1
+
     with db() as c:
         c.execute(
             """UPDATE agent_inventory SET
                last_seen=datetime('now'),
                inventory_json=?,
                free_capacity_json=?,
-               ssh_reach_json=?
+               ssh_reach_json=?,
+               owner_active=?,
+               owner_reason=?,
+               owner_active_since=?,
+               inactive_heartbeat_count=?
                WHERE node_id=?""",
             (json.dumps(valid_states),
              json.dumps({
@@ -3056,11 +3238,23 @@ def agent_heartbeat(body: AgentHeartbeatBody, agent: dict = Depends(_agent_auth)
                  "gpus": body.gpus
              }),
              json.dumps(_sanitize_ssh_reach(body.ssh_reach, set(my_vmids))),
+             1 if body.owner_active else 0,
+             body.owner_reason or "",
+             owner_active_since,
+             inactive_count,
              node_id)
         )
 
         # Actualizar last_seen del nodo también
         c.execute("UPDATE nodes SET last_seen=datetime('now') WHERE id=?", (node_id,))
+
+    # W6: Si owner_active=True y el nodo es shared, procesar preempción
+    # Esto encola comandos suspend para VMs interrumpibles running
+    if body.owner_active:
+        await _process_owner_active(node_id, log)
+    elif not body.owner_active and inactive_count >= OWNER_INACTIVE_THRESHOLD:
+        # W6.1: Solo procesar resume después de N heartbeats inactivos consecutivos
+        await _process_owner_inactive(node_id, log)
 
     return {"ok": True}
 
@@ -3072,11 +3266,14 @@ async def agent_poll(agent: dict = Depends(_agent_auth)):
     - Devuelve comandos 'pending' o 'leased' con lease vencido.
     - El reparto es con lease y CAS.
     - Timeout configurable (default 25s).
+    - Timeout=0 hace UNA verificación inmediata (no bloquea).
     """
     node_id = agent["node_id"]
     deadline = time.time() + AGENT_POLL_TIMEOUT
+    first_iteration = True
 
-    while time.time() < deadline:
+    while first_iteration or time.time() < deadline:
+        first_iteration = False
         with db() as c:
             # CAS: tomar un comando pending o con lease vencido
             now = time.time()
@@ -3117,19 +3314,22 @@ class AgentAckBody(BaseModel):
 
 
 @app.post("/agent/ack")
-def agent_ack(body: AgentAckBody, agent: dict = Depends(_agent_auth)):
+async def agent_ack(body: AgentAckBody, agent: dict = Depends(_agent_auth)):
     """Ack de un comando completado.
 
     - Idempotente: un ack repetido no cambia nada.
     - Un ack de un comando de OTRO nodo da 403.
     - Un ack de un comando vencido o reasignado se rechaza (fencing).
+    - W6: Para suspend/resume, actualiza el ledger via lifecycle.
     """
     node_id = agent["node_id"]
+    import logging
+    log = logging.getLogger("agent")
 
     with db() as c:
         # Verificar que el comando pertenece a este nodo
         row = c.execute(
-            "SELECT node_id, state, lease_until FROM agent_commands WHERE id=?",
+            "SELECT node_id, state, lease_until, op, args_json FROM agent_commands WHERE id=?",
             (body.command_id,)
         ).fetchone()
 
@@ -3162,7 +3362,87 @@ def agent_ack(body: AgentAckBody, agent: dict = Depends(_agent_auth)):
             (new_state, json.dumps(body.result), body.command_id)
         )
 
+    # W6: Si el comando fue suspend/resume y el ack es OK, actualizar el ledger
+    # Regla W1: primero el efecto físico (ya ocurrió), después el ledger
+    if body.ok:
+        op = row["op"]
+        args = json.loads(row["args_json"] or "{}")
+        vmid = args.get("vmid")
+        if vmid and op in ("suspend", "resume"):
+            await _handle_suspend_resume_ack(node_id, op, vmid, log)
+
     return {"ok": True}
+
+
+async def _handle_suspend_resume_ack(node_id: str, op: str, vmid: int, log) -> None:
+    """W6: Actualiza el ledger después de un ack exitoso de suspend/resume.
+
+    Regla W1: nunca marcamos paused sin ack ok (el efecto físico ya ocurrió).
+    """
+    with db() as c:
+        # Buscar la VM y verificar que es interrumpible
+        vm = c.execute(
+            """SELECT client_id, status, interruptible FROM resources
+               WHERE kind='vm' AND ref_id=? AND node_id=?""",
+            (str(vmid), node_id)
+        ).fetchone()
+
+        if not vm:
+            log.warning(f"ack {op} vmid={vmid}: VM no encontrada en ledger")
+            return
+
+        # Defensa en profundidad: nunca suspend de una VM NO interrumpible
+        if not vm["interruptible"]:
+            log.error(f"ack {op} vmid={vmid}: VM NO es interrumpible, ignorando")
+            return
+
+        client_id = vm["client_id"]
+
+        if op == "suspend":
+            # Transición running -> paused
+            ok = lifecycle.transition(
+                c, client_id=client_id, kind="vm", ref_id=str(vmid),
+                event="suspend", expected="running"
+            )
+            if ok:
+                log.info(f"VM {vmid} -> paused (owner_active)")
+                # Enviar evento WS al dueño
+                asyncio.create_task(_resource_event_broadcast("vm", str(vmid), "paused", client_id))
+                asyncio.create_task(_send_ws_event(client_id, "vm_paused", vmid))
+            else:
+                log.warning(f"ack suspend vmid={vmid}: transición no aplicó (estado actual: {vm['status']})")
+
+        elif op == "resume":
+            # Transición paused -> running
+            ok = lifecycle.transition(
+                c, client_id=client_id, kind="vm", ref_id=str(vmid),
+                event="resume", expected="paused"
+            )
+            if ok:
+                log.info(f"VM {vmid} -> running (owner_inactive)")
+                # Enviar evento WS al dueño
+                asyncio.create_task(_resource_event_broadcast("vm", str(vmid), "running", client_id))
+                asyncio.create_task(_send_ws_event(client_id, "vm_resumed", vmid))
+            else:
+                log.warning(f"ack resume vmid={vmid}: transición no aplicó (estado actual: {vm['status']})")
+
+
+async def _send_ws_event(client_id: str, event_type: str, vmid: int) -> None:
+    """W6: Envía un evento WS específico al dueño de la VM (vm_paused/vm_resumed)."""
+    if not _ws_clients:
+        return
+    ev = {"type": event_type, "vmid": vmid, "at": time.time()}
+    msg = json.dumps(ev)
+    for ws in list(_ws_clients):
+        try:
+            sub = _ws_subs.get(ws)
+            if sub is None:
+                continue
+            # Solo enviar al dueño de la VM (no a admins)
+            if sub.get("username") == client_id:
+                await ws.send_text(msg)
+        except Exception:
+            _ws_clients.discard(ws)
 
 
 # W5: Registrar AgentDriver en _PROVIDER_KINDS para que el scheduler lo considere
@@ -3897,8 +4177,10 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
         raise HTTPException(402, f"créditos insuficientes para crear una VM que cuesta "
                                   f"~{est:.2f} cr/h (saldo {_user_credits(client['id']):.2f}). Pedí un top-up al admin.")
     # El scheduler elige el mejor nodo (el usuario solo pide recursos).
+    # W6: interruptible permite ir a nodos class=shared
     node = await _pick_node(body.cpu, body.ram_gb * 1024, body.disk_gb,
-                            need_gpu=is_gpu, gpu_model=body.gpu_model or "")
+                            need_gpu=is_gpu, gpu_model=body.gpu_model or "",
+                            interruptible=body.interruptible)
     vmid = host_id = name = ip = None
 
     # GPU: reservar AHORA (síncrono) para que el 409 se vea de inmediato.
@@ -3972,12 +4254,14 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
                     c.execute("ROLLBACK")
                 else:
                     # A-4: INSERT atómico (también verifica vmid único)
+                    # W6: incluye columna interruptible
                     cur = c.execute(
-                        "INSERT INTO resources (client_id, kind, ref_id, name, cpu, ram_mb, disk_gb, status, host_id, gpu_mapping, gpu_model, node_id) "
-                        "SELECT ?,?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS ("
+                        "INSERT INTO resources (client_id, kind, ref_id, name, cpu, ram_mb, disk_gb, status, host_id, gpu_mapping, gpu_model, node_id, interruptible) "
+                        "SELECT ?,?,?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS ("
                         "  SELECT 1 FROM resources WHERE kind='vm' AND ref_id=? AND status NOT IN ('deleted','failed'))",
                         (client["id"], "vm", str(vmid), name, body.cpu, body.ram_gb*1024, body.disk_gb,
-                         "provisioning", host_id, mapping_id, gpu_model, node["id"], str(vmid)))
+                         "provisioning", host_id, mapping_id, gpu_model, node["id"],
+                         1 if body.interruptible else 0, str(vmid)))
                     if cur.rowcount:
                         # FIX red team 30/11: al reciclar un vmid quedaba la fila vieja de
                         # credit_billing (last_billed_at atrasado) y la primera factura del

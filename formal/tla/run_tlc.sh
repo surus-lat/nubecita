@@ -202,6 +202,64 @@ else
     echo "AgentCommands.tla not found, skipping W5 TLA+ checks"
 fi
 
+# 6. W6: Preemption.cfg (Fixed) - should PASS
+echo ""
+echo "############################################"
+echo "# 6. Preemption.cfg (Fixed) - should PASS"
+echo "############################################"
+run_tlc_preemption() {
+    local cfg="$1"
+    local expect_violation="${2:-}"
+
+    echo ""
+    echo "=== Running TLC: Preemption.tla with $cfg ==="
+
+    local output
+    local rc=0
+    output=$(timeout 120 java -cp "$TLA2TOOLS" tlc2.TLC \
+        -noGenerateSpecTE \
+        -metadir "$METADIR" \
+        -coverage 1 \
+        -config "$cfg" \
+        "Preemption.tla" 2>&1) || rc=$?
+
+    echo "$output" | tail -30
+
+    if [ -n "$expect_violation" ]; then
+        if echo "$output" | grep -q "Invariant $expect_violation is violated"; then
+            echo ""
+            echo "✓ PASS: Invariant $expect_violation was violated as expected"
+            return 0
+        else
+            echo ""
+            echo "✗ FAIL: Expected violation of $expect_violation but didn't find it"
+            return 1
+        fi
+    else
+        if echo "$output" | grep -q "Error:"; then
+            echo ""
+            echo "✗ FAIL: Unexpected error"
+            return 1
+        fi
+        echo ""
+        echo "✓ PASS: No invariant violations"
+        return 0
+    fi
+}
+
+if [ -f "Preemption.tla" ]; then
+    run_tlc_preemption "Preemption.cfg" "" || exit 1
+
+    # 7. W6: Preemption_Buggy.cfg - should FAIL with PausedImpliesSuspendAcked
+    echo ""
+    echo "############################################"
+    echo "# 7. Preemption_Buggy.cfg - should FAIL with PausedImpliesSuspendAcked"
+    echo "############################################"
+    run_tlc_preemption "Preemption_Buggy.cfg" "PausedImpliesSuspendAcked" || exit 1
+else
+    echo "Preemption.tla not found, skipping W6 TLA+ checks"
+fi
+
 echo ""
 echo "============================================"
 echo "All TLC checks passed!"

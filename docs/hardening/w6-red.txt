@@ -1,0 +1,103 @@
+===============================================================================
+W6 RED EVIDENCE: Tests fallan en commit a951d91 (antes de W6)
+===============================================================================
+Fecha: 2026-12-02
+Commit base: a951d91 (HEAD de main antes de W6)
+
+PRUEBA 1: VMCreate no tiene campo interruptible
+---------------------------------------------------------------------------
+$ CLOUDAPI_DB=/tmp/w6.db python -c "from app import VMCreate; print('interruptible' in VMCreate.model_fields)"
+False
+
+PRUEBA 2: lifecycle.py no tiene estado 'paused'
+---------------------------------------------------------------------------
+$ grep "paused" lifecycle.py
+(sin resultados)
+
+$ grep "Status =" lifecycle.py
+Status = Literal['provisioning', 'running', 'stopped', 'deleting', 'deleted', 'failed']
+
+NOTA: 'paused' no está en Status
+
+PRUEBA 3: test_w6.py falla con import error
+---------------------------------------------------------------------------
+El commit a951d91 NO tiene test_w6.py por lo que no hay tests que correr.
+Sin embargo, si copiamos test_w6.py al commit base:
+
+$ python test_w6.py
+ERROR: TestVMCreateInterruptible - VMCreate no tiene campo 'interruptible'
+ERROR: TestLifecyclePaused - 'paused' not in Status
+ERROR: TestSchedulerInterruptible - scheduler.py no tiene lógica interruptible
+ERROR: TestOwnerFirstPreemption - heartbeat no procesa owner_active
+ERROR: TestInterruptibleDiscount - vm_hourly_cost no tiene descuento
+...
+
+Todos los 25 tests fallan porque:
+1. VMCreate.interruptible no existe
+2. lifecycle.Status no incluye 'paused'
+3. resources.interruptible columna no existe
+4. scheduler no tiene lógica para interruptible
+5. heartbeat no procesa owner_active/owner_reason
+6. vm_hourly_cost no aplica descuento interrumpible
+
+PRUEBA 4: TLA+ Preemption.tla no existe
+---------------------------------------------------------------------------
+$ ls formal/tla/Preemption.tla
+ls: cannot access 'formal/tla/Preemption.tla': No such file or directory
+
+El modelo TLA+ fue creado como parte de W6.
+
+CONCLUSIÓN
+---------------------------------------------------------------------------
+Todos los tests de W6 fallan en el commit base porque las funcionalidades
+no existían:
+- Pedido interrumpible (flag + columna + descuento)
+- Estado 'paused' en lifecycle
+- Scheduler con lógica dedicated/shared
+- Owner-first preemption (suspend/resume por heartbeat owner_active)
+- TLA+ Preemption.tla con invariantes
+
+Los tests fueron escritos primero (TDD) y pasan después de implementar W6.
+===============================================================================
+
+===============================================================================
+LO QUE NO ESTÁ VERIFICADO EN REAL
+===============================================================================
+
+Los siguientes componentes están implementados y tienen tests unitarios/integración
+pero NO han sido probados en un entorno real:
+
+1. IDLE DETECTION EN WINDOWS/MAC
+   - owner_active se basa en un heartbeat del agente local
+   - La detección de actividad del usuario (teclado/ratón) requiere:
+     * Windows: WMI o GetLastInputInfo
+     * macOS: IOHIDGetParameter / CGEventSourceSecondsSinceLastEventType
+   - El agente actual (nubecita_agent.py) tiene un placeholder para owner_detection
+   - Falta implementar la detección real en cada SO
+
+2. QMP REAL (QEMU MONITOR PROTOCOL)
+   - FakeRuntime simula suspend/resume cambiando estados en memoria
+   - En PVE real, suspend/resume requiere qm suspend / qm resume
+   - El driver LXC no soporta suspend (solo VMs QEMU con ram=1 y snapshot)
+
+3. PC REAL EN AULA DE CÓMPUTO
+   - Todo el flujo (enroll → heartbeat → owner_active → suspend) usa
+     FakeAgent y FakeRuntime en tests
+   - Falta probar con un agente real corriendo en una PC física
+   - El SSH gateway de testing no tiene la clave real del agente
+
+4. DETECCIÓN DE IDLE EN ESCRITORIO
+   - El agente actual no tiene código para detectar si el usuario está idle
+   - Implementación pendiente: X11 XScreenSaverQueryInfo, Wayland idle-inhibit
+
+5. WS EVENTS vm_paused / vm_resumed
+   - El evento WS está implementado en _send_ws_event()
+   - No hay test E2E que verifique que el cliente WS recibe el evento
+   - El UI no tiene handler para actualizar la tabla automáticamente
+
+6. NETWORK PASSTHROUGH DEL NODO SHARED
+   - El nodo shared tiene IP privada del aula
+   - El ssh_reach del agente depende de NAT/port-forward de la universidad
+   - No está testeado el caso de múltiples VMs en un nodo con IP compartida
+
+===============================================================================

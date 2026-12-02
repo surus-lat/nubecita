@@ -4,6 +4,8 @@
 Uso:
     nubecita-agent enroll --server URL --token TOKEN
     nubecita-agent run [--server URL]
+    nubecita-agent pause-now     # W6.1: flag manual para indicar dueño activo
+    nubecita-agent resume-now    # W6.1: borrar el flag manual
 
 El agente se comunica SOLO hacia afuera (pull): hace heartbeat periódico,
 poll de comandos, y ack de resultados. No expone ningún puerto.
@@ -12,10 +14,12 @@ import argparse
 import hashlib
 import json
 import os
+import socket
+import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Optional, Protocol, Dict, Any
+from typing import Optional, Protocol, Dict, Any, Tuple
 
 # Config dir para credenciales
 CONFIG_DIR = Path(os.environ.get("NUBECITA_CONFIG_DIR", "~/.config/nubecita-agent")).expanduser()
@@ -104,6 +108,24 @@ class FakeRuntime:
         self._vms[vmid] = "stopped"
         return {"vmid": vmid, "status": "stopped"}
 
+    def suspend(self, vmid: int) -> dict:
+        """W6: Suspende (pausa) una VM running."""
+        if vmid not in self._vms:
+            return {"vmid": vmid, "error": "not found"}
+        if self._vms[vmid] != "running":
+            return {"vmid": vmid, "error": f"cannot suspend from {self._vms[vmid]}"}
+        self._vms[vmid] = "paused"
+        return {"vmid": vmid, "status": "paused"}
+
+    def resume(self, vmid: int) -> dict:
+        """W6: Reanuda una VM pausada."""
+        if vmid not in self._vms:
+            return {"vmid": vmid, "error": "not found"}
+        if self._vms[vmid] != "paused":
+            return {"vmid": vmid, "error": f"cannot resume from {self._vms[vmid]}"}
+        self._vms[vmid] = "running"
+        return {"vmid": vmid, "status": "running"}
+
     def delete(self, vmid: int) -> dict:
         if vmid in self._vms:
             del self._vms[vmid]
@@ -140,6 +162,7 @@ class QemuRuntime:
         ))
         self._vm_dir.mkdir(parents=True, exist_ok=True)
         self._pids: Dict[int, int] = {}  # vmid -> pid
+        self._paused: Dict[int, bool] = {}  # vmid -> paused state
 
     def _vm_path(self, vmid: int) -> Path:
         return self._vm_dir / f"vm-{vmid}"
@@ -153,6 +176,10 @@ class QemuRuntime:
     def _pid_file(self, vmid: int) -> Path:
         return self._vm_path(vmid) / "qemu.pid"
 
+    def _qmp_socket(self, vmid: int) -> Path:
+        """Path del socket QMP de una VM."""
+        return self._vm_path(vmid) / "qmp.sock"
+
     def _qemu_argv(self, vmid: int, spec: dict) -> list:
         """Genera el argv de qemu-system-x86_64."""
         cpu = spec.get("cpu", 1)
@@ -160,6 +187,7 @@ class QemuRuntime:
         disk_path = str(self._disk_path(vmid))
         cloudinit_path = str(self._cloudinit_path(vmid))
         pid_file = str(self._pid_file(vmid))
+        qmp_sock = str(self._qmp_socket(vmid))
 
         # SSH port forwarding: 2200 + vmid - 6100
         ssh_port = 2200 + (vmid - 6100)
@@ -177,6 +205,7 @@ class QemuRuntime:
             "-nographic",
             "-pidfile", pid_file,
             "-daemonize",
+            "-qmp", f"unix:{qmp_sock},server,nowait",
         ]
 
     def _create_overlay_disk(self, vmid: int, size_gb: int):
@@ -269,15 +298,75 @@ class QemuRuntime:
             shutil.rmtree(vm_path)
         return {"vmid": vmid, "status": "deleted"}
 
+    def _qmp(self, vmid: int, cmd: str) -> dict:
+        """Envía un comando QMP a una VM y devuelve la respuesta.
+
+        W6.1: Implementación del protocolo QMP sobre socket Unix.
+        """
+        qmp_sock = self._qmp_socket(vmid)
+        if not qmp_sock.exists():
+            return {"error": f"QMP socket not found: {qmp_sock}"}
+
+        try:
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.settimeout(5)
+            sock.connect(str(qmp_sock))
+
+            # QMP greeting: leer el banner inicial
+            greeting = sock.recv(4096)
+
+            # Negociar capacidades
+            sock.sendall(b'{"execute": "qmp_capabilities"}\n')
+            sock.recv(4096)
+
+            # Enviar el comando
+            if cmd == "stop":
+                sock.sendall(b'{"execute": "stop"}\n')
+            elif cmd == "cont":
+                sock.sendall(b'{"execute": "cont"}\n')
+            elif cmd == "query-status":
+                sock.sendall(b'{"execute": "query-status"}\n')
+            else:
+                return {"error": f"unknown QMP command: {cmd}"}
+
+            # Leer respuesta
+            resp = sock.recv(4096)
+            sock.close()
+            return json.loads(resp.decode())
+        except Exception as e:
+            return {"error": str(e)}
+
+    def suspend(self, vmid: int) -> dict:
+        """W6.1: Suspende (pausa) una VM running usando QMP."""
+        result = self._qmp(vmid, "stop")
+        if "error" not in result:
+            if not hasattr(self, "_paused"):
+                self._paused = {}
+            self._paused[vmid] = True
+        return result
+
+    def resume(self, vmid: int) -> dict:
+        """W6.1: Reanuda una VM pausada usando QMP."""
+        result = self._qmp(vmid, "cont")
+        if "error" not in result:
+            if not hasattr(self, "_paused"):
+                self._paused = {}
+            self._paused[vmid] = False
+        return result
+
     def status(self, vmid: int) -> str:
         """Estado de una VM."""
         pid = self._pids.get(vmid)
         if pid:
             try:
                 os.kill(pid, 0)  # Check if process exists
+                # W6.1: Check if paused via QMP or state cache
+                if self._paused.get(vmid):
+                    return "paused"
                 return "running"
             except ProcessLookupError:
                 del self._pids[vmid]
+                self._paused.pop(vmid, None)
                 return "stopped"
         vm_path = self._vm_path(vmid)
         if vm_path.exists():
@@ -332,6 +421,121 @@ class QemuRuntime:
 
 
 # ═══════════════════════════════════════════════════════════════════════════
+# W6.1: Owner Policy classes
+# ═══════════════════════════════════════════════════════════════════════════
+
+class OwnerPolicy(Protocol):
+    """Protocolo para detectar si el dueño de la máquina está activo."""
+    def state(self) -> Tuple[bool, str]:
+        """Devuelve (owner_active, reason).
+
+        owner_active: True si el dueño está usando la máquina
+        reason: "idle_off" | "schedule" | "manual" | descripción
+        """
+        ...
+
+
+class IdleOwnerPolicy:
+    """Policy por defecto: siempre devuelve inactivo."""
+    def state(self) -> Tuple[bool, str]:
+        return (False, "idle_off")
+
+
+class ManualFlag:
+    """Policy basada en un archivo flag: pause-now lo crea, resume-now lo borra.
+
+    El archivo flag vive en CONFIG_DIR/owner_active.flag.
+    """
+    def __init__(self, flag_path: Path = None):
+        self._flag = flag_path or (CONFIG_DIR / "owner_active.flag")
+
+    def state(self) -> Tuple[bool, str]:
+        return (self._flag.exists(), "manual")
+
+    def pause(self) -> None:
+        """Crea el flag (dueño activo)."""
+        self._flag.parent.mkdir(parents=True, exist_ok=True)
+        self._flag.write_text("1")
+
+    def resume(self) -> None:
+        """Borra el flag (dueño inactivo)."""
+        try:
+            self._flag.unlink()
+        except FileNotFoundError:
+            pass
+
+
+class Schedule:
+    """Policy basada en ventanas horarias configurables.
+
+    windows: lista de (hora_inicio, hora_fin) en formato 24h local.
+    Ej: [(9, 18), (20, 22)] = activo de 9-18h y 20-22h.
+    """
+    def __init__(self, windows: list = None):
+        self._windows = windows or []
+
+    def state(self) -> Tuple[bool, str]:
+        if not self._windows:
+            return (False, "schedule_empty")
+        import datetime
+        now = datetime.datetime.now()
+        hour = now.hour
+        for start, end in self._windows:
+            if start <= hour < end:
+                return (True, "schedule")
+        return (False, "schedule_off")
+
+
+class LinuxIdle:
+    """Policy que detecta actividad via loginctl o /proc.
+
+    Best-effort: si no puede medir, devuelve inactivo y loggea.
+    """
+    def __init__(self, idle_seconds: int = 300):
+        self._idle_seconds = idle_seconds
+
+    def state(self) -> Tuple[bool, str]:
+        try:
+            # Intentar con loginctl
+            result = subprocess.run(
+                ["loginctl", "list-sessions", "--no-legend"],
+                capture_output=True, text=True, timeout=5
+            )
+            if result.returncode == 0 and result.stdout.strip():
+                # Hay sesiones activas
+                return (True, "linux_session")
+        except Exception:
+            pass
+
+        try:
+            # Fallback: check /proc/loadavg
+            with open("/proc/loadavg") as f:
+                load = float(f.read().split()[0])
+            if load > 0.5:
+                return (True, "linux_load")
+        except Exception:
+            pass
+
+        return (False, "idle_off")
+
+
+class Combined:
+    """Combina múltiples policies: cualquiera activo => activo.
+
+    La reason es la del primero activo encontrado.
+    """
+    def __init__(self, policies: list):
+        self._policies = policies
+
+    def state(self) -> Tuple[bool, str]:
+        for p in self._policies:
+            active, reason = p.state()
+            if active:
+                return (True, reason)
+        return (False, "idle_off")
+
+
+# ═══════════════════════════════════════════════════════════════════════════
 # HTTP Client (stdlib only)
 # ═══════════════════════════════════════════════════════════════════════════
 
@@ -363,13 +567,15 @@ class Agent:
     """Agente nubecita que se comunica con el servidor."""
 
     def __init__(self, server: str, node_id: str, credential: str, runtime: Runtime,
-                 advertise_host: str = None):
+                 advertise_host: str = None, owner_policy=None):
         self.server = server.rstrip("/")
         self.node_id = node_id
         self.credential = credential
         self.runtime = runtime
         self._running = False
         self._advertise_host = advertise_host  # W5.1: IP de salida advertida
+        # W6.1: policy para detectar si el dueño está usando la máquina
+        self._owner_policy = owner_policy if owner_policy is not None else IdleOwnerPolicy()
 
     def _headers(self) -> dict:
         return {"Authorization": f"Bearer {self.credential}"}
@@ -424,13 +630,18 @@ class Agent:
         inv = self.runtime.inventory()
         cap = self.runtime.free_capacity()
 
+        # W6.1: consultar el owner_policy
+        owner_active, owner_reason = self._owner_policy.state()
+
         body = {
             "cpu_free": cap.get("cpu_free", 0),
             "ram_free_mb": cap.get("ram_free_mb", 0),
             "disk_free_gb": cap.get("disk_free_gb", 0),
             "gpus": cap.get("gpus", []),
             "vm_states": inv,
-            "ssh_reach": self._get_ssh_reach()
+            "ssh_reach": self._get_ssh_reach(),
+            "owner_active": owner_active,
+            "owner_reason": owner_reason,
         }
 
         return _http_request("POST", self._url("/agent/heartbeat"),
@@ -473,6 +684,16 @@ class Agent:
             elif op == "stop":
                 result = self.runtime.stop(args.get("vmid"))
                 return True, result
+            elif op == "suspend":
+                # W6: suspend (pausa) una VM running
+                result = self.runtime.suspend(args.get("vmid"))
+                ok = "error" not in result
+                return ok, result
+            elif op == "resume":
+                # W6: resume una VM pausada
+                result = self.runtime.resume(args.get("vmid"))
+                ok = "error" not in result
+                return ok, result
             elif op == "delete":
                 result = self.runtime.delete(args.get("vmid"))
                 return True, result
@@ -624,6 +845,20 @@ def cmd_run(args):
         agent.stop()
 
 
+def cmd_pause_now(args):
+    """W6.1: Marca que el dueño está usando la máquina."""
+    flag = ManualFlag()
+    flag.pause()
+    print("Owner flag activado — el agente reportará owner_active=True")
+
+
+def cmd_resume_now(args):
+    """W6.1: Marca que el dueño dejó de usar la máquina."""
+    flag = ManualFlag()
+    flag.resume()
+    print("Owner flag desactivado — el agente reportará owner_active=False")
+
+
 def main():
     parser = argparse.ArgumentParser(prog="nubecita-agent",
                                      description="Agente para nubecita")
@@ -641,12 +876,20 @@ def main():
     p_run.add_argument("--advertise-host", dest="advertise_host",
                        help="IP de salida a advertir para SSH (default: autodetectar)")
 
+    # W6.1: pause-now / resume-now
+    subparsers.add_parser("pause-now", help="Indicar que el dueño está usando la máquina")
+    subparsers.add_parser("resume-now", help="Indicar que el dueño dejó de usar la máquina")
+
     args = parser.parse_args()
 
     if args.command == "enroll":
         cmd_enroll(args)
     elif args.command == "run":
         cmd_run(args)
+    elif args.command == "pause-now":
+        cmd_pause_now(args)
+    elif args.command == "resume-now":
+        cmd_resume_now(args)
 
 
 if __name__ == "__main__":

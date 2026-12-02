@@ -23,7 +23,7 @@ from typing import Literal, get_args
 # Tipos y constantes
 # ─────────────────────────────────────────────────────────────────────────────
 
-Status = Literal['provisioning', 'running', 'stopped', 'deleting', 'deleted', 'failed']
+Status = Literal['provisioning', 'running', 'stopped', 'paused', 'deleting', 'deleted', 'failed']
 STATUSES: tuple[str, ...] = get_args(Status)
 
 Event = Literal[
@@ -32,7 +32,9 @@ Event = Literal[
     'start',             # stopped -> running
     'stop',              # running -> stopped
     'billing_stop',      # running -> stopped (saldo agotado)
-    'delete_request',    # running/stopped/provisioning -> deleting
+    'suspend',           # running -> paused (W6: dueño-primero)
+    'resume',            # paused -> running (W6: dueño-primero)
+    'delete_request',    # running/stopped/provisioning/paused -> deleting
     'delete_complete',   # deleting -> deleted
     'force_delete',      # any (not deleted) -> deleted
     'gone_from_backend', # running -> deleted (VM desapareció de PVE)
@@ -47,30 +49,36 @@ TRANSITIONS: dict[tuple[str, str], str] = {
     ('provision_ok', 'provisioning'): 'running',
     ('provision_fail', 'provisioning'): 'failed',
     ('delete_request', 'provisioning'): 'deleting',
-    
+
     # running
     ('stop', 'running'): 'stopped',
     ('billing_stop', 'running'): 'stopped',
+    ('suspend', 'running'): 'paused',      # W6: dueño-primero
     ('delete_request', 'running'): 'deleting',
     ('gone_from_backend', 'running'): 'deleted',
-    
+
     # stopped
     ('start', 'stopped'): 'running',
     ('delete_request', 'stopped'): 'deleting',
-    
+
+    # paused (W6: VM interrumpible pausada por el dueño)
+    ('resume', 'paused'): 'running',
+    ('delete_request', 'paused'): 'deleting',
+
     # deleting
     ('delete_complete', 'deleting'): 'deleted',
-    
+
     # failed (terminal, pero se puede forzar borrado)
     ('force_delete', 'failed'): 'deleted',
-    
+
     # deleted: re-apertura para cleanup fallido (caso real: bg task muere post-borrado)
     ('cleanup_failed', 'deleted'): 'deleting',
-    
+
     # force_delete: desde cualquier estado no-borrado
     ('force_delete', 'provisioning'): 'deleted',
     ('force_delete', 'running'): 'deleted',
     ('force_delete', 'stopped'): 'deleted',
+    ('force_delete', 'paused'): 'deleted',  # W6
     ('force_delete', 'deleting'): 'deleted',
 }
 
@@ -78,13 +86,16 @@ TRANSITIONS: dict[tuple[str, str], str] = {
 # Conjuntos con nombre — reemplazan las definiciones ad hoc del mapa A-11
 # ─────────────────────────────────────────────────────────────────────────────
 
-# Estados que cuentan para la cuota del cliente (semántica actual: running + provisioning)
-LIVE_FOR_QUOTA: frozenset[str] = frozenset({'running', 'provisioning'})
+# Estados que cuentan para la cuota del cliente (semántica actual: running + provisioning + paused)
+# W6: paused cuenta para cuota (la VM sigue reservada, solo está pausada)
+LIVE_FOR_QUOTA: frozenset[str] = frozenset({'running', 'provisioning', 'paused'})
 
 # Estados que ocupan capacidad del nodo: todo menos los terminales (failed ya fue destruida por el rollback)
-OCCUPIES_NODE: frozenset[str] = frozenset({'provisioning', 'running', 'stopped', 'deleting'})
+# W6: paused ocupa capacidad (la VM sigue en memoria del nodo)
+OCCUPIES_NODE: frozenset[str] = frozenset({'provisioning', 'running', 'stopped', 'paused', 'deleting'})
 
 # Estados facturables (semántica actual: solo running)
+# W6: paused NO es facturable (el dueño está usando la máquina)
 BILLABLE: frozenset[str] = frozenset({'running'})
 
 # Estados que permiten SSH al gateway (A-20: excluir deleting)

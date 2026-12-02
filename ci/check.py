@@ -350,6 +350,9 @@ def main():
         ("test_w51.py", "test_w51"),  # W5.1: e2e cliente->agente
         ("test_w52.py", "test_w52"),  # W5.2: gateway SSH hacia agentes
         ("test_w53.py", "test_w53"),  # W5.3: agente hostil vs gateway SSH
+        ("test_w6.py", "test_w6"),    # W6: pedido interrumpible
+        ("test_w61.py", "test_w61"),  # W6.1: dueño-primero con agente real
+        ("test_w62.py", "test_w62"),  # W6.2: dedup vmid exacto
         ("test_harvester.py", "test_harvester"),
         ("test_tickets.py", "test_tickets"),
     ]

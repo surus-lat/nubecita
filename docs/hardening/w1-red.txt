@@ -1,0 +1,76 @@
+# W1: Tests rojos contra el código viejo
+
+Este archivo documenta los tests que fallaban contra el código antes de los fixes.
+
+## A-23: UTC vs mktime
+
+El código viejo usaba `time.mktime` para parsear `created_at`:
+
+```python
+# ANTES (app.py:271-272):
+created = time.mktime(time.strptime(r["created_at"], "%Y-%m-%d %H:%M:%S"))
+```
+
+`mktime` interpreta el string como hora LOCAL. Si TZ=America/Argentina/Buenos_Aires:
+- `created_at = "2024-01-15 12:00:00"` (UTC)
+- `mktime` lo interpreta como 12:00 ART = 15:00 UTC
+- La primera factura se salta 3 horas de billing
+
+## A-13: Stop por saldo usa endpoint lxc hardcodeado
+
+El código viejo hardcodeaba `lxc`:
+
+```python
+# ANTES (app.py:302):
+await pve_post(f"/nodes/{PVE_NODE}/lxc/{int(r['ref_id'])}/status/stop", {})
+```
+
+Una VM QEMU (GPU) con saldo 0 intenta detenerse por `/lxc/...` → PVE responde error
+→ la VM sigue corriendo gratis.
+
+## A-14: Ledger se actualiza ANTES del stop físico
+
+El código viejo:
+
+```python
+# ANTES (app.py:291-301):
+if bal <= 0:
+    with db() as c:
+        c.execute("UPDATE resources SET status='stopped' ...")  # LEDGER PRIMERO
+    asyncio.create_task(_resource_event_broadcast(...))
+_set_user_credits(username, bal)
+...
+if stopped:
+    await pve_post(...)  # STOP FÍSICO DESPUÉS
+```
+
+Si el stop físico falla (A-13), el ledger ya dice 'stopped' pero la VM sigue running.
+
+## A-20: gw_user incluye deleting
+
+El código viejo:
+
+```python
+# ANTES (app.py:1157):
+r = c.execute("... AND status!='deleted' ...", ...)
+```
+
+Una VM en `deleting` sigue siendo alcanzable por SSH hasta que se complete el delete.
+
+## A-1/A-2: Débitos no atómicos
+
+El código viejo:
+
+```python
+# ANTES:
+bal = _user_credits(username) - cost  # LEE
+...
+_set_user_credits(username, bal)       # ESCRIBE
+```
+
+Un topup concurrente puede perderse (lost update).
+
+---
+
+Generado: 2026-12-02
+Estos bugs están corregidos en feat/scheduler.

@@ -1,0 +1,141 @@
+# W1: Hardening del ciclo de vida de recursos — Decisiones y Riesgos
+
+**Fecha:** 2026-12-02
+**Branch:** feat/scheduler
+
+## Resumen
+
+W1 implementa un módulo `lifecycle.py` como OWNER único del ciclo de vida de VMs,
+reemplazando los 16 `UPDATE resources SET status` dispersos en 9 funciones de app.py.
+El módulo define una máquina de estados formal con transiciones CAS (compare-and-swap)
+que eliminan las carreras de estado documentadas en los mapas de hallazgos.
+
+## Qué se cambió
+
+### 1. `lifecycle.py` — Módulo de máquina de estados
+
+- **Status**: `provisioning`, `running`, `stopped`, `deleting`, `deleted`, `failed`
+- **Events**: 10 eventos con transiciones definidas en tabla `TRANSITIONS`
+- **Conjuntos con nombre**: `LIVE_FOR_QUOTA`, `OCCUPIES_NODE`, `BILLABLE`, `SSH_REACHABLE`, `TERMINAL`
+- **`transition(conn, ...)`**: UPDATE atómico con CAS (solo modifica si el estado actual está en la lista permitida)
+
+### 2. Migraciones en app.py
+
+| Hallazgo | Cambio |
+|----------|--------|
+| A-13 | Stop por saldo usa `_pve_detect_kind` para elegir endpoint qemu/lxc |
+| A-14 | Stop físico ANTES de la transición; si falla, el ledger queda `running` |
+| A-1/A-2/A-16 | Débitos y créditos atómicos con `UPDATE ... SET credits = MAX(credits - ?, 0) RETURNING` |
+| A-23 | `created_at` se parsea como UTC con `calendar.timegm`, no `mktime` |
+| A-15 | `_reconcile_running_vs_pve`: 3 sweeps consecutivos sin la VM → `gone_from_backend` |
+| A-10 | `_admin_vm_action` escribe el estado OBSERVADO; timeout indica operación no confirmada |
+| A-9 | Provisioning fallido se persiste como `failed` (antes: `deleted`) |
+| A-20 | `gw_user` usa `SSH_REACHABLE` (excluye `deleting`) |
+| A-18 | Rollback de provisioning fallido llama `sshgw_down` |
+
+### 3. Tests
+
+- `test_lifecycle.py`: Tabla de transiciones, CAS, conjuntos
+- `test_billing.py`: A-13, A-14, A-1/A-2, A-23, A-15 con fakes de PVE
+- `test_tickets.py`: Puerto efímero, health-check JSON, credenciales admin seed
+
+### 4. CI (`ci/check.py`)
+
+- Corre todos los tests (scheduler, lifecycle, billing, harvester, tickets)
+- Ratchet: 0 `UPDATE resources SET status` para VMs fuera de lifecycle
+- Lean: `export --check` y `lake build` si está disponible
+
+### 5. Formal (Lean 4)
+
+- `scripts/export_state_tables.py`: Genera `formal/lean/Nubecita/Generated.lean`
+- Teoremas verificados:
+  - Nada vuelve a `provisioning`
+  - Todo evento se usa
+  - Estados terminales (`deleted`, `failed`) solo salen por transiciones documentadas
+  - Todo estado activo alcanza un terminal
+- `scripts/lean_mutants.py`: 5 mutaciones, todas detectadas (5/5)
+
+## Decisiones de diseño
+
+### 1. `failed` como estado terminal persistido
+
+**Decisión:** Persistir `failed` en lugar de `deleted` para provisioning fallido.
+
+**Justificación:** Permite distinguir VMs que fallaron de VMs borradas normalmente.
+El vmid se recicla igual (`TERMINAL` incluye ambos), pero el status_reason
+queda para diagnóstico.
+
+### 2. Contador `gone_sweep_count` en columna
+
+**Decisión:** Usar columna `gone_sweep_count` en resources (no memoria).
+
+**Justificación:** Si el proceso reinicia, la memoria se pierde y la VM nunca
+se marcaría gone_from_backend. La columna persiste entre reinicios.
+
+### 3. Containers sin migrar (W2)
+
+**Decisión:** Los 6 `UPDATE resources SET status` de containers siguen usando
+UPDATE directo. El ratchet solo cuenta writes de VMs.
+
+**Justificación:** Scope de W1 es VMs. Los containers no tienen el mismo
+nivel de criticidad (no hay billing, no hay GPU).
+
+### 4. `cleanup_failed`: deleted → deleting
+
+**Decisión:** Mantener la arista `cleanup_failed` que permite re-abrir una fila
+`deleted` a `deleting` cuando el cleanup físico falló.
+
+**Justificación:** Es el caso real del bg task que muere post-delete: la fila
+queda `deleted` pero la VM sigue viva en PVE. El sweep la re-abre y reintenta.
+
+## Qué queda abierto
+
+| Hallazgo | Estado | Notas |
+|----------|--------|-------|
+| A-4/A-5 | ABIERTO | Cuota check-then-act — requiere transacción serializable |
+| A-8 | ABIERTO | Cola durable para provisioning — sin prioridad (ROADMAP S0.4) |
+| A-19 | ABIERTO | WS broadcast con client_id visible a otros — privacidad |
+| A-21 | ABIERTO | Servicios (containers): guards de estado, UNIQUE(ref_id) |
+| A-22 | ABIERTO | Cloudflare tunnel read-modify-write — bajo riesgo actual |
+
+## Riesgos de deploy
+
+### 1. Migración de columnas
+
+La migración agrega:
+- `status_reason TEXT`
+- `gone_sweep_count INTEGER DEFAULT 0`
+
+**Mitigación:** `ALTER TABLE ADD COLUMN` es idempotente en SQLite y no bloquea.
+El código verifica si la columna existe antes de agregarla.
+
+### 2. Estado `failed` nuevo
+
+VMs que antes quedaban `deleted` ahora quedan `failed`.
+
+**Mitigación:** `list_vms` oculta ambos estados. `_next_vmid` trata ambos
+como terminales que liberan el vmid.
+
+### 3. Transiciones CAS
+
+Si una transición falla (estado inesperado), el caller recibe `False` y debe
+decidir qué hacer. El código anterior a veces ignoraba el estado actual.
+
+**Mitigación:** Los callers ahora verifican el retorno y logean si falla.
+
+## Verificación
+
+```bash
+# Correr CI completo
+/tmp/nubevenv/bin/python ci/check.py .
+
+# Correr solo los tests
+/tmp/nubevenv/bin/python test_lifecycle.py
+/tmp/nubevenv/bin/python test_billing.py
+
+# Verificar Lean
+cd formal/lean && ~/.elan/bin/lake build
+
+# Correr mutantes
+/tmp/nubevenv/bin/python scripts/lean_mutants.py
+```

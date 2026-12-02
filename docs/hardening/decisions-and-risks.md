@@ -139,3 +139,28 @@ cd formal/lean && ~/.elan/bin/lake build
 # Correr mutantes
 /tmp/nubevenv/bin/python scripts/lean_mutants.py
 ```
+
+
+## W1 — cold review adversarial (Claude Code, sesion fresca, read-only)
+
+Veredicto del revisor: NO para PR sin fixes. Findings reproducidos y cerrados (test_w1_review.py;
+evidencia de rojo contra el HEAD previo a los fixes en ~/nubecita-hardening/w1-review-red.txt del sandbox):
+
+- F-1 (alta) `transition(extra_set=...)` permitia pisar `status` o columnas arbitrarias (nombre de columna
+  interpolado en SQL). Fix: whitelist `EXTRA_COLUMNS` = gpu_mapping, status_reason, gone_sweep_count. ROJO→VERDE.
+- F-2 (critica) reconcile running-vs-PVE: `_pve_existing_in_range` tragaba el error y devolvia `{}`; 3 sweeps con
+  PVE caido marcaban TODAS las VMs running como deleted. Fix: `strict=True` propaga el error; respuesta sin `data`
+  o lista vacia con VMs running en el ledger = sweep salteado (permisos recortados no son "se borro todo"). ROJO→VERDE.
+- F-3 (alta) provisioning que no llega a running sin excepcion: la VM y el mapping PCI de GPU quedaban vivos.
+  Fix: se levanta excepcion y se reusa el rollback unico (stop+delete PVE, release GPU, sshgw_down). ROJO→VERDE.
+- F-4 (media) ratchet por regex de linea evadible (multilinea, concatenacion, f-string). Fix: ratchet AST
+  (`scripts/ratchet_status_writes.py`) sobre todos los .py del repo menos lifecycle.py y tests. Baseline 0.
+- F-7 (baja, = A-7) 7 writes de status de containers sin guard. Fix: `lifecycle.container_set` (CAS: nunca
+  resucita `deleted`). Ahora el ratchet cubre containers tambien.
+
+No reproducidos / descartados:
+- F-6 restart en `_admin_vm_action`: el test pasa tambien contra el codigo previo; igual se simplifico a
+  "evento derivado del estado observado" (equivalente, mas general). No era bug.
+- F-5 test que hace sys.exit(0) con asserts fallidos: requiere test malicioso; fuera de alcance.
+- F-8 `_node_assigned` con literal: equivalente hoy; se migra con drivers (W2).
+- F-9 `sql_in_set` sin escape: los valores son constantes del Literal; sin superficie.

@@ -125,6 +125,19 @@ def parse_utc_datetime(s: str) -> float:
 # Transición CAS (compare-and-swap)
 # ─────────────────────────────────────────────────────────────────────────────
 
+# Columnas que una transicion puede setear ademas de status (F-1: whitelist;
+# status jamas: lo decide la tabla).
+EXTRA_COLUMNS = frozenset({"gpu_mapping", "status_reason", "gone_sweep_count"})
+
+
+def _check_extra(extra_set):
+    if not extra_set:
+        return
+    bad = set(extra_set) - EXTRA_COLUMNS
+    if bad:
+        raise ValueError(f"extra_set con columnas no permitidas: {sorted(bad)}")
+
+
 def transition(
     conn,
     *,
@@ -183,6 +196,7 @@ def transition(
     # Construir SET clause
     set_parts = ["status=?"]
     params = [to_status]
+    _check_extra(extra_set)
     if extra_set:
         for col, val in extra_set.items():
             set_parts.append(f"{col}=?")
@@ -232,6 +246,7 @@ def transition_any_client(
     
     set_parts = ["status=?"]
     params = [to_status]
+    _check_extra(extra_set)
     if extra_set:
         for col, val in extra_set.items():
             set_parts.append(f"{col}=?")
@@ -263,3 +278,28 @@ def sql_not_in_set(statuses: frozenset[str]) -> str:
     """Genera un fragmento SQL 'status NOT IN (...)' para el conjunto dado."""
     quoted = ','.join(f"'{s}'" for s in sorted(statuses))
     return f"status NOT IN ({quoted})"
+
+
+# ─── Containers (Nomad) ────────────────────────────────────────────────
+# Ciclo chico: running <-> stopped, * -> deleted (terminal). El ledger de
+# containers sigue al job de Nomad; la unica regla dura es que 'deleted' no
+# se resucita (A-7: un stop concurrente con un delete dejaba un job fantasma).
+CONTAINER_STATUSES = ("running", "stopped", "deleted")
+
+
+def container_set(conn, *, client_id: str, ref_id: str, status: str,
+                  cpu: int | None = None, ram_mb: int | None = None) -> bool:
+    """CAS: setea status (y opcionalmente cpu/ram) de un container no borrado."""
+    if status not in CONTAINER_STATUSES:
+        raise ValueError(f"status de container invalido: {status!r}")
+    sets, params = ["status=?"], [status]
+    if cpu is not None:
+        sets.append("cpu=?"); params.append(int(cpu))
+    if ram_mb is not None:
+        sets.append("ram_mb=?"); params.append(int(ram_mb))
+    params += [client_id, ref_id]
+    cur = conn.execute(
+        f"UPDATE resources SET {', '.join(sets)} "
+        "WHERE client_id=? AND ref_id=? AND kind='container' AND status!='deleted'",
+        params)
+    return cur.rowcount == 1

@@ -390,9 +390,14 @@ async def _reconcile_running_vs_pve(log):
         return
     # Obtener VMs existentes en PVE (si falla, salimos sin contar ausencias)
     try:
-        existing = await _pve_existing_in_range()
+        existing = await _pve_existing_in_range(strict=True)
     except HTTPException:
         log.warning("reconcile running-vs-PVE: backend caído, saltando sweep")
+        return
+    if not existing:
+        # Lista vacía con VMs running en el ledger = casi seguro permisos/token
+        # del API recortados, no "se borraron todas". No contar ausencias.
+        log.warning("reconcile running-vs-PVE: PVE devolvió 0 recursos con VMs running en ledger; saltando sweep")
         return
     for r in rows:
         vmid = r["ref_id"]
@@ -2151,13 +2156,15 @@ async def _admin_vm_action(vmid: int, action: str, client_id: str | None = None)
         return {"vmid": vmid, "status": cur, "timeout": True, "note": "operación no confirmada en 120s"}
     # Usar lifecycle para la transición CAS
     with db() as c:
-        event = "start" if action == "start" else "stop"
-        expected = "stopped" if action == "start" else "running"
-        # Si es restart, es stop + start, simplificamos a solo actualizar si llegó a running
-        if action == "restart":
-            event, expected = "start", "stopped"
-        ok = lifecycle.transition_any_client(
-            c, kind="vm", ref_id=str(vmid), event=event, expected=expected)
+        # F-6: el evento sale del estado OBSERVADO en PVE, no de la acción
+        # pedida (restart de una VM que el ledger tenía stopped -> start).
+        ok = False
+        if cur == "running":
+            ok = lifecycle.transition_any_client(
+                c, kind="vm", ref_id=str(vmid), event="start", expected="stopped")
+        elif cur == "stopped":
+            ok = lifecycle.transition_any_client(
+                c, kind="vm", ref_id=str(vmid), event="stop", expected="running")
         if not ok:
             # La transición no aplicó (fila en otro estado), pero el ledger no se corrompió
             pass
@@ -2373,7 +2380,7 @@ def admin_system():
         _SYSTEM_CACHE["data"] = out
     return out
 
-async def _pve_existing_in_range() -> dict:
+async def _pve_existing_in_range(strict: bool = False) -> dict:
     """vmid(str)->kind ('lxc'/'qemu') para lo que existe en PVE.
 
     /cluster/resources devuelve una LISTA plana de items
@@ -2383,8 +2390,13 @@ async def _pve_existing_in_range() -> dict:
     try:
         res = await pve_get("/cluster/resources")
     except HTTPException:
+        if strict:
+            raise
         return out
-    data = res.get("data")
+    data = res.get("data") if isinstance(res, dict) else None
+    if strict and not isinstance(data, list):
+        # respuesta sin lista = no sabemos qué existe: NO es "nada existe"
+        raise HTTPException(502, "PVE /cluster/resources sin lista de data")
     items = data if isinstance(data, list) else []
     for item in items:
         if not isinstance(item, dict):
@@ -3086,7 +3098,11 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
             except HTTPException:
                 pass
         ok = (observed == "running")
-        final_status = "running" if ok else (observed or "failed")
+        if not ok:
+            # F-3: mismo rollback que una excepción (stop+delete en PVE, release
+            # de GPU, sshgw_down). Antes la VM y el mapping PCI quedaban vivos.
+            raise HTTPException(500, f"VM {vmid} no llegó a running (observado: {observed!r})")
+        final_status = "running"
     except (HTTPException, httpx.HTTPError, Exception) as e:
         # catch-all: cualquier excepción (httpx.ConnectError del worker caído,
         # etc.) debe cerrar el ciclo — si no, la fila queda 'provisioning'
@@ -3355,8 +3371,7 @@ async def delete_service(job_id: str, client: dict = Depends(current_client)):
         if e.status_code == 502:
             raise HTTPException(502, f"no se pudo purgar el job {job_id} de Nomad")
     with db() as c:
-        c.execute("UPDATE resources SET status='deleted' WHERE client_id=? AND ref_id=? AND kind='container'",
-                  (client["id"], job_id))
+        lifecycle.container_set(c, client_id=client["id"], ref_id=job_id, status="deleted")
     return {"job_id": job_id, "status": "deleted"}
 
 # ─── Logs / start / stop / scale de servicios (Nomad) ───────────────────
@@ -3433,14 +3448,12 @@ async def service_job_stop(job_id: str, client: dict = Depends(current_client)):
     if cur is None:
         # el job ya no existe en Nomad: solo el ledger
         with db() as c:
-            c.execute("UPDATE resources SET status='stopped' WHERE client_id=? AND ref_id=? AND kind='container'",
-                      (client["id"], job_id))
+            lifecycle.container_set(c, client_id=client["id"], ref_id=job_id, status="stopped")
         return {"job_id": job_id, "status": "stopped"}
     if cur == 1:  # ya está stopped en Nomad
         if row["status"] != "stopped":
             with db() as c:
-                c.execute("UPDATE resources SET status='stopped' WHERE client_id=? AND ref_id=? AND kind='container'",
-                          (client["id"], job_id))
+                lifecycle.container_set(c, client_id=client["id"], ref_id=job_id, status="stopped")
         return {"job_id": job_id, "status": "stopped"}
     await nomad_post(f"/job/{job_id}/stop", {})  # sin purge: conserva el job
     for _ in range(12):
@@ -3449,8 +3462,7 @@ async def service_job_stop(job_id: str, client: dict = Depends(current_client)):
         if s in (1, 3):
             break
     with db() as c:
-        c.execute("UPDATE resources SET status='stopped' WHERE client_id=? AND ref_id=? AND kind='container'",
-                  (client["id"], job_id))
+        lifecycle.container_set(c, client_id=client["id"], ref_id=job_id, status="stopped")
     return {"job_id": job_id, "status": "stopped"}
 
 @app.post("/service/job/start")
@@ -3464,8 +3476,7 @@ async def service_job_start(job_id: str, client: dict = Depends(current_client))
     if cur == 2:
         if row["status"] != "running":
             with db() as c:
-                c.execute("UPDATE resources SET status='running' WHERE client_id=? AND ref_id=? AND kind='container'",
-                          (client["id"], job_id))
+                lifecycle.container_set(c, client_id=client["id"], ref_id=job_id, status="running")
         return {"job_id": job_id, "status": "running"}
     try:
         await nomad_post(f"/job/{job_id}/start", {})
@@ -3479,8 +3490,7 @@ async def service_job_start(job_id: str, client: dict = Depends(current_client))
         if s == 2:
             break
     with db() as c:
-        c.execute("UPDATE resources SET status='running' WHERE client_id=? AND ref_id=? AND kind='container'",
-                  (client["id"], job_id))
+        lifecycle.container_set(c, client_id=client["id"], ref_id=job_id, status="running")
     return {"job_id": job_id, "status": "running"}
 
 class ServiceScale(BaseModel):
@@ -3517,8 +3527,8 @@ async def service_job_scale(job_id: str, body: ServiceScale, client: dict = Depe
     per_cpu = int(row["cpu"] or 0) // max(cur_count, 1) or 1
     per_ram = int(row["ram_mb"] or 0) // max(cur_count, 1) or 0
     with db() as c:
-        c.execute("UPDATE resources SET cpu=?, ram_mb=?, status=? WHERE client_id=? AND ref_id=? AND kind='container'",
-                  (per_cpu * body.replicas, per_ram * body.replicas, new_status, client["id"], job_id))
+        lifecycle.container_set(c, client_id=client["id"], ref_id=job_id, status=new_status,
+                                cpu=per_cpu * body.replicas, ram_mb=per_ram * body.replicas)
     return {"job_id": job_id, "replicas": body.replicas, "status": new_status}
 
 class CreditsTopUp(BaseModel):

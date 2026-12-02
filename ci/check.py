@@ -49,27 +49,18 @@ def run_test(wt, test_file, name, failures, skipped):
 
 
 def check_ratchet_status_writes(wt, failures):
-    """Ratchet: 0 UPDATE resources SET status para VMs fuera de lifecycle.py.
-
-    Los containers (kind='container') todavía usan UPDATE directo — el hardening
-    de containers queda para W2. El ratchet solo cuenta writes de VMs.
-    """
-    app_path = os.path.join(wt, "app.py")
-    if not os.path.exists(app_path):
-        return
-    with open(app_path) as f:
-        lines = f.readlines()
-
-    vm_writes = 0
-    for i, line in enumerate(lines, 1):
-        if re.search(r'UPDATE\s+resources\s+SET\s+status', line, re.IGNORECASE):
-            # Excluir writes de containers
-            if "kind='container'" in line or 'kind="container"' in line:
-                continue
-            vm_writes += 1
-
-    if vm_writes > 0:
-        failures.append(f"ratchet: {vm_writes} 'UPDATE resources SET status' para VMs en app.py (debe ser 0, usar lifecycle.transition)")
+    """Ratchet (AST, F-4): 0 strings SQL 'UPDATE resources ... SET ... status='
+    fuera de lifecycle.py. Junta f-strings y concatenaciones, multilinea incluida.
+    Baseline 0: solo puede quedarse en 0."""
+    sys.path.insert(0, os.path.join(wt, "scripts"))
+    import ratchet_status_writes as rs
+    hits = []
+    for fn in sorted(os.listdir(wt)):
+        if fn.endswith(".py") and fn != "lifecycle.py" and not fn.startswith("test_"):
+            for ln in rs.count(os.path.join(wt, fn)):
+                hits.append(f"{fn}:{ln}")
+    if hits:
+        failures.append("ratchet: writes de status fuera de lifecycle.py (usar lifecycle.transition/container_set): " + ", ".join(hits))
 
 
 def check_lean(wt, failures, skipped):
@@ -182,6 +173,7 @@ def main():
         ("test_scheduler.py", "test_scheduler"),
         ("test_lifecycle.py", "test_lifecycle"),
         ("test_billing.py", "test_billing"),
+        ("test_w1_review.py", "test_w1_review"),
         ("test_harvester.py", "test_harvester"),
         ("test_tickets.py", "test_tickets"),
     ]

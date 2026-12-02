@@ -102,5 +102,61 @@ PYEOF
 echo "W4.2 tick sin offline: $r" | tee -a $OUT
 git worktree remove --force $D
 
+# ═══════════════════════════════════════════════════════════════════════════
+# W4.3: Mutantes de los 3 bugs de la cold review (B3)
+# ═══════════════════════════════════════════════════════════════════════════
+
+# W4.3 Mutante 1: _row_node_id devuelve None (debe devolver pve-1 para filas históricas)
+D=$(mktemp -d); git worktree add -q $D HEAD; cp test_w43.py $D/
+( cd $D && python3 - <<'PYEOF'
+s=open("app.py").read()
+old = '''def _row_node_id(row) -> str:
+    """Nodo dueño de una fila del ledger (default pve-1 para filas históricas)."""
+    try:
+        return (row["node_id"] if "node_id" in row.keys() else None) or "pve-1"
+    except Exception:
+        return "pve-1"'''
+new = '''def _row_node_id(row) -> str:
+    """Nodo dueño de una fila del ledger (default pve-1 para filas históricas)."""
+    try:
+        return row["node_id"] if "node_id" in row.keys() else None  # mutant: no default
+    except Exception:
+        return None'''
+assert s.count(old)==1, f"count={s.count(old)} for _row_node_id"
+open("app.py","w").write(s.replace(old,new))
+PYEOF
+)
+( cd $D && $PY test_w43.py TestRowNodeIdNone >/dev/null 2>&1 ) && r=SOBREVIVE || r=MATADO
+echo "W4.3 _row_node_id devuelve None: $r" | tee -a $OUT
+git worktree remove --force $D
+
+# W4.3 Mutante 2: heartbeat recovery sin CAS (pisa decisión del admin)
+D=$(mktemp -d); git worktree add -q $D HEAD; cp test_w43.py $D/
+( cd $D && python3 - <<'PYEOF'
+s=open("app.py").read()
+old = "WHERE id=? AND status='offline' AND health LIKE 'probe_failed%'"
+new = "WHERE id=?  /* mutant: sin CAS */"
+assert s.count(old)==1, f"count={s.count(old)} for heartbeat CAS"
+open("app.py","w").write(s.replace(old,new))
+PYEOF
+)
+( cd $D && $PY test_w43.py TestHeartbeatCAS >/dev/null 2>&1 ) && r=SOBREVIVE || r=MATADO
+echo "W4.3 heartbeat sin CAS: $r" | tee -a $OUT
+git worktree remove --force $D
+
+# W4.3 Mutante 3: 402 y 403 invertidos (crédito da 403, cuota da 402)
+D=$(mktemp -d); git worktree add -q $D HEAD; cp test_w43.py $D/
+( cd $D && python3 - <<'PYEOF'
+s=open("app.py").read()
+old = "raise HTTPException(402 if is_credit_error else 403, quota_error)"
+new = "raise HTTPException(403 if is_credit_error else 402, quota_error)  # mutant: invertidos"
+assert s.count(old)==1, f"count={s.count(old)} for 402/403"
+open("app.py","w").write(s.replace(old,new))
+PYEOF
+)
+( cd $D && $PY test_w43.py Test402vs403Codes >/dev/null 2>&1 ) && r=SOBREVIVE || r=MATADO
+echo "W4.3 402/403 invertidos: $r" | tee -a $OUT
+git worktree remove --force $D
+
 echo "--- Resumen ---"
 cat $OUT

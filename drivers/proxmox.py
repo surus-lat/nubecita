@@ -6,6 +6,13 @@ en app.py ahora viven aquí.
 
 El node_name sale de la fila `nodes` (con PVE_NODE como default para
 migración), no de una constante global.
+
+W4.3 B1: Token multinodo:
+- Si hay token_ref, se lee el env con ese nombre (formato completo user@realm!tokenid=uuid).
+- Si falta token_ref para pve-1, se usan los globales por compat.
+- Un token_ref que apunta a un env inexistente falla con motivo claro.
+- token_ref restringido a ^(PVE_TOKEN__|HARVESTER_TOKEN__)[A-Za-z0-9_]+$ o HARVESTER_TOKEN_VAL.
+- pve_node: columna nueva (default 'proxmox'); si vacía, se autodescubre con GET /nodes.
 """
 from __future__ import annotations
 
@@ -37,30 +44,97 @@ _PVE_TOKEN_VAL = os.environ.get("PVE_TOKEN_VAL", "")
 GPU_VENDOR = "0x10de"  # NVIDIA
 GPU_MAP_PREFIX = "cloud-gpu"
 
+# W4.3 B1: Patrón permitido para token_ref (evita exfiltración de secretos arbitrarios)
+# Solo acepta: PVE_TOKEN__<suffix>, HARVESTER_TOKEN__<suffix>, HARVESTER_TOKEN_VAL (legacy)
+_TOKEN_REF_PATTERN = re.compile(r"^(PVE_TOKEN__|HARVESTER_TOKEN__)[A-Za-z0-9_]+$")
+_TOKEN_REF_LEGACY = "HARVESTER_TOKEN_VAL"  # único valor legacy permitido
+
+
+def _resolve_token(node_row: dict) -> str:
+    """Resuelve el token de autenticación para un nodo PVE.
+
+    W4.3 B1:
+    - Si hay token_ref, debe coincidir con _TOKEN_REF_PATTERN o ser _TOKEN_REF_LEGACY.
+    - Se lee el valor del env con ese nombre.
+    - El valor debe tener formato completo: user@realm!tokenid=uuid.
+    - Si token_ref apunta a un env inexistente, falla con motivo claro (no cae al global).
+    - Si no hay token_ref, solo para pve-1 se usan los globales (compat).
+
+    Returns: valor del token listo para el header Authorization
+    Raises: DriverError si el token_ref es inválido o el env no existe
+    """
+    token_ref = node_row.get("token_ref", "").strip()
+    node_id = node_row.get("id", "pve-1")
+
+    if token_ref:
+        # Validar que token_ref es un nombre de variable permitido
+        if token_ref != _TOKEN_REF_LEGACY and not _TOKEN_REF_PATTERN.match(token_ref):
+            raise DriverError(400, f"token_ref '{token_ref}' no permitido; "
+                                   f"debe coincidir con PVE_TOKEN__* o HARVESTER_TOKEN__* "
+                                   f"(evita exfiltración de secretos)")
+
+        # Leer el env
+        val = os.environ.get(token_ref, "")
+        if not val:
+            raise DriverError(503, f"nodo {node_id}: variable {token_ref} no definida o vacía")
+
+        return val
+
+    # Sin token_ref: solo para pve-1 se usan los globales por compat
+    if node_id == "pve-1":
+        return _PVE_TOKEN_VAL
+
+    # Otro nodo sin token_ref: error explícito
+    raise DriverError(503, f"nodo {node_id}: falta token_ref (no hay default para nodos != pve-1)")
+
+
+def _build_auth_header(token_val: str) -> str:
+    """Construye el header Authorization para PVE.
+
+    W4.3 B1: Si el token_val tiene formato completo (user@realm!tokenid=uuid),
+    se usa directamente. Si no, se asume el formato legacy y se construye
+    con los globales _PVE_USER y _PVE_TOKEN.
+
+    Returns: valor para el header Authorization (ej: "PVEAPIToken=user@realm!tokenid=uuid")
+    """
+    # El formato completo tiene '!' y '=' (user@realm!tokenid=uuid)
+    if "!" in token_val and "=" in token_val:
+        return f"PVEAPIToken={token_val}"
+
+    # Formato legacy: solo el uuid, construir con globals
+    return f"PVEAPIToken={_PVE_USER}!{_PVE_TOKEN}={token_val}"
+
 
 class ProxmoxDriver:
     """Driver de Proxmox VE para un nodo específico.
-    
+
     Implementa NodeDriver y encapsula todas las llamadas pve_* que antes
     estaban dispersas en app.py (42 call-sites fuera de PVEProvider).
+
+    W4.3 B1: Soporta token_ref y pve_node por fila (multinodo real).
     """
     kind = "pve"
     IMPLEMENTED = True
-    
+
     def __init__(self, node_row: dict):
         """Inicializa el driver con la fila de `nodes`.
-        
-        node_row: fila de la tabla nodes (dict con id, kind, endpoint, token_ref, ...)
+
+        node_row: fila de la tabla nodes (dict con id, kind, endpoint, token_ref, pve_node, ...)
+
+        W4.3 B1:
+        - Token: se resuelve de token_ref (env) o globales (solo pve-1 por compat).
+        - pve_node: nombre del nodo en PVE para los paths /nodes/{node}/... ;
+          si no viene, se usa el default _PVE_NODE. El autodescubrimiento
+          se hace en probe() si se necesita.
         """
         self._node_row = node_row
         self._node_id = node_row.get("id", "pve-1")
         # El endpoint de la API (default: PVE_HOST global)
         self._base_url = (node_row.get("endpoint") or "").rstrip("/") or _PVE_HOST
-        # El nombre del nodo en PVE (para /nodes/{node}/...)
-        # Por ahora usamos el default; en el futuro puede venir de la fila
-        self._node_name = _PVE_NODE
-        # Token de autenticación
-        self._token_val = _PVE_TOKEN_VAL
+        # W4.3 B1: Nombre del nodo en PVE (columna pve_node o default)
+        self._node_name = node_row.get("pve_node") or _PVE_NODE
+        # W4.3 B1: Token de autenticación (resuelto de token_ref)
+        self._token_val = _resolve_token(node_row)
         
     # ─── Propiedades ──────────────────────────────────────────────────────
     
@@ -77,9 +151,10 @@ class ProxmoxDriver:
         return self._base_url
     
     # ─── HTTP helpers (movidos desde app.py) ──────────────────────────────
-    
+
     def _headers(self) -> dict:
-        return {"Authorization": f"PVEAPIToken={_PVE_USER}!{_PVE_TOKEN}={self._token_val}"}
+        """W4.3 B1: Usa _build_auth_header para soportar formato completo o legacy."""
+        return {"Authorization": _build_auth_header(self._token_val)}
     
     async def _get(self, path: str) -> dict:
         """GET a la API de PVE."""

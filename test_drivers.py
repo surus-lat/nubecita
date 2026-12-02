@@ -195,10 +195,17 @@ class TestProxmoxDriverMock(unittest.TestCase):
         # Sin endpoint -> usa default
         d1 = ProxmoxDriver({"id": "pve-1", "kind": "pve"})
         self.assertIn("pve.example", d1.base_url)
-        
+
         # Con endpoint -> usa el de la fila
-        d2 = ProxmoxDriver({"id": "pve-2", "kind": "pve", "endpoint": "https://custom:8006"})
-        self.assertEqual(d2.base_url, "https://custom:8006")
+        # W4.3 B1: nodos != pve-1 requieren token_ref
+        import os
+        os.environ["PVE_TOKEN__pve2"] = "test@realm!tok=uuid"
+        try:
+            d2 = ProxmoxDriver({"id": "pve-2", "kind": "pve", "endpoint": "https://custom:8006",
+                                "token_ref": "PVE_TOKEN__pve2"})
+            self.assertEqual(d2.base_url, "https://custom:8006")
+        finally:
+            os.environ.pop("PVE_TOKEN__pve2", None)
     
     def test_exists_map_parses_cluster_resources(self):
         """exists_map parsea correctamente /cluster/resources."""

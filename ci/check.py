@@ -344,6 +344,7 @@ def main():
         ("test_jobqueue.py", "test_jobqueue"),  # W3
         ("test_w4.py", "test_w4"),  # W4
         ("test_w42.py", "test_w42"),  # W4.2
+        ("test_w43.py", "test_w43"),  # W4.3
         ("test_harvester.py", "test_harvester"),
         ("test_tickets.py", "test_tickets"),
     ]

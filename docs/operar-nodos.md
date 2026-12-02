@@ -21,19 +21,40 @@ pveum user add cloud-api@pam
 pveum user token add cloud-api@pam nubecita --privsep 0
 ```
 
-Guardar el token (formato: `cloud-api@pam!nubecita=<uuid>`).
+Guardar el token (formato COMPLETO: `cloud-api@pam!nubecita=<uuid>`).
 
 ### 2. Configurar el token en nubecita
 
 En el servidor de nubecita, agregar la variable de entorno:
 
 ```bash
+# El nombre DEBE empezar con PVE_TOKEN__ (patrón obligatorio)
 export PVE_TOKEN__pve2="cloud-api@pam!nubecita=<uuid>"
 ```
 
-El nombre `PVE_TOKEN__pve2` debe coincidir con `token_ref` del paso siguiente.
+El nombre `PVE_TOKEN__pve2` debe coincidir EXACTAMENTE con `token_ref` del paso siguiente.
 
-### 3. Registrar el nodo
+**IMPORTANTE (W4.3 B1):**
+- El valor de la variable debe ser el token COMPLETO: `user@realm!tokenid=uuid`
+- El nombre de la variable debe seguir el patrón `PVE_TOKEN__<suffix>` o `HARVESTER_TOKEN__<suffix>`
+- Otros nombres de variable NO están permitidos (evita exfiltración de secretos)
+
+### 3. Obtener el nombre del nodo en PVE
+
+Si el host PVE es standalone (no cluster), el nombre del nodo en PVE puede ser diferente a "proxmox".
+Para verificar:
+
+```bash
+# En el host PVE:
+pvecm nodes  # Si es cluster
+# o ver el nombre en la UI de PVE, o:
+cat /etc/pve/corosync.conf | grep nodeid  # El nombre está asociado al nodeid
+```
+
+Si hay UN solo nodo, nubecita lo autodescubre. Si hay múltiples nodos en el cluster,
+hay que especificar `pve_node` en el alta.
+
+### 4. Registrar el nodo
 
 ```bash
 curl -X POST https://nubecita.example/admin/nodes \
@@ -44,6 +65,7 @@ curl -X POST https://nubecita.example/admin/nodes \
     "kind": "pve",
     "endpoint": "https://pve2.example:8006",
     "token_ref": "PVE_TOKEN__pve2",
+    "pve_node": "myhost",
     "capacity_cpu": 32,
     "capacity_ram_mb": 65536,
     "capacity_disk_gb": 500,
@@ -54,10 +76,14 @@ curl -X POST https://nubecita.example/admin/nodes \
   }'
 ```
 
+**Campos importantes:**
+- `token_ref`: referencia a la variable de entorno (ej: `PVE_TOKEN__pve2`)
+- `pve_node`: nombre del nodo en PVE (si vacío, se autodescubre con GET /nodes)
+
 Si el probe es exitoso, el nodo queda `online`. Si falla, queda `offline` con
 el motivo en el campo `health`.
 
-### 4. Verificar
+### 5. Verificar
 
 ```bash
 curl https://nubecita.example/admin/nodes \
@@ -66,7 +92,7 @@ curl https://nubecita.example/admin/nodes \
 
 El nodo debe aparecer con `status: "online"`.
 
-### 5. (Opcional) Poner en drain
+### 6. (Opcional) Poner en drain
 
 Para que el nodo no reciba VMs nuevas pero siga operando las existentes:
 
@@ -80,6 +106,8 @@ curl -X PUT https://nubecita.example/admin/nodes/pve-2 \
 ## Notas
 
 - El token NO se guarda en la DB; solo la referencia (`token_ref`).
+- Cada nodo usa SU PROPIO token (definido en `token_ref`).
+- `pve_node` define el nombre del nodo en PVE para los paths `/nodes/{node}/...`.
 - El scheduler elige el nodo automáticamente según capacidad y ocupación.
 - El usuario nunca elige nodo; solo pide recursos (CPU/RAM/disco/GPU).
 - Si el heartbeat falla 3 veces seguidas, el nodo pasa a `offline` automáticamente.
@@ -90,3 +118,17 @@ curl -X PUT https://nubecita.example/admin/nodes/pve-2 \
 - Máximo 200 VMs por nodo (rango de vmids 6100-6299).
 - La IP se deriva del vmid: `{net_prefix}.{vmid - 6100 + 2}`.
 - El rango de vmid no puede exceder la /24 (máx 253 hosts).
+
+## Troubleshooting
+
+### "nodo X: variable Y no definida o vacía"
+La variable de entorno `token_ref` no está configurada en el servidor de nubecita.
+Verificar con `echo $PVE_TOKEN__xxx` y reiniciar el servicio si se agregó después.
+
+### "nodo X: falta token_ref"
+El nodo no es `pve-1` y no tiene `token_ref` configurado. Solo `pve-1` puede usar
+los tokens globales por compatibilidad.
+
+### "pve_node vacío y hay múltiples nodos en el cluster"
+El probe detectó múltiples nodos en el cluster PVE. Hay que especificar `pve_node`
+explícitamente en el alta con el nombre del nodo correcto.

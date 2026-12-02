@@ -481,6 +481,12 @@ async def _heartbeat_tick():
       si el probe OK, vuelven a 'online'
     - Nodos 'offline' por admin (health no empieza con 'probe_failed'): no se tocan
     - NUNCA se tocan las VMs
+
+    W4.3 B2: CAS para evitar pisar decisiones del admin:
+    - La recuperación usa WHERE health LIKE 'probe_failed%' (CAS).
+    - El pase a offline usa WHERE status IN ('online','drain').
+    - Si el admin cambia el health/status entre el SELECT y el UPDATE,
+      el tick no pisa la decisión del admin.
     """
     import logging
     log = logging.getLogger("heartbeat")
@@ -503,10 +509,13 @@ async def _heartbeat_tick():
             # Probe OK: resetear contador de fallos, actualizar last_seen
             with db() as c:
                 if is_offline_by_heartbeat:
-                    # W4.2: nodo caído por heartbeat que volvió a responder -> online
-                    c.execute("""UPDATE nodes SET last_seen=datetime('now'),
-                                 probe_fail_count=0, health='probe_ok', status='online' WHERE id=?""", (node_id,))
-                    log.info(f"nodo {node_id} volvió a online tras recuperarse")
+                    # W4.3 B2: CAS - solo recuperar si health sigue siendo probe_failed%
+                    # Si el admin cambió health entre el SELECT y aquí, no pisamos su decisión
+                    result = c.execute("""UPDATE nodes SET last_seen=datetime('now'),
+                                 probe_fail_count=0, health='probe_ok', status='online'
+                                 WHERE id=? AND status='offline' AND health LIKE 'probe_failed%'""", (node_id,))
+                    if result.rowcount > 0:
+                        log.info(f"nodo {node_id} volvió a online tras recuperarse")
                 else:
                     c.execute("""UPDATE nodes SET last_seen=datetime('now'),
                                  probe_fail_count=0, health='probe_ok' WHERE id=?""", (node_id,))
@@ -518,10 +527,13 @@ async def _heartbeat_tick():
                 fail_count = r["probe_fail_count"] if r else 0
                 new_status = r["status"] if r else "online"
                 if fail_count >= HEARTBEAT_FAIL_THRESHOLD and new_status != "offline":
-                    # Pasar a offline pero NO tocar las VMs
-                    c.execute("UPDATE nodes SET status='offline', health=? WHERE id=?",
+                    # W4.3 B2: CAS - solo pasar a offline si el status sigue siendo online/drain
+                    # Si el admin ya lo puso offline manualmente, no pisamos su decisión
+                    result = c.execute("""UPDATE nodes SET status='offline', health=?
+                                 WHERE id=? AND status IN ('online', 'drain')""",
                               (f"probe_failed_{fail_count}x: {str(e)[:80]}", node_id))
-                    log.warning(f"nodo {node_id} pasó a offline tras {fail_count} probes fallidos")
+                    if result.rowcount > 0:
+                        log.warning(f"nodo {node_id} pasó a offline tras {fail_count} probes fallidos")
 
 
 async def node_heartbeat_loop():
@@ -742,6 +754,9 @@ def _migrate_nodes():
         conn.execute("ALTER TABLE nodes ADD COLUMN health TEXT NOT NULL DEFAULT ''")
     if "probe_fail_count" not in ncols:
         conn.execute("ALTER TABLE nodes ADD COLUMN probe_fail_count INTEGER NOT NULL DEFAULT 0")
+    # W4.3 B1: pve_node - nombre del nodo en PVE (default 'proxmox')
+    if "pve_node" not in ncols:
+        conn.execute("ALTER TABLE nodes ADD COLUMN pve_node TEXT NOT NULL DEFAULT 'proxmox'")
     conn.execute("INSERT OR IGNORE INTO nodes (id, kind, endpoint) VALUES ('pve-1','pve',?)",
                  (PVE_HOST,))
     conn.commit()
@@ -2484,6 +2499,7 @@ class NodeCreate(BaseModel):
     kind: str = "fake"              # pve | harvester | fake
     endpoint: str = ""
     token_ref: str = ""             # F1: referencia a variable de entorno (ej: PVE_TOKEN__<ID>)
+    pve_node: str = ""              # W4.3 B1: nombre del nodo en PVE (si vacío, autodescubre)
     capacity_cpu: Optional[int] = None
     capacity_ram_mb: Optional[int] = None
     capacity_disk_gb: Optional[int] = None
@@ -2496,6 +2512,11 @@ class NodeCreate(BaseModel):
     probe: bool = True
 
 
+# W4.3 B1: Patrón permitido para token_ref (misma regla que en drivers/proxmox.py)
+_TOKEN_REF_PATTERN = re.compile(r"^(PVE_TOKEN__|HARVESTER_TOKEN__)[A-Za-z0-9_]+$")
+_TOKEN_REF_LEGACY = "HARVESTER_TOKEN_VAL"
+
+
 @app.post("/admin/nodes", dependencies=[Depends(admin_auth)])
 async def admin_create_node(body: NodeCreate):
     """Alta de un nodo. F1: hace probe() antes de ponerlo online.
@@ -2505,6 +2526,10 @@ async def admin_create_node(body: NodeCreate):
     - Si probe=True (default) y el probe falla, el nodo queda 'offline'
       con el motivo en 'health'.
     - kinds sin IMPLEMENTED no son candidatos en _pick_node.
+
+    W4.3 B1:
+    - token_ref restringido a PVE_TOKEN__* o HARVESTER_TOKEN__* (evita exfiltración).
+    - pve_node: si vacío, se autodescubre con GET /nodes en el probe.
     """
     valid_kinds = set(_PROVIDER_KINDS.keys()) | {"fake"}
     if body.kind not in valid_kinds:
@@ -2513,6 +2538,12 @@ async def admin_create_node(body: NodeCreate):
         raise HTTPException(400, "id debe ser [a-z0-9-] (max 31)")
     if body.kind != "fake" and body.endpoint and not body.endpoint.startswith("http"):
         raise HTTPException(400, "endpoint debe ser una URL http(s)")
+
+    # W4.3 B1: Validar token_ref (evita exfiltración de secretos arbitrarios)
+    if body.token_ref:
+        if body.token_ref != _TOKEN_REF_LEGACY and not _TOKEN_REF_PATTERN.match(body.token_ref):
+            raise HTTPException(400, f"token_ref '{body.token_ref}' no permitido; "
+                                     f"debe ser PVE_TOKEN__<suffix> o HARVESTER_TOKEN__<suffix>")
 
     # Defaults de red del nodo si no se especifican
     net_bridge = body.net_bridge or BRIDGE
@@ -2530,21 +2561,45 @@ async def admin_create_node(body: NodeCreate):
 
     initial_status = "online"
     health_reason = ""
+    # W4.3 B1: pve_node autodescubrimiento si vacío
+    pve_node = body.pve_node.strip() if body.pve_node else ""
+    discovered_pve_node = ""
 
     # F1: probe del nodo antes de ponerlo online
     if body.probe and body.kind != "harvester":
         try:
             # Crear fila temporal para poder instanciar el driver
+            # W4.3 B1: incluir pve_node si se especificó
             temp_row = {
                 "id": body.id, "kind": body.kind, "endpoint": body.endpoint,
-                "token_ref": body.token_ref
+                "token_ref": body.token_ref, "pve_node": pve_node or "proxmox"
             }
             drv = drivers.driver_for(temp_row)
+
+            # W4.3 B1: Si pve_node está vacío y es un nodo PVE, autodescubrir
+            if body.kind == "pve" and not pve_node:
+                try:
+                    # Consultar /nodes para obtener la lista de nodos del cluster
+                    nodes_resp = await drv._get("/nodes")
+                    nodes_data = nodes_resp.get("data") or []
+                    if isinstance(nodes_data, list):
+                        node_names = [n.get("node") for n in nodes_data if n.get("node")]
+                        if len(node_names) == 1:
+                            discovered_pve_node = node_names[0]
+                        elif len(node_names) > 1:
+                            raise HTTPException(400, f"pve_node vacío y hay múltiples nodos en el cluster: "
+                                                     f"{', '.join(node_names)}. Especificá pve_node.")
+                except drivers.DriverError as e:
+                    # Si falla la consulta de nodos, usar el default
+                    pass
+
             if hasattr(drv, "probe"):
                 await drv.probe()
             # Probe OK -> online
             initial_status = "online"
             health_reason = "probe_ok"
+        except HTTPException:
+            raise  # Re-raise HTTP errors (como el de múltiples nodos)
         except Exception as e:
             # Probe falló -> offline con motivo
             initial_status = "offline"
@@ -2554,11 +2609,14 @@ async def admin_create_node(body: NodeCreate):
         initial_status = "offline"
         health_reason = "pending_manual_validation"
 
+    # W4.3 B1: Usar el pve_node descubierto si no se especificó uno
+    final_pve_node = pve_node or discovered_pve_node or "proxmox"
+
     with db() as c:
         c.execute("""INSERT INTO nodes (id, kind, endpoint, token_ref, capacity_cpu,
                                         capacity_ram_mb, capacity_disk_gb, gpus, status,
-                                        net_bridge, net_gw, net_prefix, health)
-                     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                                        net_bridge, net_gw, net_prefix, health, pve_node)
+                     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                      ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,
                         endpoint=excluded.endpoint, token_ref=excluded.token_ref,
                         capacity_cpu=excluded.capacity_cpu,
@@ -2569,10 +2627,12 @@ async def admin_create_node(body: NodeCreate):
                         net_gw=excluded.net_gw,
                         net_prefix=excluded.net_prefix,
                         health=excluded.health,
-                        status=excluded.status""",
+                        status=excluded.status,
+                        pve_node=excluded.pve_node""",
                   (body.id, body.kind, body.endpoint, body.token_ref,
                    body.capacity_cpu, body.capacity_ram_mb, body.capacity_disk_gb,
-                   body.gpus, initial_status, net_bridge, net_gw, net_prefix, health_reason))
+                   body.gpus, initial_status, net_bridge, net_gw, net_prefix, health_reason,
+                   final_pve_node))
     return _node_row(body.id)
 
 

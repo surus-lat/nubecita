@@ -677,3 +677,86 @@ Evidencia de rojo→verde en `docs/hardening/w4.2-red.txt`.
 | _claim_free_gpu vuelve a "pve-1" fijo | MATADO | test_gpu_se_reserva_en_el_nodo_elegido |
 | Crédito solo mira la VM nueva | MATADO | test_rafaga_credito_alcanza_para_una |
 | Tick no reconsulta nodos offline | MATADO | test_offline_sin_tocar_vms_y_vuelve |
+
+
+## W4.3: Cierre de cold review W4 + bloqueante F1
+
+**Fecha:** 2026-12-02
+**Branch:** feat/scheduler
+
+### Resumen
+
+W4.3 cierra los hallazgos de la cold review W4 (w4-review.md):
+- B1: Token multinodo en ProxmoxDriver (bloqueante F1)
+- B2: Heartbeat CAS para evitar pisar decisiones del admin
+- B3: 3 mutantes sobrevivientes de la review
+
+### B1: Token multinodo en ProxmoxDriver
+
+**Problema verificado en el código:**
+- `self._token_val = _PVE_TOKEN_VAL` usaba el global siempre
+- `self._node_name = "proxmox"` estaba fijo
+- Por eso el procedimiento de docs/operar-nodos.md NO funcionaba
+
+**Fix:**
+- **Token:** Si hay `token_ref`, se lee el env con ese nombre (formato completo
+  `user@realm!tokenid=uuid`). Si falta token_ref, solo para pve-1 y por compat,
+  se usan los globales actuales. El header queda byte-idéntico al de hoy.
+  Un nodo con token_ref que apunta a un env inexistente falla con motivo claro
+  (no cae al token global).
+
+- **token_ref restringido:** Solo acepta `^(PVE_TOKEN__|HARVESTER_TOKEN__)[A-Za-z0-9_]+$`
+  o `HARVESTER_TOKEN_VAL` (legacy). Otros valores dan 400 (evita exfiltración
+  de secretos arbitrarios vía probe a endpoint malicioso).
+
+- **pve_node:** Nueva columna (default 'proxmox', migración idempotente). En el
+  alta, si viene vacío, se autodescubre con `GET /nodes` en el probe. Si hay
+  exactamente un nodo, se usa ese; si hay más, error con la lista.
+
+**Test:** `TestMultinodoHeadersViaFakeServer` - servidor HTTP fake en localhost
+que registra el header Authorization y responde `/nodes` y `/version`. Se dan
+de alta 2 nodos PVE con tokens distintos y se verifica que cada uno manda SU
+token y usa SU pve_node en los paths.
+
+### B2: Heartbeat CAS para evitar pisar al admin
+
+**Problema de la review:**
+El tick puede pisar una decisión manual del admin si el nodo estaba `offline`
+por heartbeat, el tick lee la fila, el admin cambia el `health` manualmente,
+y luego el tick termina con probe OK y escribe `status='online'`.
+
+**Fix:**
+- La recuperación usa `WHERE id=? AND status='offline' AND health LIKE 'probe_failed%'`
+  (CAS sobre el estado leído)
+- El pase a offline usa `WHERE id=? AND status IN ('online','drain')`
+- Si el admin cambió el health/status entre el SELECT y el UPDATE, el tick
+  no pisa la decisión del admin
+
+**Test determinista:** `TestHeartbeatCAS.test_recovery_uses_cas_on_health` -
+el admin cambia el health durante el probe (monkeypatch). El tick no pisa al admin.
+
+### B3: Mutantes sobrevivientes
+
+| Mutante | Test que lo mata |
+|---------|------------------|
+| `_row_node_id` devuelve None | `TestRowNodeIdNone.test_historic_row_without_node_id_uses_pve1` |
+| Heartbeat recovery sin CAS | `TestHeartbeatCAS.test_recovery_uses_cas_on_health` |
+| 402/403 invertidos | `Test402vs403Codes.test_402_in_atomic_check` |
+
+### Documentación actualizada
+
+- `docs/operar-nodos.md`: Procedimiento corregido con token_ref y pve_node
+
+### No verificado
+
+- **PVE real multinodo:** El test usa servidor fake local. La operación contra
+  PVE real queda NO verificada (requiere un segundo nodo PVE físico).
+
+### Tests
+
+Ver `test_w43.py` - 16 tests que FALLAN en d35c29f (el commit base).
+Evidencia de rojo en `docs/hardening/w4.3-red.txt`.
+
+### Mutation testing (W4.3)
+
+3 mutantes adicionales, todos matados (ver `scripts/mutants_w4.sh`).

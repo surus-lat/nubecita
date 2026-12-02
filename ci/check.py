@@ -360,6 +360,7 @@ def main():
         ("test_w73.py", "test_w73"),  # W7.3: MITM altera respuesta firmada
         ("test_harvester.py", "test_harvester"),
         ("test_tickets.py", "test_tickets"),
+        ("test_site.py", "test_site"),  # landing en / + consola en /consola
     ]
     for test_file, name in tests:
         try:

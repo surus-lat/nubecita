@@ -2147,11 +2147,45 @@ def admin_auth(authorization: str = Header(default="")):
         raise HTTPException(403, "invalid admin token")
 
 WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
+# Landing pública (website/public): un solo sitio con la consola.
+#   /          -> landing (si no está deployada, cae a la consola: nada se rompe)
+#   /consola   -> SPA de la consola (web/index.html)
+LANDING_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "website", "public")
+# Allowlist explícita: nunca servir paths arbitrarios del árbol.
+LANDING_FILES = {
+    "support.js": "application/javascript",
+    "assets/favicon.svg": "image/svg+xml",
+    "assets/og.png": "image/png",
+}
 
 @app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
 def index():
     from fastapi.responses import FileResponse
+    landing = os.path.join(LANDING_DIR, "index.html")
+    if os.path.exists(landing):
+        return FileResponse(landing, media_type="text/html")
     return FileResponse(os.path.join(WEB_DIR, "index.html"))
+
+@app.api_route("/consola", methods=["GET", "HEAD"], include_in_schema=False)
+@app.api_route("/consola/", methods=["GET", "HEAD"], include_in_schema=False)
+def consola():
+    from fastapi.responses import FileResponse
+    return FileResponse(os.path.join(WEB_DIR, "index.html"), media_type="text/html")
+
+def _landing_file(rel):
+    from fastapi.responses import FileResponse
+    p = os.path.join(LANDING_DIR, rel)
+    if rel not in LANDING_FILES or not os.path.exists(p):
+        raise HTTPException(404, "not found")
+    return FileResponse(p, media_type=LANDING_FILES[rel])
+
+@app.get("/support.js", include_in_schema=False)
+def landing_support_js():
+    return _landing_file("support.js")
+
+@app.get("/assets/{name}", include_in_schema=False)
+def landing_asset(name: str):
+    return _landing_file("assets/" + name)
 
 @app.get("/app-admin.js", include_in_schema=False)
 def app_admin_js():

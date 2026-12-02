@@ -242,9 +242,13 @@ la persona → ve lo mismo de siempre</p></div>
 <div style="flex:1 1 auto;display:flex;justify-content:center"><a href="https://surus.lat" target="_blank" rel="noopener noreferrer" style="font:400 13px 'IBM Plex Mono',monospace;white-space:nowrap;color:rgba(36,26,58,.55);padding:6px 10px" style-hover="color:#241a3a">by SURUS</a></div>
 <span style="display:flex;align-items:center;gap:14px"><span>Hecho en Argentina</span><a href="https://github.com/surus-lat/nubecita" target="_blank" rel="noopener noreferrer" aria-label="Nubecita en GitHub" style="display:flex;align-items:center;opacity:.75" style-hover="opacity:1"><svg viewBox="0 0 16 16" width="20" height="20" aria-hidden="true" style="display:block;fill:#241a3a"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.88.51-1.08-1.78-.2-2.91-.88-2.91-2.77 0-.54.19-1.05.51-1.45-.05-.12-.22-.63.05-1.31 0 0 .61-.19 2 .75a4.9 4.9 0 0 1 2.66 0c1.39-.95 2-.75 2-.75.27.68.1 1.19.05 1.31.32.4.51.9.51 1.45 0 1.9-1.13 2.57-2.92 2.77.29.26.55.75.55 1.52 0 1.09-.01 1.97-.01 2.24 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"></path></svg></a></span>
 </div>
+<div id="buildline" style="display:flex;align-items:center;justify-content:center;gap:10px;flex-wrap:wrap;padding:0 18px 16px;font:400 11px/1.4 'IBM Plex Mono',monospace;letter-spacing:.02em;color:rgba(36,26,58,.55)"><a href="https://github.com/surus-lat/nubecita" target="_blank" rel="noopener noreferrer" style="color:inherit;text-decoration:none;border-bottom:1px solid rgba(36,26,58,.25);padding-bottom:1px">colab</a><span aria-hidden="true">·</span><span id="buildid">build</span></div>
 </footer>
 </div>
 </x-dc>
+<script>
+fetch("/api/brand").then(r=>r.json()).then(d=>{const el=document.getElementById("buildid");if(el&&d&&d.commit_id)el.textContent="#"+String(d.commit_id).slice(0,7);}).catch(()=>{});
+</script>
 <script type="text/x-dc" data-dc-script>
 class Component extends DCLogic {
   state = { tick: 0, narrow: false, wide: true, active: '1', prog: 0, barsOn: false, pulse: 0, happy: false, pIdx: 0, pBar: false, pManual: false };

@@ -194,6 +194,18 @@ class AgentDriver:
         result = await self._wait_ack(cmd_id)
         return result
 
+    async def suspend(self, vmid: int, kind: str = "") -> dict:
+        """W6: Suspende (pausa) una VM running."""
+        cmd_id = self._enqueue_command("suspend", {"vmid": vmid})
+        result = await self._wait_ack(cmd_id)
+        return result
+
+    async def resume(self, vmid: int, kind: str = "") -> dict:
+        """W6: Reanuda una VM pausada."""
+        cmd_id = self._enqueue_command("resume", {"vmid": vmid})
+        result = await self._wait_ack(cmd_id)
+        return result
+
     async def destroy(self, vmid: int, kind: str = "") -> None:
         """Destruye una VM."""
         cmd_id = self._enqueue_command("delete", {"vmid": vmid})

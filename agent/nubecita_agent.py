@@ -104,6 +104,24 @@ class FakeRuntime:
         self._vms[vmid] = "stopped"
         return {"vmid": vmid, "status": "stopped"}
 
+    def suspend(self, vmid: int) -> dict:
+        """W6: Suspende (pausa) una VM running."""
+        if vmid not in self._vms:
+            return {"vmid": vmid, "error": "not found"}
+        if self._vms[vmid] != "running":
+            return {"vmid": vmid, "error": f"cannot suspend from {self._vms[vmid]}"}
+        self._vms[vmid] = "paused"
+        return {"vmid": vmid, "status": "paused"}
+
+    def resume(self, vmid: int) -> dict:
+        """W6: Reanuda una VM pausada."""
+        if vmid not in self._vms:
+            return {"vmid": vmid, "error": "not found"}
+        if self._vms[vmid] != "paused":
+            return {"vmid": vmid, "error": f"cannot resume from {self._vms[vmid]}"}
+        self._vms[vmid] = "running"
+        return {"vmid": vmid, "status": "running"}
+
     def delete(self, vmid: int) -> dict:
         if vmid in self._vms:
             del self._vms[vmid]
@@ -472,6 +490,14 @@ class Agent:
                 return True, result
             elif op == "stop":
                 result = self.runtime.stop(args.get("vmid"))
+                return True, result
+            elif op == "suspend":
+                # W6: suspend (pausa) una VM running
+                result = self.runtime.suspend(args.get("vmid"))
+                return True, result
+            elif op == "resume":
+                # W6: resume una VM pausada
+                result = self.runtime.resume(args.get("vmid"))
                 return True, result
             elif op == "delete":
                 result = self.runtime.delete(args.get("vmid"))

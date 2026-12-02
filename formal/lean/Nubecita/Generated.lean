@@ -8,6 +8,7 @@ inductive Status where
   | provisioning
   | running
   | stopped
+  | paused
   | deleting
   | deleted
   | failed
@@ -20,6 +21,8 @@ inductive Event where
   | start
   | stop
   | billing_stop
+  | suspend
+  | resume
   | delete_request
   | delete_complete
   | force_delete
@@ -32,25 +35,29 @@ def transitions : List (Event × Status × Status) := [
   (Event.billing_stop, Status.running, Status.stopped),
   (Event.cleanup_failed, Status.deleted, Status.deleting),
   (Event.delete_complete, Status.deleting, Status.deleted),
+  (Event.delete_request, Status.paused, Status.deleting),
   (Event.delete_request, Status.provisioning, Status.deleting),
   (Event.delete_request, Status.running, Status.deleting),
   (Event.delete_request, Status.stopped, Status.deleting),
   (Event.force_delete, Status.deleting, Status.deleted),
   (Event.force_delete, Status.failed, Status.deleted),
+  (Event.force_delete, Status.paused, Status.deleted),
   (Event.force_delete, Status.provisioning, Status.deleted),
   (Event.force_delete, Status.running, Status.deleted),
   (Event.force_delete, Status.stopped, Status.deleted),
   (Event.gone_from_backend, Status.running, Status.deleted),
   (Event.provision_fail, Status.provisioning, Status.failed),
   (Event.provision_ok, Status.provisioning, Status.running),
+  (Event.resume, Status.paused, Status.running),
   (Event.start, Status.stopped, Status.running),
-  (Event.stop, Status.running, Status.stopped)
+  (Event.stop, Status.running, Status.stopped),
+  (Event.suspend, Status.running, Status.paused)
 ]
 
 -- Conjuntos con nombre
 def terminal : List Status := [Status.deleted, Status.failed]
-def live_for_quota : List Status := [Status.provisioning, Status.running]
-def occupies_node : List Status := [Status.deleting, Status.provisioning, Status.running, Status.stopped]
+def live_for_quota : List Status := [Status.paused, Status.provisioning, Status.running]
+def occupies_node : List Status := [Status.deleting, Status.paused, Status.provisioning, Status.running, Status.stopped]
 def billable : List Status := [Status.running]
 def ssh_reachable : List Status := [Status.provisioning, Status.running, Status.stopped]
 

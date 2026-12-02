@@ -1,0 +1,5 @@
+scheduler acepta shared sin interruptible: MATADO
+suspend a VM no interrumpible: MATADO
+paused antes del ack: MATADO
+paused facturable: MATADO
+sin descuento interrumpible: MATADO

@@ -105,13 +105,16 @@ class TestSets(unittest.TestCase):
     """Tests de los conjuntos con nombre."""
 
     def test_live_for_quota(self):
-        self.assertEqual(lifecycle.LIVE_FOR_QUOTA, {'running', 'provisioning'})
+        # W6: paused cuenta para cuota (la VM sigue reservada)
+        self.assertEqual(lifecycle.LIVE_FOR_QUOTA, {'running', 'provisioning', 'paused'})
 
     def test_occupies_node(self):
         # W2.7: failed NO ocupa nodo (el rollback de provisioning ya destruyo la VM en el backend)
-        self.assertEqual(lifecycle.OCCUPIES_NODE, {'provisioning', 'running', 'stopped', 'deleting'})
+        # W6: paused ocupa capacidad del nodo
+        self.assertEqual(lifecycle.OCCUPIES_NODE, {'provisioning', 'running', 'stopped', 'paused', 'deleting'})
 
     def test_billable(self):
+        # W6: paused NO es facturable (el dueño está usando la máquina)
         self.assertEqual(lifecycle.BILLABLE, {'running'})
 
     def test_ssh_reachable_excludes_deleting(self):

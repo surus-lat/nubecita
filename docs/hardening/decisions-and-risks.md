@@ -1166,3 +1166,112 @@ Configuraciones:
 - Transit/re-exportación de capacidad
 - GPU en federación
 - Datos/volúmenes compartidos
+
+
+## W7.1: Federación real (cliente → consumer → provider → VM)
+
+**Fecha:** 2026-12-02
+**Branch:** feat/scheduler
+
+### Resumen
+
+W7.1 completa el camino real de un cliente de nubecita A que crea una VM que
+se ejecuta físicamente en nubecita B. Levanta DOS nubecitas reales con uvicorn
+(DBs y claves propias) y verifica el flujo completo.
+
+### Qué se cambió
+
+#### 1. FederatedDriver completo
+
+- `drivers/federated.py`: HTTP firmado al par para create/start/stop/delete
+- Verifica firma de respuestas (OBLIGATORIO)
+- `_get_delegation_by_local_vmid()` para operaciones sobre VMs existentes
+
+#### 2. Integración con scheduler y POST /vm
+
+- `federated` registrado en `_PROVIDER_KINDS`
+- `_next_vmid` maneja nodos federated (vmid local, no consulta backend)
+- `_ssh_target_for_vm` branch para nodos federated (lee ssh_reach de delegación)
+- `_require_supported_node` acepta kind='federated'
+- `_provision_vm_bg` branch federated que crea delegación y hace polling
+
+#### 3. Provider usa el camino real (job queue)
+
+- `fed_create_delegation` usa BEGIN IMMEDIATE + INSERT + jobqueue.enqueue
+- El worker ejecuta `_provision_vm_bg` con el driver del nodo local
+- Responde `status: provisioning`; consumer hace polling
+
+#### 4. Respuestas firmadas en /fed/v1/*
+
+- `_fed_signed_response()` helper para firmar JSON
+- Todos los endpoints de federación firman sus respuestas
+- Consumer verifica firma de respuesta (sin firma → DriverError 401)
+
+#### 5. UsageReports (ledger bilateral)
+
+- Provider emite reportes cada `FED_USAGE_INTERVAL` segundos
+- Firma con su clave de instancia sobre `compute_entry_hash`
+- Consumer verifica firma Y cadena de hashes (`prev_hash`)
+- Consumer contra-firma y devuelve la contra-firma
+- Ambos guardan el asiento con las dos firmas
+
+#### 6. Refresco de delegaciones (paused)
+
+- `_fed_heartbeat_tick()` consulta GET /fed/v1/delegations para cada delegación
+- Refleja estado (running, paused, stopped, failed) vía lifecycle
+- Par muerto: `FED_PEER_DEAD_SECONDS` → VM failed vía `peer_lost`
+
+#### 7. Evento lifecycle `peer_lost`
+
+- Nuevo evento: running/paused/stopped → failed
+- Para VMs federadas cuando el par no responde
+
+### Decisiones de diseño
+
+#### 1. vmid local para VMs federadas
+
+**Decisión:** El consumer asigna un vmid LOCAL de su pool para la VM federada.
+El provider asigna otro vmid (también local) para la VM física.
+
+**Justificación:** El vmid del consumer es para su ledger y facturación. El
+vmid del provider es para su backend (agente/PVE). No hace falta sincronizarlos.
+
+#### 2. Tope de deuda con costo estimado
+
+**Decisión:** `deuda + costo_estimado > max_debt`, no solo `deuda >= max_debt`.
+
+**Justificación:** Evita que el consumer pueda siempre crear una VM más cuando
+la deuda actual está justo en el límite.
+
+#### 3. Polling desde consumer durante provisioning
+
+**Decisión:** Después de crear la delegación, el consumer hace polling de
+GET /fed/v1/delegations/{id} hasta running o failed.
+
+**Justificación:** El provider puede tardar en provisionar (crear VM, esperar
+arranque). El consumer no puede bloquear su request indefinidamente.
+
+### Tests
+
+- `test_w71.py`: 10 tests con dos nubecitas reales (uvicorn, DBs propias)
+- Evidencia de rojo en `docs/hardening/w7.1-red.txt`
+
+### Mutation testing (`scripts/mutants_w7.sh`)
+
+7 mutantes adicionales para W7.1:
+1. federated fuera de PROVIDER_KINDS → MATADO
+2. consumer acepta respuesta sin firma → MATADO
+3. consumer no verifica firma UsageReport → MATADO
+4. consumer no verifica prev_hash → MATADO
+5. refresco no refleja paused → MATADO
+6. par muerto no falla VM → MATADO
+7. tope deuda sin costo estimado → MATADO
+
+### Qué queda NO verificado en real
+
+- **Dos instituciones en redes distintas:** el test usa localhost
+- **HTTPS real:** el test usa `FED_ALLOW_HTTP_FOR_TESTS=1`
+- **SSH real cruzando redes:** el gateway SSH no está configurado en el test
+- **Settlement real:** solo se verifica que el ledger tiene asientos confirmados
+- **GPU en federación:** fuera del alcance
+- **Transit (delegación a un tercer par):** prohibido en v1

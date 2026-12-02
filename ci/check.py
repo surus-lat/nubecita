@@ -354,6 +354,7 @@ def main():
         ("test_w62.py", "test_w62"),  # W6.2: dedup vmid exacto
         ("test_w7.py", "test_w7"),  # W7: federación
         ("test_w7_e2e.py", "test_w7_e2e"),  # W7: e2e federación
+        ("test_w71.py", "test_w71"),  # W7.1: federación real (dos nubecitas)
         ("test_harvester.py", "test_harvester"),
         ("test_tickets.py", "test_tickets"),
     ]

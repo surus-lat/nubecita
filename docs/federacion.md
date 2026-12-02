@@ -128,10 +128,69 @@ Firmar el acta o transferir dinero queda FUERA del sistema.
 
 ### VM federada desaparece
 
-Si el provider desaparece por más de 5 minutos, la VM del consumer pasa a
-`failed`. No se cobra más. El usuario recibe una notificación por WebSocket.
+Si el provider desaparece por más de `FED_PEER_DEAD_SECONDS` (default 300s),
+la VM del consumer pasa a `failed`. No se cobra más. El usuario recibe una
+notificación por WebSocket.
 
 ### Discrepancia en el ledger
 
 Si el consumer detecta una discrepancia, el asiento queda como `disputed`.
 Se resuelve entre admins mirando los logs de ambas partes.
+
+## Configuración de entorno
+
+| Variable | Default | Descripción |
+|----------|---------|-------------|
+| `FED_INSTANCE_KEY_FILE` | `/opt/cloudapi/instance.key` | Archivo de la clave Ed25519 |
+| `FED_ALLOW_HTTP_FOR_TESTS` | `0` | `1` permite HTTP (solo para tests) |
+| `FED_MAX_SKEW_SECONDS` | `300` | Skew máximo de reloj para firmas |
+| `FED_REQUEST_TIMEOUT` | `30` | Timeout de requests entre instancias |
+| `FED_PEER_DEAD_SECONDS` | `300` | Segundos sin respuesta para marcar par muerto |
+| `FED_USAGE_INTERVAL` | `3600` | Segundos entre UsageReports |
+
+## Flujo técnico (W7.1)
+
+### Cliente crea VM interrumpible
+
+1. `POST /vm` del cliente de A (consumer)
+2. Scheduler de A elige nodo `federated-{B}` (no hay capacidad local)
+3. `_provision_vm_bg` crea delegación:
+   - Insert en `fed_delegations` con `local_vmid` del pool de A
+   - Request firmado `POST /fed/v1/delegations` a B
+4. B recibe, verifica firma, crea VM local:
+   - Insert en `fed_delegations` con `local_vmid` del pool de B
+   - Enqueue job de provisioning (misma cola que POST /vm)
+   - Responde `status: provisioning`
+5. Worker de B ejecuta `_provision_vm_bg` con driver del nodo (agent/pve)
+6. A hace polling de `GET /fed/v1/delegations/{id}` hasta `running`
+7. A actualiza su `fed_delegations.ssh_reach_json` con el `ssh_reach` de B
+8. `_ssh_target_for_vm` de A devuelve el `ssh_reach` del provider
+
+### Dueño-primero (W6) en nodo federado
+
+1. El agente del provider reporta `owner_active: true`
+2. Provider suspende la VM (QMP `stop`)
+3. Heartbeat de A consulta `GET /fed/v1/delegations/{id}`, recibe `status: paused`
+4. `_fed_heartbeat_tick` hace `lifecycle.transition(..., event='suspend')`
+5. El cliente de A ve su VM pausada (no se cobra mientras está pausada)
+6. Cuando el dueño se va, el provider hace resume → A refleja `running`
+
+### UsageReport y ledger
+
+1. Cada `FED_USAGE_INTERVAL`, B calcula créditos por delegación running
+2. B firma el hash del asiento con su clave de instancia
+3. B envía `POST /fed/v1/usage-reports` a A
+4. A verifica:
+   - Firma del body contra `entry_hash`
+   - `prev_hash` coincide con el hash del último asiento
+   - `seq` es el esperado
+5. A contra-firma y guarda el asiento con ambas firmas
+6. A devuelve la contra-firma a B
+7. B guarda el asiento con ambas firmas (ledger en ambos lados)
+
+### Par muerto
+
+1. A no puede contactar a B por `FED_PEER_DEAD_SECONDS`
+2. `_fed_heartbeat_tick` hace `lifecycle.transition(..., event='peer_lost')`
+3. La VM pasa a `failed` y deja de cobrarse
+4. El nodo `federated-{B}` pasa a `offline` con `health='peer_dead'`

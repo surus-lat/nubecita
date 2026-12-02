@@ -88,4 +88,84 @@ mutant "peer opera delegacion ajena" \
     '"SELECT \* FROM fed_delegations WHERE delegation_id=\? AND peer_id=\?"' \
     '"SELECT * FROM fed_delegations WHERE delegation_id=?"'
 
-echo "=== Fin mutantes W7 ==="
+# ═══════════════════════════════════════════════════════════════════════════
+# W7.1: Mutantes adicionales
+# ═══════════════════════════════════════════════════════════════════════════
+
+run_test_w71() {
+    local name="$1"
+    CLOUDAPI_DB=/tmp/mut-$$.db FED_INSTANCE_KEY_FILE=/tmp/mut-$$.key FED_ALLOW_HTTP_FOR_TESTS=1 \
+        timeout 180 $PYTHON test_w71.py -v 2>/dev/null
+    return $?
+}
+
+mutant_w71() {
+    local name="$1"
+    local file="$2"
+    local orig="$3"
+    local mut="$4"
+
+    echo -n "$name: "
+
+    # Apply mutation
+    sed -i "s|$orig|$mut|g" "$file"
+
+    # Run tests
+    if run_test_w71 "$name"; then
+        echo "SOBREVIVE (BAD)"
+        # Revert
+        sed -i "s|$mut|$orig|g" "$file"
+        return 1
+    else
+        echo "MATADO"
+        # Revert
+        sed -i "s|$mut|$orig|g" "$file"
+        return 0
+    fi
+}
+
+echo "=== Mutantes W7.1 ==="
+
+# W7.1-1: federated fuera de _PROVIDER_KINDS (implemented=False)
+mutant_w71 "federated fuera de PROVIDER_KINDS" \
+    "app.py" \
+    '_PROVIDER_KINDS\["federated"\] = FederatedDriver' \
+    '# MUTADO: _PROVIDER_KINDS["federated"] = FederatedDriver'
+
+# W7.1-2: consumer acepta respuesta sin firma
+mutant_w71 "consumer acepta respuesta sin firma" \
+    "drivers/federated.py" \
+    'if not resp_sig:' \
+    'if False and not resp_sig:'
+
+# W7.1-3: consumer no verifica firma del UsageReport
+mutant_w71 "consumer no verifica firma UsageReport" \
+    "app.py" \
+    'if not federation.verify_signature(peer_row\["public_key"\], entry_hash.encode(), body.signature):' \
+    'if False and not federation.verify_signature(peer_row["public_key"], entry_hash.encode(), body.signature):'
+
+# W7.1-4: consumer no verifica prev_hash
+mutant_w71 "consumer no verifica prev_hash" \
+    "app.py" \
+    'if body.prev_hash != expected_prev:' \
+    'if False and body.prev_hash != expected_prev:'
+
+# W7.1-5: refresco no refleja paused
+mutant_w71 "refresco no refleja paused" \
+    "app.py" \
+    'elif remote_status == "paused" and local_status == "running":' \
+    'elif False and remote_status == "paused" and local_status == "running":'
+
+# W7.1-6: par muerto no falla la VM
+mutant_w71 "par muerto no falla VM" \
+    "app.py" \
+    "if age > FED_PEER_DEAD_SECONDS:" \
+    "if False and age > FED_PEER_DEAD_SECONDS:"
+
+# W7.1-7: tope de deuda con >= sin costo nuevo
+mutant_w71 "tope deuda sin costo estimado" \
+    "app.py" \
+    'if balance\["total_credits"\] + estimated_cost > peer_row\["max_debt_credits"\]:' \
+    'if balance["total_credits"] >= peer_row["max_debt_credits"]:'
+
+echo "=== Fin mutantes W7.1 ==="

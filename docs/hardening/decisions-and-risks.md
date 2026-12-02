@@ -1,0 +1,476 @@
+# W1: Hardening del ciclo de vida de recursos — Decisiones y Riesgos
+
+**Fecha:** 2026-12-02
+**Branch:** feat/scheduler
+
+## Resumen
+
+W1 implementa un módulo `lifecycle.py` como OWNER único del ciclo de vida de VMs,
+reemplazando los 16 `UPDATE resources SET status` dispersos en 9 funciones de app.py.
+El módulo define una máquina de estados formal con transiciones CAS (compare-and-swap)
+que eliminan las carreras de estado documentadas en los mapas de hallazgos.
+
+## Qué se cambió
+
+### 1. `lifecycle.py` — Módulo de máquina de estados
+
+- **Status**: `provisioning`, `running`, `stopped`, `deleting`, `deleted`, `failed`
+- **Events**: 10 eventos con transiciones definidas en tabla `TRANSITIONS`
+- **Conjuntos con nombre**: `LIVE_FOR_QUOTA`, `OCCUPIES_NODE`, `BILLABLE`, `SSH_REACHABLE`, `TERMINAL`
+- **`transition(conn, ...)`**: UPDATE atómico con CAS (solo modifica si el estado actual está en la lista permitida)
+
+### 2. Migraciones en app.py
+
+| Hallazgo | Cambio |
+|----------|--------|
+| A-13 | Stop por saldo usa `_pve_detect_kind` para elegir endpoint qemu/lxc |
+| A-14 | Stop físico ANTES de la transición; si falla, el ledger queda `running` |
+| A-1/A-2/A-16 | Débitos y créditos atómicos con `UPDATE ... SET credits = MAX(credits - ?, 0) RETURNING` |
+| A-23 | `created_at` se parsea como UTC con `calendar.timegm`, no `mktime` |
+| A-15 | `_reconcile_running_vs_pve`: 3 sweeps consecutivos sin la VM → `gone_from_backend` |
+| A-10 | `_admin_vm_action` escribe el estado OBSERVADO; timeout indica operación no confirmada |
+| A-9 | Provisioning fallido se persiste como `failed` (antes: `deleted`) |
+| A-20 | `gw_user` usa `SSH_REACHABLE` (excluye `deleting`) |
+| A-18 | Rollback de provisioning fallido llama `sshgw_down` |
+
+### 3. Tests
+
+- `test_lifecycle.py`: Tabla de transiciones, CAS, conjuntos
+- `test_billing.py`: A-13, A-14, A-1/A-2, A-23, A-15 con fakes de PVE
+- `test_tickets.py`: Puerto efímero, health-check JSON, credenciales admin seed
+
+### 4. CI (`ci/check.py`)
+
+- Corre todos los tests (scheduler, lifecycle, billing, harvester, tickets)
+- Ratchet: 0 `UPDATE resources SET status` para VMs fuera de lifecycle
+- Lean: `export --check` y `lake build` si está disponible
+
+### 5. Formal (Lean 4)
+
+- `scripts/export_state_tables.py`: Genera `formal/lean/Nubecita/Generated.lean`
+- Teoremas verificados:
+  - Nada vuelve a `provisioning`
+  - Todo evento se usa
+  - Estados terminales (`deleted`, `failed`) solo salen por transiciones documentadas
+  - Todo estado activo alcanza un terminal
+- `scripts/lean_mutants.py`: 5 mutaciones, todas detectadas (5/5)
+
+## Decisiones de diseño
+
+### 1. `failed` como estado terminal persistido
+
+**Decisión:** Persistir `failed` en lugar de `deleted` para provisioning fallido.
+
+**Justificación:** Permite distinguir VMs que fallaron de VMs borradas normalmente.
+El vmid se recicla igual (`TERMINAL` incluye ambos), pero el status_reason
+queda para diagnóstico.
+
+### 2. Contador `gone_sweep_count` en columna
+
+**Decisión:** Usar columna `gone_sweep_count` en resources (no memoria).
+
+**Justificación:** Si el proceso reinicia, la memoria se pierde y la VM nunca
+se marcaría gone_from_backend. La columna persiste entre reinicios.
+
+### 3. Containers sin migrar (W2)
+
+**Decisión:** Los 6 `UPDATE resources SET status` de containers siguen usando
+UPDATE directo. El ratchet solo cuenta writes de VMs.
+
+**Justificación:** Scope de W1 es VMs. Los containers no tienen el mismo
+nivel de criticidad (no hay billing, no hay GPU).
+
+### 4. `cleanup_failed`: deleted → deleting
+
+**Decisión:** Mantener la arista `cleanup_failed` que permite re-abrir una fila
+`deleted` a `deleting` cuando el cleanup físico falló.
+
+**Justificación:** Es el caso real del bg task que muere post-delete: la fila
+queda `deleted` pero la VM sigue viva en PVE. El sweep la re-abre y reintenta.
+
+## Qué queda abierto
+
+| Hallazgo | Estado | Notas |
+|----------|--------|-------|
+| A-4/A-5 | ABIERTO | Cuota check-then-act — requiere transacción serializable |
+| A-8 | ABIERTO | Cola durable para provisioning — sin prioridad (ROADMAP S0.4) |
+| A-19 | ABIERTO | WS broadcast con client_id visible a otros — privacidad |
+| A-21 | ABIERTO | Servicios (containers): guards de estado, UNIQUE(ref_id) |
+| A-22 | ABIERTO | Cloudflare tunnel read-modify-write — bajo riesgo actual |
+
+## Riesgos de deploy
+
+### 1. Migración de columnas
+
+La migración agrega:
+- `status_reason TEXT`
+- `gone_sweep_count INTEGER DEFAULT 0`
+
+**Mitigación:** `ALTER TABLE ADD COLUMN` es idempotente en SQLite y no bloquea.
+El código verifica si la columna existe antes de agregarla.
+
+### 2. Estado `failed` nuevo
+
+VMs que antes quedaban `deleted` ahora quedan `failed`.
+
+**Mitigación:** `list_vms` oculta ambos estados. `_next_vmid` trata ambos
+como terminales que liberan el vmid.
+
+### 3. Transiciones CAS
+
+Si una transición falla (estado inesperado), el caller recibe `False` y debe
+decidir qué hacer. El código anterior a veces ignoraba el estado actual.
+
+**Mitigación:** Los callers ahora verifican el retorno y logean si falla.
+
+## Verificación
+
+```bash
+# Correr CI completo
+/tmp/nubevenv/bin/python ci/check.py .
+
+# Correr solo los tests
+/tmp/nubevenv/bin/python test_lifecycle.py
+/tmp/nubevenv/bin/python test_billing.py
+
+# Verificar Lean
+cd formal/lean && ~/.elan/bin/lake build
+
+# Correr mutantes
+/tmp/nubevenv/bin/python scripts/lean_mutants.py
+```
+
+
+## W1 — cold review adversarial (Claude Code, sesion fresca, read-only)
+
+Veredicto del revisor: NO para PR sin fixes. Findings reproducidos y cerrados (test_w1_review.py;
+evidencia de rojo contra el HEAD previo a los fixes en ~/nubecita-hardening/w1-review-red.txt del sandbox):
+
+- F-1 (alta) `transition(extra_set=...)` permitia pisar `status` o columnas arbitrarias (nombre de columna
+  interpolado en SQL). Fix: whitelist `EXTRA_COLUMNS` = gpu_mapping, status_reason, gone_sweep_count. ROJO→VERDE.
+- F-2 (critica) reconcile running-vs-PVE: `_pve_existing_in_range` tragaba el error y devolvia `{}`; 3 sweeps con
+  PVE caido marcaban TODAS las VMs running como deleted. Fix: `strict=True` propaga el error; respuesta sin `data`
+  o lista vacia con VMs running en el ledger = sweep salteado (permisos recortados no son "se borro todo"). ROJO→VERDE.
+- F-3 (alta) provisioning que no llega a running sin excepcion: la VM y el mapping PCI de GPU quedaban vivos.
+  Fix: se levanta excepcion y se reusa el rollback unico (stop+delete PVE, release GPU, sshgw_down). ROJO→VERDE.
+- F-4 (media) ratchet por regex de linea evadible (multilinea, concatenacion, f-string). Fix: ratchet AST
+  (`scripts/ratchet_status_writes.py`) sobre todos los .py del repo menos lifecycle.py y tests. Baseline 0.
+- F-7 (baja, = A-7) 7 writes de status de containers sin guard. Fix: `lifecycle.container_set` (CAS: nunca
+  resucita `deleted`). Ahora el ratchet cubre containers tambien.
+
+No reproducidos / descartados:
+- F-6 restart en `_admin_vm_action`: el test pasa tambien contra el codigo previo; igual se simplifico a
+  "evento derivado del estado observado" (equivalente, mas general). No era bug.
+- F-5 test que hace sys.exit(0) con asserts fallidos: requiere test malicioso; fuera de alcance.
+- F-8 `_node_assigned` con literal: equivalente hoy; se migra con drivers (W2).
+- F-9 `sql_in_set` sin escape: los valores son constantes del Literal; sin superficie.
+
+
+## W2: Capa de drivers (NodeDriver) + Proxmox detrás de la interfaz
+
+**Fecha:** 2026-12-02
+**Branch:** feat/scheduler
+
+### Resumen
+
+W2 implementa una capa de abstracción para los backends de hipervisores:
+- `drivers/base.py`: Protocol `NodeDriver` y `Capabilities`
+- `drivers/proxmox.py`: `ProxmoxDriver` que encapsula TODAS las llamadas a PVE
+- `drivers/fake.py`: `FakeDriver` en memoria para tests
+- `drivers/registry.py`: `driver_for(node_row)` para obtener el driver de un nodo
+
+### Qué se cambió
+
+#### 1. Paquete `drivers/`
+
+| Archivo | Propósito |
+|---------|-----------|
+| `base.py` | Protocol `NodeDriver` con operaciones: create_vm, start, stop, restart, status, destroy, ensure_gone, exists_map, detect_kind, next_free_id, free_gpus, claim_gpu, release_gpu, probe |
+| `proxmox.py` | `ProxmoxDriver` que mueve TODOS los helpers pve_* (antes en app.py) |
+| `fake.py` | `FakeDriver` en memoria para tests unitarios (fixture W3+) |
+| `registry.py` | Registry de drivers por kind, con cache por node_id |
+
+#### 2. FIX: gpu_inventory usaba /nodes/proxmox hardcodeado
+
+Bug del mapa §1.1: `gpu_inventory` hardcodeaba `/nodes/proxmox` en vez de usar
+`PVE_NODE`. Ahora usa `self._node_name` del driver, que viene de la fila `nodes`.
+
+#### 3. Migración de app.py
+
+Las funciones `pve_get`, `pve_post`, `pve_delete`, `pve_put`, `pve_get_sync`
+ahora son **wrappers** que crean un `ProxmoxDriver` y delegan a sus métodos.
+Esto hace que el comportamiento sea idéntico pero la implementación real
+está en el driver.
+
+### Qué queda abierto
+
+| Item | Estado | Notas |
+|------|--------|-------|
+| Migración de call-sites | ABIERTO | 83 llamadas a pve_*/nodes/ en app.py usan los wrappers; meta: usar driver directamente |
+| Scheduler con free_gpus por nodo | ABIERTO | El scheduler no conoce GPUs libres por nodo; los candidatos no incluyen free_gpus |
+| HarvesterProvider detrás de Protocol | PARCIAL | Registrado en el registry, pero no implementa NodeDriver completo |
+
+### Ratchet W2
+
+**Ratchet AST:** `scripts/ratchet_pve_calls.py` cuenta llamadas a pve_* y
+strings `/nodes/{` fuera de drivers/proxmox.py.
+
+**Baseline antes de W2:** 83 violations
+**Estado actual:** 83 violations (wrappers en app.py que usan driver internamente)
+**Meta:** 0 (migrar call-sites para usar driver directamente)
+
+Los wrappers pve_* en app.py son funcionalmente equivalentes a llamar al
+driver: internamente crean un `ProxmoxDriver` y llaman sus métodos. La
+migración completa es trabajo futuro (W2.5).
+
+### Extensibilidad: cómo implementar un driver nuevo (W5/W7)
+
+Para agregar un nuevo backend (ej: agente multi-OS, federación):
+
+1. Crear `drivers/agent.py` con una clase que implemente `NodeDriver`:
+   ```python
+   class AgentDriver:
+       kind = "agent"
+       IMPLEMENTED = True
+       
+       async def status(self, vmid: int, kind: str = "") -> dict:
+           # Implementar llamada al agente
+           ...
+   ```
+
+2. Registrar en `drivers/registry.py`:
+   ```python
+   register_driver_class("agent", AgentDriver)
+   ```
+
+3. El scheduler ya elegirá nodos de ese kind si:
+   - La fila `nodes` tiene `kind='agent'`
+   - El driver tiene `IMPLEMENTED = True`
+   - El nodo está `status='online'`
+
+**NO hay que tocar app.py** excepto para agregar lógica específica del backend
+(ej: inyección SSH diferente).
+
+### Riesgos de deploy
+
+1. **Comportamiento idéntico:** Los wrappers pve_* garantizan que el flujo es
+   el mismo. Los tests existentes pasan sin cambios.
+
+2. **Cache de drivers:** El registry cachea drivers por node_id. Si la fila
+   `nodes` cambia, el driver cacheado puede quedar desactualizado. Mitigación:
+   el cache se invalida si el `kind` del nodo cambia.
+
+3. **Errores del driver:** `DriverError` se traduce a `HTTPException` en los
+   wrappers. El status_code se preserva (502 para errores de backend, 409
+   para conflictos, etc.).
+
+
+## W2.6: Identidad de recursos multinodo (F2-1/F2-2)
+
+**Decisión:** El vmid es único por instancia de nubecita, a través de TODOS sus
+nodos. Así `ref_id` sin `node_id` queda inequívoco y no hay que tocar 12 WHERE.
+
+### Justificación
+
+1. **Menos superficie de error:** Las queries `WHERE kind='vm' AND ref_id=?` no
+   necesitan agregar `AND node_id=?`. Un vmid identifica una única VM viva.
+
+2. **Federación (W7):** Los recursos de nodos remotos usarán otra columna
+   (`remote_id` o similar) con su identificador en el sistema de origen. El
+   `ref_id` local sigue siendo único en nubecita.
+
+3. **Costo aceptable:** Los vmids de clusters PVE independientes no pueden
+   solaparse en el rango del pool (6100-6300). Con un solo cluster esto no
+   importa; con múltiples clusters, se particionan los rangos por nodo.
+
+### Implementación
+
+1. **`_next_vmid(node)`:** El candidato no puede estar en:
+   - El set global de vmids vivos del ledger (todos los nodos), NI
+   - `exists_map(strict=True)` del nodo destino
+   
+   Si el driver falla, error (no adivinar).
+
+2. **Índice único parcial:**
+   ```sql
+   CREATE UNIQUE INDEX IF NOT EXISTS ux_resources_vm_live
+   ON resources(ref_id)
+   WHERE kind='vm' AND status NOT IN ('deleted','failed')
+   ```
+   
+   Si prod tiene duplicados vivos, el CREATE falla. En ese caso NO romper el
+   boot: logear un error con los duplicados y seguir.
+
+### Tests
+
+- **test_drivers.py:** Test con 2 nodos fake donde pve-2 ya tiene el vmid 6100
+  en su backend pero no en el ledger. `_next_vmid` para pve-2 no devuelve 6100.
+
+- **test_lifecycle.py:** Test con una DB que tenga duplicados (boot+log) y con
+  una DB limpia (índice existe, INSERT duplicado vivo falla).
+
+
+## W2.6/W2.7 — cold review W2 + segunda pasada propia
+
+Findings de la review W2 cerrados (evidencia real en docs/hardening/w2.6-red.txt):
+- F2-3 asercion F-3 restaurada: el rollback DEBE destruir (mutacion sin destroy -> FAIL).
+- F2-4 ratchet pve: exclusion por AST de decoradores @app.*, no por regex (el bypass /admin/nodes/{node_id}/qemu/... ahora cuenta).
+- F2-5 404 restaurado para VM en ledger pero ausente del backend (antes de W2: 404; W2: 502).
+- F2-1/F2-2 vmid unico por instancia: _next_vmid excluye ledger global + exists_map(strict) del nodo destino; indice unico parcial ux_resources_vm_live (si prod tiene duplicados vivos, boot sigue y loguea la lista: verificado con DB sintetica).
+
+Encontrado en la verificacion propia (no lo vio ni el builder ni el revisor):
+- test_drivers.py tenia un  en la mitad: 11 tests (cache GPU, ruteo multinodo, _next_vmid, indice unico) NUNCA corrian. Corregido; ahora 40 tests.
+  Con los 40 corriendo contra 2231a70, solo 1 falla (driver caido en _next_vmid): los tests de F2-1/F2-2 no prueban el bug que dicen cerrar porque llaman _next_vmid(node_id=pve-2) directo.
+- create_vm seguia llamando _next_vmid() SIN node_id -> siempre chequeaba el backend de pve-1 aunque el scheduler eligiera otro nodo. Corregido + test.
+- W1 agrego failed a TERMINAL pero 10 lectores de VMs seguian con status!=deleted (failed contaba como viva: bloqueaba el reuso del vmid en el INSERT de create_vm, admin actions devolvian 409/502 en vez de 404, gateway/consola la resolvian) y 2 sweeps buscaban solo deleted. Migrados a NOT IN (deleted,failed) / IN (...). 
+- OCCUPIES_NODE ya no incluye failed (cambio deliberado de test_lifecycle: el rollback destruye la VM, no ocupa capacidad).
+Rojo real de estos 3 en ~/nubecita-hardening/w27-red.txt del sandbox (4 FAIL + 1 ERROR antes, 5 OK despues).
+
+
+## W3: Cola durable de provisioning (sobrevive a la muerte del proceso)
+
+**Fecha:** 2026-12-02
+**Branch:** feat/scheduler
+
+### Problema (A-8, CONFIRMED)
+
+`create_vm` hacía `asyncio.create_task(_provision_vm_bg(...))`. Si el proceso
+moría (deploy, OOM) con la fila en `provisioning`:
+- nadie la reconciliaba;
+- la cuota del cliente quedaba trabada;
+- la GPU quedaba reservada;
+- la VM podía quedar viva en el backend sin facturar.
+
+### Solución
+
+#### 1. Tabla `jobs` (migración idempotente)
+
+Nueva tabla con columnas:
+- `id`, `kind` ('provision_vm'), `resource_ref` (vmid), `client_id`, `node_id`
+- `payload` (JSON del VMCreate + ip + host_id + mapping_id)
+- `state` ('queued','running','done','failed')
+- `attempts`, `lease_owner`, `lease_until` (epoch REAL), `last_error`
+- `created_at`, `updated_at`
+
+Índice único parcial `UNIQUE(kind, resource_ref)` para estados no terminales.
+
+#### 2. `jobqueue.py` (módulo chico, sin FastAPI)
+
+- `enqueue()`: en la MISMA transacción que el INSERT de la fila `provisioning`
+- `claim()`: CAS atómico (un solo UPDATE) que toma un job `queued`, o uno
+  `running` con lease vencido (dueño muerto). Incrementa `attempts`.
+- `renew()`: CAS sobre `lease_owner` y `state='running'`
+- `finish()`: CAS sobre owner. Un dueño que perdió el lease NO puede escribir.
+- `MAX_ATTEMPTS = 3`. Al superarlo, el job pasa a `failed` y se hace rollback.
+
+#### 3. Worker en el proceso
+
+Loop de fondo en startup:
+1. `claim()` → ejecutar `_provision_vm_bg` con el payload → `finish()`
+2. Owner = `hostname:pid:uuid` por proceso
+3. Renueva el lease cada `lease_s/3` con una task paralela
+4. Si `renew()` devuelve False, cancela la ejecución (abortar es más seguro)
+
+#### 4. Decisión de idempotencia ante reintento
+
+**Decisión:** Si en el reintento el vmid ya existe en el backend (porque el
+intento anterior lo creó parcialmente), lo destruimos y recreamos.
+
+**Justificación:** Recrear es más seguro que adoptar, porque una VM a medio
+crear no es confiable:
+- Puede tener config incompleta (CPU, RAM, disco mal configurados)
+- El networking puede estar roto (IP no asignada, bridge incorrecto)
+- Las claves SSH pueden no estar inyectadas
+- El mapping de GPU puede estar mal
+
+Una VM adoptada a ciegas podría:
+- Dar acceso al cliente equivocado (si el mapping SSH no está)
+- Funcionar mal y generar tickets de soporte
+- Consumir GPU sin que el ledger lo sepa
+
+Destruir y recrear garantiza consistencia completa.
+
+#### 5. Reconcile de huérfanos (filas previas a la cola)
+
+Al boot y cada N ticks, toda fila `provisioning` sin job no terminal asociado
+y con `created_at` > 15 min:
+- transición a `failed` con `status_reason='orphan_provisioning'`
+- rollback: ensure_gone strict (si el backend falla, NO marca failed y
+  reintenta después), release_gpu si hay `gpu_mapping`, sshgw_down
+
+Nunca toca filas con job vivo.
+
+#### 6. Qué pasa en deploy con filas `provisioning` en vuelo
+
+El reconcile de huérfanos espera 15 minutos antes de marcarlas. Esto da tiempo
+para que:
+1. El nuevo proceso levante y el worker reclame el job con lease vencido
+2. El provisioning se complete normalmente
+
+Si después de 15 minutos la fila sigue en `provisioning` sin job activo, es
+porque:
+- El job se creó pre-W3 (antes de la migración) → se marca `failed`
+- El job desapareció por corrupción → se marca `failed`
+
+En ambos casos, el rollback destruye la VM y libera recursos.
+
+### Formal: TLA+ del claim/lease/finish
+
+Especificaciones en `formal/tla/`:
+- `JobLease.tla` + `JobLease.cfg` (Fixed): pasa sin violaciones
+- `JobLease_Buggy_NoCAS.cfg`: claim sin CAS → viola AtMostOneExecutor
+- `JobLease_Buggy_NoOwnerCheck.cfg`: finish sin chequear owner → viola OnlyHolderWrites
+
+Invariantes verificados:
+- A lo sumo un owner vivo ejecuta un job
+- Solo el holder actual escribe el resultado
+- Un job `done` no vuelve a correr
+
+El stall (proceso vivo con heartbeat congelado) está modelado como acción
+explícita. El fix aborta cuando `renew()` devuelve False.
+
+### Riesgos de deploy
+
+1. **Migraciones idempotentes:** La tabla `jobs` se crea con `IF NOT EXISTS`.
+   El índice único parcial también. No rompe el boot.
+
+2. **Filas `provisioning` existentes:** El reconcile de huérfanos las maneja
+   después de 15 minutos. Mientras tanto, el worker no las toca porque no
+   tienen job asociado.
+
+3. **Worker único:** El worker corre en el mismo proceso que la API. Si hay
+   múltiples instancias (scale-out), cada una tiene su worker. Los leases CAS
+   garantizan que solo una procesa cada job.
+
+4. **Pérdida de jobs:** Si el INSERT del job falla pero el INSERT del recurso
+   se committea... no puede pasar: están en la MISMA transacción. Si una
+   falla, el rollback deshace ambas.
+
+### Tests
+
+Ver `test_jobqueue.py`:
+- Encolado atómico con la fila
+- Dos owners compiten por claim: uno gana
+- Lease vencido tomado por otro owner
+- Crash simulado con recovery
+- MAX_ATTEMPTS agotado → recurso `failed`, GPU liberada
+- Huérfano sin job > 15 min → `failed` + rollback
+- Huérfano con backend caído: no cambia nada
+- Fila `provisioning` con job vivo: no se toca
+- create_vm response igual que antes
+
+Evidencia de rojo en `docs/hardening/w3-red.txt`.
+
+
+## W3.3 — cold review W3 (Claude Code, sesion fresca)
+
+Veredicto revisor: NO sin fixes. Verificado OK por el revisor: claim concurrente (gana uno), zombie no puede finish,
+fence dentro de la transaccion, reconcile no toca jobs queued, MAX_ATTEMPTS = 3 ejecuciones exactas, huerfano con backend caido no se toca.
+Mutantes sobrevivientes del revisor -> matados con test_w33.py:
+- sacar strict=True del reintento: ahora MATADO (backend caido en reintento no crea).
+- sacar provision_task.cancel(): ahora MATADO (perder el lease cancela la ejecucion).
+Corrida de mutantes propia (~/nubecita-hardening/w33-mutants.txt): strict MATADO, cancel MATADO, fence-en-transaccion MATADO,
+pre-check de fence SOBREVIVE — esperado: es una optimizacion (evita side effects de mas); la garantia la da el fence en transaccion.
+Abierto (documentado, no bloqueante): el modelo TLA+ cubre la escritura del job/recurso, no los side effects en el backend de un
+zombie cancelado a mitad; la mitigacion es el ensure_gone strict del siguiente intento + reconcile de huerfanos. Renew sin estados
+nuevos es esperado (idempotente con lease valido).

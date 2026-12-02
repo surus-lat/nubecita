@@ -23,3 +23,6 @@ web/*.bak*
 # estado de runtime
 stok.json
 web/react-island.js
+
+# Lean build artifacts
+formal/lean/.lake/

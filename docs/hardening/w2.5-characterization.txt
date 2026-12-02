@@ -1,0 +1,43 @@
+W2.5 Driver Migration Characterization
+======================================
+
+Objetivo: Migrar todas las llamadas pve_* a métodos semánticos del driver,
+eliminar wrappers legacy, y hacer el ratchet bloqueante.
+
+Resumen de cambios:
+- Violations antes: 83 (pve_* calls + /nodes/{ strings)
+- Violations después: 0
+- Funciones eliminadas: pve_get, pve_post, pve_delete, pve_put, pve_headers, _default_pve_driver
+
+Rutas de llamadas migradas:
+- _admin_vm_action() → usa _driver_for_resource() para start/stop/restart/status
+- _provision_vm_bg() → usa driver para clone, configure, start, destroy en rollback
+- _reconcile_running_vs_pve() → itera _online_drivers() con exists_map()
+- billing loop → usa _driver_for_resource() para stop
+
+Nuevos métodos en ProxmoxDriver:
+- system_info() — info del cluster
+- create_lxc(data) — crear LXC
+- configure(vmid, kind, data) — configurar VM
+- resize_disk(vmid, disk, size_gb) — resize disco
+- get_config(vmid, kind) — obtener config
+- get_agent_interfaces(vmid) — IPs via agent
+- wait_task(upid, timeout) — esperar tarea PVE
+- clone_qemu(template, new_vmid, name) — clonar template
+- configure_qemu(vmid, data) — configurar QEMU
+
+Tests agregados:
+- TestMultiNodeRouting: 3 tests
+  - test_start_routes_to_correct_node: start de VM va al driver correcto
+  - test_stop_routes_to_correct_node: stop de VM va al driver correcto
+  - test_reconcile_node_down_does_not_affect_other_nodes: nodo caído no marca VMs deleted
+
+Comportamiento F-2 preservado:
+- Nodo caído (DriverError) → no marca VMs deleted
+- Lista vacía → no marca VMs deleted
+- Solo marca deleted si el backend responde OK y la VM no está
+
+Ratchet ahora bloqueante:
+- ci/check.py falla si violations > 0
+- Meta final alcanzada: 0 violations
+

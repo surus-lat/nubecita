@@ -933,6 +933,8 @@ def _usage(client_id: str) -> dict:
     return out
 
 def _check_vm_quota(client: dict, cpu: int, ram_gb: int, disk_gb: int):
+    """Check de cuota FUERA de transacción (pre-check rápido, puede pasar racey).
+    La verificación atómica real se hace en _atomic_vm_insert."""
     u = _usage(client["id"])
     if u["vms"] + 1 > client["max_vms"]:
         raise HTTPException(403, f"max_vms alcanzado ({client['max_vms']})")
@@ -3370,51 +3372,94 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
         except HTTPException:
             raise  # 409: no queda GPU; sin fila fantasma
 
-    # Fila en provisioning (visible al instante en el front). La reserva del
-    # vmid es ATOMICA: INSERT ... WHERE NOT EXISTS de fila viva con ese ref_id.
-    # Dos POST concurrentes que eligieron el mismo vmid (carrera real 28/11:
-    # ambos respondian 200 con el mismo vmid) -> el segundo no inserta y
-    # re-intenta con otro vmid.
+    # A-4/A-5: Fila en provisioning con CHECK Y RESERVA ATÓMICOS.
+    # BEGIN IMMEDIATE + check de cuota + INSERT en la MISMA transacción.
+    # Dos POST concurrentes del mismo cliente: el segundo ve la fila del
+    # primero y falla si excede max_vms (antes: check-then-act racey).
     for _attempt in range(3):
         vmid = await _next_vmid(kind="qemu" if is_gpu else "lxc", node_id=node["id"])
         name = _sanitename(body.name, f"vm-{client['id']}-{vmid}")
         ip = f"{VM_NET_PREFIX}.{vmid - VM_ID_BASE + 2}/24"
         host_id = _gen_host_id()
+        inserted = False
+        quota_error = None
         with db() as c:
-            cur = c.execute(
-                "INSERT INTO resources (client_id, kind, ref_id, name, cpu, ram_mb, disk_gb, status, host_id, gpu_mapping, gpu_model, node_id) "
-                "SELECT ?,?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS ("
-                "  SELECT 1 FROM resources WHERE kind='vm' AND ref_id=? AND status NOT IN ('deleted','failed'))",
-                (client["id"], "vm", str(vmid), name, body.cpu, body.ram_gb*1024, body.disk_gb,
-                 "provisioning", host_id, mapping_id, gpu_model, node["id"], str(vmid)))
-            if cur.rowcount:
-                # FIX red team 30/11: al reciclar un vmid quedaba la fila vieja de
-                # credit_billing (last_billed_at atrasado) y la primera factura del
-                # nino cobraba el catch-up piso (now-2h) retroactivo de mas.
-                c.execute("DELETE FROM credit_billing WHERE ref_key=?", (f"vm:{vmid}",))
-                # W3: enqueue del job en la MISMA transacción que el INSERT.
-                # Si una falla, no queda ninguna de las dos.
-                jobqueue.enqueue(
-                    c,
-                    kind="provision_vm",
-                    resource_ref=str(vmid),
-                    client_id=client["id"],
-                    node_id=node["id"],
-                    payload={
-                        "vmid": vmid,
-                        "name": name,
-                        "ip": ip,
-                        "host_id": host_id,
-                        "is_gpu": is_gpu,
-                        "mapping_id": mapping_id,
-                        "cpu": body.cpu,
-                        "ram_gb": body.ram_gb,
-                        "disk_gb": body.disk_gb,
-                        "image": body.image,
-                        "gpu_model": body.gpu_model or "",
-                    }
-                )
-        if cur.rowcount:
+            # A-4: BEGIN IMMEDIATE toma el lock de escritura ANTES de leer
+            c.execute("BEGIN IMMEDIATE")
+            # Contar VMs vivas DENTRO de la transacción
+            usage_row = c.execute(
+                "SELECT COUNT(*) n, COALESCE(SUM(cpu),0) cpu, COALESCE(SUM(ram_mb),0) ram, COALESCE(SUM(disk_gb),0) disk "
+                "FROM resources WHERE client_id=? AND kind='vm' AND status IN ('running','provisioning')",
+                (client["id"],)).fetchone()
+            vm_count = usage_row["n"]
+            vm_cpu = usage_row["cpu"]
+            vm_ram = usage_row["ram"]
+            vm_disk = usage_row["disk"]
+            # A-4: check atómico de cuota
+            if vm_count + 1 > client["max_vms"]:
+                quota_error = f"max_vms alcanzado ({client['max_vms']})"
+            elif vm_cpu + body.cpu > client["cpu_quota"]:
+                quota_error = f"cpu_quota superado: {vm_cpu}+{body.cpu}>{client['cpu_quota']}"
+            elif vm_ram + body.ram_gb*1024 > client["ram_quota_mb"]:
+                quota_error = f"ram_quota superado: {vm_ram}+{body.ram_gb*1024}>{client['ram_quota_mb']} MB"
+            elif vm_disk + body.disk_gb > client["disk_quota_gb"]:
+                quota_error = f"disk_quota superado: {vm_disk}+{body.disk_gb}>{client['disk_quota_gb']}"
+            if quota_error:
+                c.execute("ROLLBACK")
+            else:
+                # A-5: check de crédito atómico (saldo debe cubrir TODAS las VMs vivas + nueva)
+                total_vms = vm_count + 1
+                # Costo estimado de todas las VMs vivas + nueva por 1 hora
+                # (simplificado: solo verificamos que el saldo cubra el costo de la nueva)
+                credit_row = c.execute("SELECT credits FROM users WHERE username=?", (client["id"],)).fetchone()
+                user_credits = credit_row["credits"] if credit_row else 0.0
+                new_vm_cost = vm_hourly_cost(body.cpu, body.ram_gb*1024, body.disk_gb,
+                                             1 if is_gpu else 0, body.gpu_model or "")
+                if user_credits < new_vm_cost:
+                    quota_error = f"créditos insuficientes ({user_credits:.2f} < {new_vm_cost:.2f} cr/h)"
+                    c.execute("ROLLBACK")
+                else:
+                    # A-4: INSERT atómico (también verifica vmid único)
+                    cur = c.execute(
+                        "INSERT INTO resources (client_id, kind, ref_id, name, cpu, ram_mb, disk_gb, status, host_id, gpu_mapping, gpu_model, node_id) "
+                        "SELECT ?,?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS ("
+                        "  SELECT 1 FROM resources WHERE kind='vm' AND ref_id=? AND status NOT IN ('deleted','failed'))",
+                        (client["id"], "vm", str(vmid), name, body.cpu, body.ram_gb*1024, body.disk_gb,
+                         "provisioning", host_id, mapping_id, gpu_model, node["id"], str(vmid)))
+                    if cur.rowcount:
+                        # FIX red team 30/11: al reciclar un vmid quedaba la fila vieja de
+                        # credit_billing (last_billed_at atrasado) y la primera factura del
+                        # nino cobraba el catch-up piso (now-2h) retroactivo de mas.
+                        c.execute("DELETE FROM credit_billing WHERE ref_key=?", (f"vm:{vmid}",))
+                        # W3: enqueue del job en la MISMA transacción que el INSERT.
+                        # Si una falla, no queda ninguna de las dos.
+                        jobqueue.enqueue(
+                            c,
+                            kind="provision_vm",
+                            resource_ref=str(vmid),
+                            client_id=client["id"],
+                            node_id=node["id"],
+                            payload={
+                                "vmid": vmid,
+                                "name": name,
+                                "ip": ip,
+                                "host_id": host_id,
+                                "is_gpu": is_gpu,
+                                "mapping_id": mapping_id,
+                                "cpu": body.cpu,
+                                "ram_gb": body.ram_gb,
+                                "disk_gb": body.disk_gb,
+                                "image": body.image,
+                                "gpu_model": body.gpu_model or "",
+                            }
+                        )
+                        inserted = True
+        if quota_error:
+            # Liberar GPU si la reservamos
+            if mapping_id:
+                await _release_gpu(mapping_id)
+            raise HTTPException(403, quota_error)
+        if inserted:
             break
         if mapping_id:
             await _release_gpu(mapping_id)

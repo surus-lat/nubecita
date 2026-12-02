@@ -1009,3 +1009,10 @@ Todos en `scripts/mutants_w6.sh`:
 - resume sin threshold → matado por test_antiflapping_resume_tras_N
 - sin reintento de resume → matado por test_resume_fallido_se_reintenta
 - suspend sin QMP → matado por test_qmp_stop_cont
+
+## W6.2 — verificacion propia de W6.1
+- 2 de los 5 mutantes de W6.1 reemplazaban un COMENTARIO (no mutaban nada) y sobrevivian. Reescritos para
+  mutar codigo real (dedup con estado imposible; threshold con == en vez de >=). 10/10 MATADO.
+- El dedup de suspend/resume usaba args_json LIKE "%\"vmid\": N%": un suspend activo de la VM 61010 bloqueaba el
+  de la 6101 (que quedaba sin pausar con el dueño activo). Ahora json_extract exacto. test_w62.py (rojo en
+  docs/hardening/w6.2-red.txt).

@@ -3,3 +3,8 @@ suspend a VM no interrumpible: MATADO
 paused antes del ack: MATADO
 paused facturable: MATADO
 sin descuento interrumpible: MATADO
+heartbeat sin owner_active: MATADO
+sin dedup de suspend: MATADO
+resume sin threshold: MATADO
+sin reintento de resume: MATADO
+suspend sin QMP: MATADO

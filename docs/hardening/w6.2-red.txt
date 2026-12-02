@@ -1,0 +1,6 @@
+FAIL: test_vmid_prefijo_no_bloquea_otro (__main__.DedupExacto.test_vmid_prefijo_no_bloquea_otro)
+AssertionError: Lists differ: [61010] != [6101, 61010]
+Ran 1 test in 0.009s
+FAILED (failures=1)
+--- verde ---
+OK

@@ -3084,8 +3084,8 @@ async def _process_owner_active(node_id: str, log) -> None:
                 existing = c.execute(
                     """SELECT 1 FROM agent_commands
                        WHERE node_id=? AND op='suspend' AND state IN ('pending', 'leased')
-                       AND args_json LIKE ?""",
-                    (node_id, f'%"vmid": {vmid}%')
+                       AND CAST(json_extract(args_json, '$.vmid') AS INTEGER)=?""",
+                    (node_id, vmid)
                 ).fetchone()
                 if existing:
                     continue  # Ya hay un suspend activo
@@ -3137,8 +3137,8 @@ async def _process_owner_inactive(node_id: str, log) -> None:
                 existing = c.execute(
                     """SELECT 1 FROM agent_commands
                        WHERE node_id=? AND op='resume' AND state IN ('pending', 'leased')
-                       AND args_json LIKE ?""",
-                    (node_id, f'%"vmid": {vmid}%')
+                       AND CAST(json_extract(args_json, '$.vmid') AS INTEGER)=?""",
+                    (node_id, vmid)
                 ).fetchone()
                 if existing:
                     continue  # Ya hay un resume activo

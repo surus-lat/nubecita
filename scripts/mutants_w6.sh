@@ -94,8 +94,8 @@ mut61 "heartbeat sin owner_active" "agent/nubecita_agent.py" \
 
 # 2. Sin dedup de suspend
 mut61 "sin dedup de suspend" "app.py" \
-    '# W6.1: Dedup - no encolar si ya hay un suspend pending/leased para este vmid' \
-    '# mutant: sin dedup'
+    "WHERE node_id=? AND op='suspend' AND state IN ('pending', 'leased')" \
+    "WHERE node_id=? AND op='suspend' AND state IN ('__never__')"
 
 # 3. Resume en el primer heartbeat inactivo (sin threshold)
 mut61 "resume sin threshold" "app.py" \
@@ -104,8 +104,8 @@ mut61 "resume sin threshold" "app.py" \
 
 # 4. Sin reintento de resume
 mut61 "sin reintento de resume" "app.py" \
-    '# W6.1: Dedup - no encolar si ya hay un resume pending/leased para este vmid' \
-    '# mutant: skip resume retry'
+    'elif not body.owner_active and inactive_count >= OWNER_INACTIVE_THRESHOLD:' \
+    'elif not body.owner_active and inactive_count == OWNER_INACTIVE_THRESHOLD:'
 
 # 5. QemuRuntime.suspend sin QMP (retorna vacío)
 mut61 "suspend sin QMP" "agent/nubecita_agent.py" \

@@ -637,6 +637,42 @@ def _migrate_nodes():
 
 _migrate_nodes()
 
+
+def _migrate_unique_vmid():
+    """F2-1/F2-2: índice único parcial para vmids vivos.
+
+    El vmid es único por instancia de nubecita (no (node_id, ref_id)).
+    Si prod tiene duplicados vivos, el CREATE falla → logear error y seguir
+    (no romper el boot).
+    """
+    import logging
+    log = logging.getLogger("cloudapi.migrate")
+    conn = sqlite3.connect(DB)
+    try:
+        conn.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS ux_resources_vm_live
+            ON resources(ref_id)
+            WHERE kind='vm' AND status NOT IN ('deleted','failed')
+        """)
+        conn.commit()
+    except sqlite3.IntegrityError as e:
+        # Duplicados vivos: logear y seguir (no romper el boot)
+        dups = conn.execute("""
+            SELECT ref_id, COUNT(*) c FROM resources
+            WHERE kind='vm' AND status NOT IN ('deleted','failed')
+            GROUP BY ref_id HAVING c > 1
+        """).fetchall()
+        dup_list = [str(r[0]) for r in dups]
+        log.error(f"DUPLICADOS VIVOS en resources.ref_id: {dup_list}. "
+                  "Índice único NO creado. Limpiar manualmente.")
+    except Exception as e:
+        log.error(f"Error creando índice único ux_resources_vm_live: {e}")
+    conn.close()
+
+
+_migrate_unique_vmid()
+
+
 @contextmanager
 def db():
     conn = sqlite3.connect(DB)
@@ -2535,15 +2571,34 @@ async def _pve_ensure_gone(kind: str, vmid: int, node_id: str = "pve-1") -> None
 
 async def _next_vmid(kind: str = "lxc", node_id: str = "pve-1") -> int:
     """Buscar siguiente vmid libre en 6100+ (kind: 'lxc' o 'qemu').
-    W2.5: delega al driver del nodo especificado."""
+
+    F2-1/F2-2: El vmid es único por instancia de nubecita (no por nodo).
+    - used_set: vmids vivos en el ledger GLOBAL (todos los nodos)
+    - exists_map(strict=True) del nodo destino: vmids existentes en el backend
+
+    Si el driver falla, error (no adivinar).
+    """
     # Estados terminales que liberan el vmid (failed se trata igual que deleted)
     terminal_states = ','.join(f"'{s}'" for s in sorted(lifecycle.TERMINAL))
     with db() as c:
+        # F2-1: vmids vivos GLOBAL (todos los nodos)
         used_set = {r["ref_id"] for r in c.execute(
             f"SELECT ref_id FROM resources WHERE kind='vm' AND status NOT IN ({terminal_states})")}
+
     drv = _driver_for_node(node_id)
+
+    # F2-2: verificar también qué existe en el backend del nodo destino
     try:
-        return await drv.next_free_id(kind=kind, base=6100, limit=200, used=used_set)
+        backend_exists = await drv.exists_map(strict=True)
+    except drivers.DriverError as e:
+        # Si el driver falla, error (no adivinar)
+        raise HTTPException(e.status_code, f"no se puede consultar el backend {node_id}: {e.detail}")
+
+    # El candidato no puede estar ni en el ledger global ni en el backend
+    all_used = used_set | set(backend_exists.keys())
+
+    try:
+        return await drv.next_free_id(kind=kind, base=6100, limit=200, used=all_used)
     except drivers.DriverError as e:
         raise HTTPException(e.status_code, e.detail)
 

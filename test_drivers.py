@@ -584,5 +584,189 @@ class TestMultiNodeRouting(unittest.TestCase):
             app._driver_for_node = orig
 
 
+# ═══════════════════════════════════════════════════════════════════════════
+# F2-1/F2-2: vmid único por instancia + _next_vmid consulta backend
+# ═══════════════════════════════════════════════════════════════════════════
+
+class TestNextVmidMultiNode(unittest.TestCase):
+    """_next_vmid no devuelve un vmid que existe en el backend del nodo destino.
+
+    F2-2: Si pve-2 tiene el vmid 6100 en su backend pero no en el ledger,
+    _next_vmid para pve-2 no debe devolver 6100.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="next_vmid_test_")
+        self.db_path = os.path.join(self.tmp, "test.db")
+        os.environ["CLOUDAPI_DB"] = self.db_path
+        self._init_db()
+        from drivers.registry import clear_cache
+        clear_cache()
+        # Driver fake donde 6100 ya existe en el backend
+        from drivers.fake import FakeDriver
+        self.drv = FakeDriver({"id": "pve-2", "kind": "fake"})
+        self.drv.add_vm(6100, "lxc", status="running")  # Existe en backend, no en ledger
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+        os.environ.pop("CLOUDAPI_DB", None)
+        from drivers.registry import clear_cache
+        clear_cache()
+
+    def _init_db(self):
+        """DB sin la VM 6100 en el ledger."""
+        import sqlite3
+        conn = sqlite3.connect(self.db_path)
+        conn.executescript("""
+            CREATE TABLE users (
+                username TEXT PRIMARY KEY, role TEXT NOT NULL CHECK(role IN ('admin','client')),
+                password_hash TEXT, token_hash TEXT,
+                cpu_quota INTEGER NOT NULL DEFAULT 4, ram_quota_mb INTEGER NOT NULL DEFAULT 8192,
+                disk_quota_gb INTEGER NOT NULL DEFAULT 40, max_vms INTEGER NOT NULL DEFAULT 2,
+                max_containers INTEGER NOT NULL DEFAULT 3, ssh_key TEXT DEFAULT '',
+                ssh_private_key TEXT DEFAULT '', subnet INTEGER,
+                credits REAL NOT NULL DEFAULT 100, created_at TEXT DEFAULT (datetime('now'))
+            );
+            CREATE TABLE nodes (
+                id TEXT PRIMARY KEY, kind TEXT DEFAULT 'fake', endpoint TEXT DEFAULT '',
+                token_ref TEXT DEFAULT '', capacity_cpu INTEGER, capacity_ram_mb INTEGER,
+                capacity_disk_gb INTEGER, gpus INTEGER DEFAULT 0, status TEXT DEFAULT 'online',
+                labels_json TEXT DEFAULT '{}'
+            );
+            CREATE TABLE resources (
+                id INTEGER PRIMARY KEY, client_id TEXT, kind TEXT, ref_id TEXT,
+                name TEXT, cpu INTEGER, ram_mb INTEGER, disk_gb INTEGER, status TEXT,
+                node_id TEXT, host_id TEXT, gpu_mapping TEXT, gpu_model TEXT,
+                status_reason TEXT, gone_sweep_count INTEGER DEFAULT 0
+            );
+            CREATE TABLE credit_rates (rate_key TEXT PRIMARY KEY, value REAL);
+            CREATE TABLE credit_billing (ref_key TEXT PRIMARY KEY, last_billed_at REAL);
+            INSERT INTO credit_rates VALUES ('cpu', 0.1), ('ram_gb', 0.01), ('disk_gb', 0.001), ('gpu', 9.5);
+            INSERT INTO users (username, role, credits) VALUES ('test', 'client', 100);
+            INSERT INTO nodes (id, kind, status) VALUES ('pve-2', 'fake', 'online');
+        """)
+        conn.commit()
+        conn.close()
+
+    def test_next_vmid_skips_backend_existing(self):
+        """_next_vmid NO devuelve 6100 porque existe en el backend de pve-2."""
+        import importlib
+        import app
+        importlib.reload(app)
+
+        orig = app._driver_for_node
+        app._driver_for_node = lambda nid: self.drv
+
+        try:
+            vmid = asyncio.run(app._next_vmid("lxc", "pve-2"))
+            self.assertNotEqual(vmid, 6100, "_next_vmid no debe devolver 6100 (existe en backend)")
+            self.assertEqual(vmid, 6101, "Debe devolver el siguiente libre")
+        finally:
+            app._driver_for_node = orig
+
+    def test_next_vmid_fails_if_driver_fails(self):
+        """_next_vmid levanta error si el driver falla (no adivina)."""
+        import importlib
+        import app
+        importlib.reload(app)
+        from drivers.base import DriverError
+
+        class FailingDriver:
+            node_id = "pve-2"
+            kind = "fake"
+            async def exists_map(self, strict=False):
+                raise DriverError(502, "backend down")
+            async def next_free_id(self, **kw):
+                return 6100
+
+        orig = app._driver_for_node
+        app._driver_for_node = lambda nid: FailingDriver()
+
+        try:
+            with self.assertRaises(app.HTTPException) as ctx:
+                asyncio.run(app._next_vmid("lxc", "pve-2"))
+            self.assertEqual(ctx.exception.status_code, 502)
+            self.assertIn("backend", ctx.exception.detail.lower())
+        finally:
+            app._driver_for_node = orig
+
+
+class TestUniqueVmidIndex(unittest.TestCase):
+    """El índice único ux_resources_vm_live previene duplicados vivos."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="unique_vmid_test_")
+        self.db_path = os.path.join(self.tmp, "test.db")
+        os.environ["CLOUDAPI_DB"] = self.db_path
+        self._init_db()
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+        os.environ.pop("CLOUDAPI_DB", None)
+
+    def _init_db(self):
+        """DB con índice único."""
+        import sqlite3
+        conn = sqlite3.connect(self.db_path)
+        conn.executescript("""
+            CREATE TABLE resources (
+                id INTEGER PRIMARY KEY, client_id TEXT, kind TEXT, ref_id TEXT,
+                name TEXT, cpu INTEGER, ram_mb INTEGER, disk_gb INTEGER, status TEXT,
+                node_id TEXT
+            );
+            CREATE UNIQUE INDEX ux_resources_vm_live
+            ON resources(ref_id)
+            WHERE kind='vm' AND status NOT IN ('deleted','failed');
+        """)
+        conn.commit()
+        conn.close()
+
+    def test_duplicate_live_vmid_fails(self):
+        """INSERT de una VM viva con el mismo ref_id que otra viva falla."""
+        import sqlite3
+        conn = sqlite3.connect(self.db_path)
+        # Primera VM
+        conn.execute("""INSERT INTO resources (client_id, kind, ref_id, status, node_id)
+            VALUES ('c1', 'vm', '6100', 'running', 'pve-1')""")
+        conn.commit()
+
+        # Segunda VM con mismo ref_id pero diferente node_id
+        with self.assertRaises(sqlite3.IntegrityError):
+            conn.execute("""INSERT INTO resources (client_id, kind, ref_id, status, node_id)
+                VALUES ('c1', 'vm', '6100', 'running', 'pve-2')""")
+        conn.close()
+
+    def test_deleted_vmid_can_be_reused(self):
+        """Un ref_id de una VM deleted puede usarse en otra VM viva."""
+        import sqlite3
+        conn = sqlite3.connect(self.db_path)
+        # VM deleted
+        conn.execute("""INSERT INTO resources (client_id, kind, ref_id, status, node_id)
+            VALUES ('c1', 'vm', '6100', 'deleted', 'pve-1')""")
+        conn.commit()
+
+        # Nueva VM viva con mismo ref_id
+        conn.execute("""INSERT INTO resources (client_id, kind, ref_id, status, node_id)
+            VALUES ('c1', 'vm', '6100', 'running', 'pve-1')""")
+        conn.commit()
+        conn.close()
+
+    def test_containers_not_affected(self):
+        """El índice no afecta a containers (solo kind='vm')."""
+        import sqlite3
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("""INSERT INTO resources (client_id, kind, ref_id, status, node_id)
+            VALUES ('c1', 'container', 'job-1', 'running', 'pve-1')""")
+        conn.commit()
+
+        # Mismo ref_id para otro container está permitido
+        conn.execute("""INSERT INTO resources (client_id, kind, ref_id, status, node_id)
+            VALUES ('c1', 'container', 'job-1', 'running', 'pve-2')""")
+        conn.commit()
+        conn.close()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

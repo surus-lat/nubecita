@@ -263,3 +263,48 @@ Para agregar un nuevo backend (ej: agente multi-OS, federación):
 3. **Errores del driver:** `DriverError` se traduce a `HTTPException` en los
    wrappers. El status_code se preserva (502 para errores de backend, 409
    para conflictos, etc.).
+
+
+## W2.6: Identidad de recursos multinodo (F2-1/F2-2)
+
+**Decisión:** El vmid es único por instancia de nubecita, a través de TODOS sus
+nodos. Así `ref_id` sin `node_id` queda inequívoco y no hay que tocar 12 WHERE.
+
+### Justificación
+
+1. **Menos superficie de error:** Las queries `WHERE kind='vm' AND ref_id=?` no
+   necesitan agregar `AND node_id=?`. Un vmid identifica una única VM viva.
+
+2. **Federación (W7):** Los recursos de nodos remotos usarán otra columna
+   (`remote_id` o similar) con su identificador en el sistema de origen. El
+   `ref_id` local sigue siendo único en nubecita.
+
+3. **Costo aceptable:** Los vmids de clusters PVE independientes no pueden
+   solaparse en el rango del pool (6100-6300). Con un solo cluster esto no
+   importa; con múltiples clusters, se particionan los rangos por nodo.
+
+### Implementación
+
+1. **`_next_vmid(node)`:** El candidato no puede estar en:
+   - El set global de vmids vivos del ledger (todos los nodos), NI
+   - `exists_map(strict=True)` del nodo destino
+   
+   Si el driver falla, error (no adivinar).
+
+2. **Índice único parcial:**
+   ```sql
+   CREATE UNIQUE INDEX IF NOT EXISTS ux_resources_vm_live
+   ON resources(ref_id)
+   WHERE kind='vm' AND status NOT IN ('deleted','failed')
+   ```
+   
+   Si prod tiene duplicados vivos, el CREATE falla. En ese caso NO romper el
+   boot: logear un error con los duplicados y seguir.
+
+### Tests
+
+- **test_drivers.py:** Test con 2 nodos fake donde pve-2 ya tiene el vmid 6100
+  en su backend pero no en el ledger. `_next_vmid` para pve-2 no devuelve 6100.
+
+- **test_lifecycle.py:** Test con una DB que tenga duplicados (boot+log) y con
+  una DB limpia (índice existe, INSERT duplicado vivo falla).

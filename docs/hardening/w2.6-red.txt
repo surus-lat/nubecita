@@ -53,3 +53,16 @@ Resultado después del fix:
 HTTPException status_code: 404
 HTTPException detail: VM 9999 no existe en PVE
 OK: devuelve 404 (esperado)
+
+
+## F2-1/F2-2: Identidad de recursos multinodo
+
+Decisión: el vmid es único por instancia de nubecita (no (node_id, ref_id)).
+
+Test: pve-2 tiene vmid 6100 en su backend pero NO en el ledger.
+_next_vmid para pve-2 NO debe devolver 6100.
+
+vmid obtenido: 6101
+6100 está en backend: True
+_next_vmid saltea 6100: True
+OK: _next_vmid no devuelve 6100 que existe en el backend

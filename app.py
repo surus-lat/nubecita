@@ -3740,8 +3740,13 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
             if not can_commit(c):
                 log.warning(f"H1 fence (en transaccion): VM {vmid} no se escribe, lease perdido")
                 return {"vmid": vmid, "status": "aborted", "ssh_url": None}
-        cur = c.execute("SELECT status FROM resources WHERE client_id=? AND kind='vm' AND ref_id=?",
+        # sync 02/12 (vmids reciclados): hay N filas 'deleted'/'failed' viejas del mismo ref_id;
+        # la de ESTE provisioning es la MAS NUEVA. Sin filtro de status (perderia el 'deleted'
+        # concurrente). Todas las transiciones de abajo van por rowid.
+        cur = c.execute("SELECT rowid AS rid, status FROM resources WHERE client_id=? AND kind='vm' AND ref_id=?"
+                        " ORDER BY rowid DESC LIMIT 1",
                         (client_id, str(vmid))).fetchone()
+        rid = cur["rid"] if cur else -1
         if cur and cur["status"] == "deleting":
             # DELETE llegó en pleno provisioning: el bg task (dueño del ciclo)
             # destruye en PVE y libera recursos — sin carrera con delete_vm.
@@ -3756,7 +3761,7 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
                 log.error(f"cleanup deleting vm {vmid} en PVE falló: {getattr(e, 'detail', e)}")
             if gone_ok:
                 lifecycle.transition(c, client_id=client_id, kind="vm", ref_id=str(vmid),
-                                     event="delete_complete", expected="deleting",
+                                     event="delete_complete", expected="deleting", rowid=rid,
                                      extra_set={"gpu_mapping": None})
             # Si no gone_ok, la fila ya está en deleting, no hacemos nada (sweep lo reintenta)
             if is_gpu and mapping_id:
@@ -3796,15 +3801,15 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
             final_status = "deleted" if gone_ok else "deleting"
             if not gone_ok:
                 lifecycle.transition(c, client_id=client_id, kind="vm", ref_id=str(vmid),
-                                     event="cleanup_failed", expected="deleted")
+                                     event="cleanup_failed", expected="deleted", rowid=rid)
         elif ok:
             lifecycle.transition(c, client_id=client_id, kind="vm", ref_id=str(vmid),
-                                 event="provision_ok", expected="provisioning",
+                                 event="provision_ok", expected="provisioning", rowid=rid,
                                  extra_set={"gpu_mapping": mapping_id})
         else:
             # Si falló: marcar 'failed' + liberar GPU (A-9: persistir 'failed', no 'deleted')
             lifecycle.transition(c, client_id=client_id, kind="vm", ref_id=str(vmid),
-                                 event="provision_fail", expected="provisioning",
+                                 event="provision_fail", expected="provisioning", rowid=rid,
                                  extra_set={"gpu_mapping": None})
     asyncio.create_task(_resource_event_broadcast("vm", str(vmid), final_status, client_id))
     return {"vmid": vmid, "status": final_status, "ssh_url": ssh_url if ok else None}
@@ -3873,15 +3878,17 @@ async def delete_vm(vmid: int, client: dict = Depends(current_client)):
         # A-7: usar lifecycle con CAS; delete_request desde running/stopped -> deleting -> deleted
         # Como ya hicimos el destroy en PVE, usamos delete_complete directo si está en deleting
         # o force_delete si está en otro estado
-        cur_row = c.execute("SELECT status FROM resources WHERE client_id=? AND ref_id=? AND kind='vm'",
+        cur_row = c.execute("SELECT rowid AS rid, status FROM resources WHERE client_id=? AND ref_id=? AND kind='vm'"
+                            " ORDER BY rowid DESC LIMIT 1",
                             (client["id"], str(vmid))).fetchone()
+        drid = cur_row["rid"] if cur_row else -1
         if cur_row and cur_row["status"] == "deleting":
             lifecycle.transition(c, client_id=client["id"], kind="vm", ref_id=str(vmid),
-                                 event="delete_complete", expected="deleting")
+                                 event="delete_complete", expected="deleting", rowid=drid)
         else:
             # Forzar a deleted (ya destruimos en PVE)
             lifecycle.transition(c, client_id=client["id"], kind="vm", ref_id=str(vmid),
-                                 event="force_delete")
+                                 event="force_delete", rowid=drid)
         # FIX red team 30/11: el estado de billing vive fuera de resources
         c.execute("DELETE FROM credit_billing WHERE ref_key=?", (f"vm:{vmid}",))
     return {"vmid": vmid, "status": "deleted"}

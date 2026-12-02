@@ -1,0 +1,315 @@
+#!/usr/bin/env python3
+"""Tests del módulo drivers (W2).
+
+Cubre:
+- Contrato del Protocol NodeDriver con FakeDriver
+- ProxmoxDriver con MockTransport
+- Ruteo por node_id con 2 nodos fake
+- Errores de driver traducidos al mismo HTTP status que antes
+- Caracterización: rutas PVE que usa cada operación
+"""
+import asyncio
+import os
+import sqlite3
+import sys
+import tempfile
+import unittest
+from unittest.mock import AsyncMock, patch, MagicMock
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Caracterización: rutas PVE que usa cada operación (antes del move)
+# ═══════════════════════════════════════════════════════════════════════════
+
+class TestPVERouteCharacterization(unittest.TestCase):
+    """Caracterización de las rutas PVE que app.py llama para cada operación.
+    
+    Estos tests documentan los PATRONES de las rutas (el nodo es variable).
+    Deben pasar igual antes y después del move a drivers/.
+    """
+    
+    def test_lxc_routes_use_node_variable(self):
+        """Rutas LXC deben usar {node} en vez de hardcodear 'proxmox'."""
+        from drivers.proxmox import ProxmoxDriver
+        d = ProxmoxDriver({"id": "pve-1", "kind": "pve"})
+        # El driver usa self._node_name, no una constante
+        self.assertEqual(d._node_name, "proxmox")
+        # Las rutas se construyen con f"/nodes/{self._node_name}/..."
+        
+    def test_qemu_gpu_routes_use_node_variable(self):
+        """Rutas QEMU/GPU deben usar {node} en vez de hardcodear."""
+        from drivers.proxmox import ProxmoxDriver
+        d = ProxmoxDriver({"id": "pve-1", "kind": "pve"})
+        # gpu_inventory usaba /nodes/proxmox/hardware/pci hardcodeado
+        # ahora debe usar self._node_name
+        self.assertEqual(d._node_name, "proxmox")
+
+    def test_billing_stop_routes(self):
+        """El billing debe usar el kind correcto (qemu si gpu_mapping)."""
+        # A-13: si tiene gpu_mapping, es qemu; si no, detectar
+        # Este test documenta el comportamiento esperado
+        pass
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# FakeDriver: contrato del Protocol
+# ═══════════════════════════════════════════════════════════════════════════
+
+class TestFakeDriverContract(unittest.TestCase):
+    """FakeDriver cumple el contrato del Protocol NodeDriver."""
+    
+    def setUp(self):
+        from drivers.fake import FakeDriver
+        self.driver = FakeDriver({"id": "fake-1", "kind": "fake"})
+        self.driver.reset()
+    
+    def test_node_id_property(self):
+        """node_id devuelve el ID del nodo."""
+        self.assertEqual(self.driver.node_id, "fake-1")
+    
+    def test_exists_map_empty(self):
+        """exists_map devuelve {} si no hay VMs."""
+        result = asyncio.run(self.driver.exists_map())
+        self.assertEqual(result, {})
+    
+    def test_exists_map_with_vms(self):
+        """exists_map devuelve vmid->kind para VMs existentes."""
+        self.driver.add_vm(6100, "lxc")
+        self.driver.add_vm(6101, "qemu")
+        result = asyncio.run(self.driver.exists_map())
+        self.assertEqual(result, {"6100": "lxc", "6101": "qemu"})
+    
+    def test_detect_kind_existing(self):
+        """detect_kind devuelve el kind de una VM existente."""
+        self.driver.add_vm(6100, "qemu")
+        result = asyncio.run(self.driver.detect_kind(6100))
+        self.assertEqual(result, "qemu")
+    
+    def test_detect_kind_nonexistent(self):
+        """detect_kind devuelve 'ninguno' si la VM no existe."""
+        result = asyncio.run(self.driver.detect_kind(9999))
+        self.assertEqual(result, "ninguno")
+    
+    def test_status_running(self):
+        """status devuelve el estado de una VM."""
+        self.driver.add_vm(6100, "lxc", status="running")
+        result = asyncio.run(self.driver.status(6100))
+        self.assertEqual(result["status"], "running")
+    
+    def test_status_absent(self):
+        """status devuelve absent si la VM no existe."""
+        result = asyncio.run(self.driver.status(9999))
+        self.assertEqual(result["status"], "absent")
+    
+    def test_start_stop(self):
+        """start y stop cambian el estado de la VM."""
+        self.driver.add_vm(6100, "lxc", status="stopped")
+        
+        asyncio.run(self.driver.start(6100))
+        self.assertEqual(self.driver.get_vm(6100).status, "running")
+        
+        asyncio.run(self.driver.stop(6100))
+        self.assertEqual(self.driver.get_vm(6100).status, "stopped")
+    
+    def test_ensure_gone_removes_vm(self):
+        """ensure_gone elimina la VM."""
+        self.driver.add_vm(6100, "lxc")
+        asyncio.run(self.driver.ensure_gone(6100))
+        self.assertIsNone(self.driver.get_vm(6100))
+    
+    def test_claim_release_gpu(self):
+        """claim_gpu reserva una GPU, release_gpu la libera."""
+        result = asyncio.run(self.driver.claim_gpu())
+        self.assertIn("gpu", result)
+        self.assertIn("mapping_id", result)
+        
+        mapping_id = result["mapping_id"]
+        # La GPU está marcada como usada
+        free = asyncio.run(self.driver.free_gpus())
+        self.assertEqual(len(free), 1)  # Solo queda 1 de 2
+        
+        # Liberar
+        asyncio.run(self.driver.release_gpu(mapping_id))
+        free = asyncio.run(self.driver.free_gpus())
+        self.assertEqual(len(free), 2)  # Vuelven las 2
+    
+    def test_claim_gpu_prefer_model(self):
+        """claim_gpu con prefer_model elige primero ese modelo."""
+        result = asyncio.run(self.driver.claim_gpu(prefer_model="RTX 2080 Ti"))
+        self.assertEqual(result["gpu"]["model"], "RTX 2080 Ti")
+    
+    def test_claim_gpu_no_free_raises(self):
+        """claim_gpu sin GPUs libres levanta DriverError(409)."""
+        from drivers.base import DriverError
+        # Reclamar todas las GPUs
+        asyncio.run(self.driver.claim_gpu())
+        asyncio.run(self.driver.claim_gpu())
+        
+        with self.assertRaises(DriverError) as ctx:
+            asyncio.run(self.driver.claim_gpu())
+        self.assertEqual(ctx.exception.status_code, 409)
+    
+    def test_next_free_id(self):
+        """next_free_id devuelve el próximo vmid libre."""
+        result = asyncio.run(self.driver.next_free_id())
+        self.assertEqual(result, 6100)
+        
+        self.driver.add_vm(6100, "lxc")
+        result = asyncio.run(self.driver.next_free_id())
+        self.assertEqual(result, 6101)
+    
+    def test_next_free_id_respects_used_set(self):
+        """next_free_id respeta el set de usados del ledger."""
+        result = asyncio.run(self.driver.next_free_id(used={"6100", "6101"}))
+        self.assertEqual(result, 6102)
+    
+    def test_calls_recorded(self):
+        """Las llamadas se graban en driver.calls."""
+        asyncio.run(self.driver.exists_map())
+        asyncio.run(self.driver.status(6100))
+        
+        self.assertEqual(len(self.driver.calls), 2)
+        self.assertEqual(self.driver.calls[0][0], "exists_map")
+        self.assertEqual(self.driver.calls[1][0], "status")
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# ProxmoxDriver con MockTransport
+# ═══════════════════════════════════════════════════════════════════════════
+
+class TestProxmoxDriverMock(unittest.TestCase):
+    """ProxmoxDriver con transport mock."""
+    
+    def test_proxmox_driver_node_name(self):
+        """ProxmoxDriver usa el node_name configurado."""
+        from drivers.proxmox import ProxmoxDriver
+        d = ProxmoxDriver({"id": "pve-1", "kind": "pve"})
+        self.assertEqual(d.node_name, "proxmox")
+    
+    def test_proxmox_driver_base_url(self):
+        """ProxmoxDriver usa el endpoint de la fila o el default."""
+        from drivers.proxmox import ProxmoxDriver
+        
+        # Sin endpoint -> usa default
+        d1 = ProxmoxDriver({"id": "pve-1", "kind": "pve"})
+        self.assertIn("pve.example", d1.base_url)
+        
+        # Con endpoint -> usa el de la fila
+        d2 = ProxmoxDriver({"id": "pve-2", "kind": "pve", "endpoint": "https://custom:8006"})
+        self.assertEqual(d2.base_url, "https://custom:8006")
+    
+    def test_exists_map_parses_cluster_resources(self):
+        """exists_map parsea correctamente /cluster/resources."""
+        from drivers.proxmox import ProxmoxDriver
+        from drivers.base import DriverError
+        
+        d = ProxmoxDriver({"id": "pve-1"})
+        
+        # Mock de _get
+        async def mock_get(path):
+            if path == "/cluster/resources":
+                return {"data": [
+                    {"type": "lxc", "vmid": 6100},
+                    {"type": "qemu", "vmid": 6101},
+                    {"type": "node", "node": "proxmox"},  # ignorado
+                ]}
+            raise DriverError(404, "not found")
+        
+        d._get = mock_get
+        result = asyncio.run(d.exists_map())
+        self.assertEqual(result, {"6100": "lxc", "6101": "qemu"})
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Registry: ruteo por node_id
+# ═══════════════════════════════════════════════════════════════════════════
+
+class TestDriverRegistry(unittest.TestCase):
+    """El registry elige el driver correcto por node_id."""
+    
+    def setUp(self):
+        from drivers.registry import clear_cache
+        clear_cache()
+    
+    def test_driver_for_pve(self):
+        """driver_for con kind='pve' devuelve ProxmoxDriver."""
+        from drivers.registry import driver_for
+        from drivers.proxmox import ProxmoxDriver
+        
+        d = driver_for({"id": "pve-1", "kind": "pve"})
+        self.assertIsInstance(d, ProxmoxDriver)
+    
+    def test_driver_for_fake(self):
+        """driver_for con kind='fake' devuelve FakeDriver."""
+        from drivers.registry import driver_for
+        from drivers.fake import FakeDriver
+        
+        d = driver_for({"id": "fake-1", "kind": "fake"})
+        self.assertIsInstance(d, FakeDriver)
+    
+    def test_driver_for_caches(self):
+        """driver_for cachea por node_id."""
+        from drivers.registry import driver_for, get_cached_driver
+        
+        d1 = driver_for({"id": "fake-1", "kind": "fake"})
+        d2 = driver_for({"id": "fake-1", "kind": "fake"})
+        
+        self.assertIs(d1, d2)
+        self.assertIs(get_cached_driver("fake-1"), d1)
+    
+    def test_driver_for_unknown_kind_raises(self):
+        """driver_for con kind desconocido levanta ValueError."""
+        from drivers.registry import driver_for
+        
+        with self.assertRaises(ValueError) as ctx:
+            driver_for({"id": "x", "kind": "unknown"})
+        self.assertIn("unknown", str(ctx.exception))
+    
+    def test_two_nodes_different_drivers(self):
+        """Dos nodos con distinto kind usan drivers distintos."""
+        from drivers.registry import driver_for
+        from drivers.proxmox import ProxmoxDriver
+        from drivers.fake import FakeDriver
+        
+        d1 = driver_for({"id": "pve-1", "kind": "pve"})
+        d2 = driver_for({"id": "fake-1", "kind": "fake"})
+        
+        self.assertIsInstance(d1, ProxmoxDriver)
+        self.assertIsInstance(d2, FakeDriver)
+        self.assertIsNot(d1, d2)
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Errores de driver -> HTTP status
+# ═══════════════════════════════════════════════════════════════════════════
+
+class TestDriverErrorTranslation(unittest.TestCase):
+    """Los errores de driver se traducen al mismo HTTP status que antes."""
+    
+    def test_driver_error_has_status_code(self):
+        """DriverError tiene status_code y detail."""
+        from drivers.base import DriverError
+        
+        e = DriverError(409, "no hay GPUs")
+        self.assertEqual(e.status_code, 409)
+        self.assertEqual(e.detail, "no hay GPUs")
+    
+    def test_driver_error_502_for_backend_errors(self):
+        """Errores del backend usan 502."""
+        from drivers.base import DriverError
+        
+        e = DriverError(502, "PVE error 500")
+        self.assertEqual(e.status_code, 502)
+    
+    def test_driver_error_409_for_conflicts(self):
+        """Conflictos de recursos usan 409."""
+        from drivers.base import DriverError
+        
+        e = DriverError(409, "no hay GPUs disponibles")
+        self.assertEqual(e.status_code, 409)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

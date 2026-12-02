@@ -1,0 +1,92 @@
+test_1_no_interrumpible_nunca_sale (__main__.Federation.test_1_no_interrumpible_nunca_sale) ... FAIL
+test_2_interrumpible_corre_en_el_par_y_ssh_apunta_al_par (__main__.Federation.test_2_interrumpible_corre_en_el_par_y_ssh_apunta_al_par) ... FAIL
+test_3_stop_start_se_reflejan_en_el_par (__main__.Federation.test_3_stop_start_se_reflejan_en_el_par) ... ERROR
+test_4_pausa_del_par_se_refleja_y_no_se_cobra (__main__.Federation.test_4_pausa_del_par_se_refleja_y_no_se_cobra) ... ERROR
+test_5_usage_report_contrafirmado_en_ambos_lados (__main__.Federation.test_5_usage_report_contrafirmado_en_ambos_lados) ... FAIL
+test_6_report_con_firma_falsa_o_cadena_rota_se_rechaza (__main__.Federation.test_6_report_con_firma_falsa_o_cadena_rota_se_rechaza) ... ERROR
+test_7_retry_de_delegacion_no_duplica (__main__.Federation.test_7_retry_de_delegacion_no_duplica) ... FAIL
+test_8_respuesta_sin_firma_del_par_se_rechaza (__main__.Federation.test_8_respuesta_sin_firma_del_par_se_rechaza)
+Un 'provider' que responde sin X-Fed-Signature no puede hacer correr una VM del consumer. ... /usr/lib/python3.12/unittest/case.py:589: ResourceWarning: unclosed <socket.socket fd=6, family=2, type=1, proto=0, laddr=('127.0.0.1', 44493)>
+  if method() is not None:
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+ok
+test_9_tope_de_deuda_frena_nuevas (__main__.Federation.test_9_tope_de_deuda_frena_nuevas) ... ok
+test_zz_par_muerto_falla_la_vm_y_deja_de_cobrar (__main__.Federation.test_zz_par_muerto_falla_la_vm_y_deja_de_cobrar) ... ERROR
+[poll] error: Remote end closed connection without response
+
+======================================================================
+ERROR: test_3_stop_start_se_reflejan_en_el_par (__main__.Federation.test_3_stop_start_se_reflejan_en_el_par)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/home/agent/nubecita-wt-scheduler/test_w71.py", line 196, in test_3_stop_start_se_reflejan_en_el_par
+    vmid = self.vmid
+           ^^^^^^^^^
+AttributeError: 'Federation' object has no attribute 'vmid'
+
+======================================================================
+ERROR: test_4_pausa_del_par_se_refleja_y_no_se_cobra (__main__.Federation.test_4_pausa_del_par_se_refleja_y_no_se_cobra)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/home/agent/nubecita-wt-scheduler/test_w71.py", line 205, in test_4_pausa_del_par_se_refleja_y_no_se_cobra
+    vmid = self.vmid
+           ^^^^^^^^^
+AttributeError: 'Federation' object has no attribute 'vmid'
+
+======================================================================
+ERROR: test_6_report_con_firma_falsa_o_cadena_rota_se_rechaza (__main__.Federation.test_6_report_con_firma_falsa_o_cadena_rota_se_rechaza)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/home/agent/nubecita-wt-scheduler/test_w71.py", line 227, in test_6_report_con_firma_falsa_o_cadena_rota_se_rechaza
+    last = self.A.q("SELECT * FROM fed_ledger ORDER BY seq DESC LIMIT 1")[0]
+           ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^
+IndexError: list index out of range
+
+======================================================================
+ERROR: test_zz_par_muerto_falla_la_vm_y_deja_de_cobrar (__main__.Federation.test_zz_par_muerto_falla_la_vm_y_deja_de_cobrar)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/home/agent/nubecita-wt-scheduler/test_w71.py", line 300, in test_zz_par_muerto_falla_la_vm_y_deja_de_cobrar
+    vmid = self.vmid
+           ^^^^^^^^^
+AttributeError: 'Federation' object has no attribute 'vmid'
+
+======================================================================
+FAIL: test_1_no_interrumpible_nunca_sale (__main__.Federation.test_1_no_interrumpible_nunca_sale)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/home/agent/nubecita-wt-scheduler/test_w71.py", line 176, in test_1_no_interrumpible_nunca_sale
+    self.assertEqual(r.status_code, 409, r.text)
+AssertionError: 503 != 409 : {"detail":"no hay nodos operativos en el cloud"}
+
+======================================================================
+FAIL: test_2_interrumpible_corre_en_el_par_y_ssh_apunta_al_par (__main__.Federation.test_2_interrumpible_corre_en_el_par_y_ssh_apunta_al_par)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/home/agent/nubecita-wt-scheduler/test_w71.py", line 181, in test_2_interrumpible_corre_en_el_par_y_ssh_apunta_al_par
+    self.assertEqual(r.status_code, 200, r.text)
+AssertionError: 503 != 200 : {"detail":"no hay nodos operativos en el cloud"}
+
+======================================================================
+FAIL: test_5_usage_report_contrafirmado_en_ambos_lados (__main__.Federation.test_5_usage_report_contrafirmado_en_ambos_lados)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/home/agent/nubecita-wt-scheduler/test_w71.py", line 219, in test_5_usage_report_contrafirmado_en_ambos_lados
+    self.assertTrue(ok, "no llegó ningún UsageReport contra-firmado al consumer")
+AssertionError: [] is not true : no llegó ningún UsageReport contra-firmado al consumer
+
+======================================================================
+FAIL: test_7_retry_de_delegacion_no_duplica (__main__.Federation.test_7_retry_de_delegacion_no_duplica)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/home/agent/nubecita-wt-scheduler/test_w71.py", line 246, in test_7_retry_de_delegacion_no_duplica
+    self.assertLess(r1["code"], 300, r1); self.assertLess(r2["code"], 300, r2)
+    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 500 not less than 300 : {'code': 500, 'text': 'Internal Server Error'}
+
+----------------------------------------------------------------------
+Ran 10 tests in 24.127s
+
+FAILED (failures=4, errors=4)
+[agent] starting loop for node agent-pc-aula-b-0cd0e58e
+sys:1: ResourceWarning: unclosed file <_io.TextIOWrapper name='/tmp/w71-consumer-o3lhhx9w/out.log' mode='w' encoding='UTF-8'>
+sys:1: ResourceWarning: unclosed file <_io.TextIOWrapper name='/tmp/w71-provider-3kpjuhtx/out.log' mode='w' encoding='UTF-8'>

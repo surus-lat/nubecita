@@ -2,3 +2,6 @@ sacar BEGIN IMMEDIATE de create_vm: MATADO
 romper chequeo de credito atomico: MATADO
 quitar filtro client_id en broadcast WS: MATADO
 scheduler acepta nodos drain: MATADO
+W4.2 GPU fijo pve-1: MATADO
+W4.2 credito solo nueva: MATADO
+W4.2 tick sin offline: MATADO

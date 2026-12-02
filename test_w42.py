@@ -45,7 +45,7 @@ class Base(unittest.TestCase):
         app._driver_for_node = drv_for
         app._PROVIDER_KINDS["fake"] = FakeDriver
         app._wake_provision_worker = lambda: None
-        async def health(): return {}
+        async def health(node_id=""): return {}
         app._gpu_health = health
         self.cli = TestClient(app.app)
 
@@ -94,6 +94,9 @@ class MultiNodeE2E(Base):
 
     def test_gpu_se_reserva_en_el_nodo_elegido(self):
         _reset([{"id": "pve-1", "gpus": 0, "cpu": 50}, {"id": "pve-2", "gpus": 2, "cpu": 50}])
+        # W4.2: vaciar GPUs del driver de pve-1 porque el driver es la verdad
+        self.drvs["pve-1"] = FakeDriver({"id": "pve-1", "kind": "fake"})
+        self.drvs["pve-1"]._gpus = []  # pve-1 no tiene GPUs
         r = self.post(gpu=True, disk_gb=10)
         self.assertEqual(r.status_code, 200, r.text)
         self.assertEqual(set(self.per_node()), {"pve-2"})

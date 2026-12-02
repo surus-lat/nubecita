@@ -50,5 +50,57 @@ mut_sched "scheduler acepta nodos drain" \
     'if n.get("status") != "online":' \
     'if False:  # mutant: accept offline/drain nodes'
 
+# ═══════════════════════════════════════════════════════════════════════════
+# W4.2: Mutantes de los 3 bugs corregidos
+# ═══════════════════════════════════════════════════════════════════════════
+
+# W4.2 Mutante 1: _claim_free_gpu vuelve a "pve-1" fijo
+# usamos Python para multilinea
+D=$(mktemp -d); git worktree add -q $D HEAD; cp test_w42.py $D/
+( cd $D && python3 - <<'PYEOF'
+s=open("app.py").read()
+old = '''if not node_id:
+        raise HTTPException(500, "_claim_free_gpu requiere node_id")
+    drv = _driver_for_node(node_id)'''
+new = '''# mutant: vuelve a pve-1 fijo
+    drv = _driver_for_node("pve-1")'''
+assert s.count(old)==1, f"count={s.count(old)} for claim_gpu"
+open("app.py","w").write(s.replace(old,new))
+PYEOF
+)
+( cd $D && $PY test_w42.py >/dev/null 2>&1 ) && r=SOBREVIVE || r=MATADO
+echo "W4.2 GPU fijo pve-1: $r" | tee -a $OUT
+git worktree remove --force $D
+
+# W4.2 Mutante 2: el crédito solo mira la VM nueva
+D=$(mktemp -d); git worktree add -q $D HEAD; cp test_w42.py $D/
+( cd $D && python3 - <<'PYEOF'
+s=open("app.py").read()
+old = "total_cost = existing_cost + new_vm_cost"
+new = "total_cost = new_vm_cost  # mutant: ignorar VMs existentes"
+assert s.count(old)==1, f"count={s.count(old)} for credit"
+open("app.py","w").write(s.replace(old,new))
+PYEOF
+)
+( cd $D && $PY test_w42.py >/dev/null 2>&1 ) && r=SOBREVIVE || r=MATADO
+echo "W4.2 credito solo nueva: $r" | tee -a $OUT
+git worktree remove --force $D
+
+# W4.2 Mutante 3: el tick no reconsulta los nodos offline
+# Esta mutación es multilinea; usamos Python directamente
+D=$(mktemp -d); git worktree add -q $D HEAD; cp test_w42.py $D/
+( cd $D && python3 - <<'PYEOF'
+import sys; s=open("app.py").read()
+old = '''rows = c.execute("""SELECT * FROM nodes WHERE status IN ('online', 'drain')
+                           OR (status = 'offline' AND health LIKE 'probe_failed%')""").fetchall()'''
+new = 'rows = c.execute("SELECT * FROM nodes WHERE status IN (\'online\', \'drain\')").fetchall()  # mutant'
+assert s.count(old)==1, f"count={s.count(old)} for tick offline"
+open("app.py","w").write(s.replace(old,new))
+PYEOF
+)
+( cd $D && $PY test_w42.py >/dev/null 2>&1 ) && r=SOBREVIVE || r=MATADO
+echo "W4.2 tick sin offline: $r" | tee -a $OUT
+git worktree remove --force $D
+
 echo "--- Resumen ---"
 cat $OUT

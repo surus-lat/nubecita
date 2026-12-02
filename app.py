@@ -472,6 +472,58 @@ HEARTBEAT_INTERVAL = int(os.environ.get("HEARTBEAT_INTERVAL", "60"))  # segundos
 HEARTBEAT_FAIL_THRESHOLD = int(os.environ.get("HEARTBEAT_FAIL_THRESHOLD", "3"))
 
 
+async def _heartbeat_tick():
+    """W4.2: Una vuelta del heartbeat, extraída para tests.
+
+    Prueba:
+    - Nodos 'online' y 'drain': si el probe falla K veces, pasan a 'offline'
+    - Nodos 'offline' con health LIKE 'probe_failed%' (caídos por heartbeat):
+      si el probe OK, vuelven a 'online'
+    - Nodos 'offline' por admin (health no empieza con 'probe_failed'): no se tocan
+    - NUNCA se tocan las VMs
+    """
+    import logging
+    log = logging.getLogger("heartbeat")
+
+    with db() as c:
+        # W4.2: también probar nodos offline que cayeron por heartbeat (pueden recuperarse)
+        rows = c.execute("""SELECT * FROM nodes WHERE status IN ('online', 'drain')
+                           OR (status = 'offline' AND health LIKE 'probe_failed%')""").fetchall()
+
+    for row in rows:
+        node_id = row["id"]
+        cur_status = row["status"]
+        cur_health = row["health"] or ""
+        is_offline_by_heartbeat = (cur_status == "offline" and cur_health.startswith("probe_failed"))
+
+        try:
+            drv = _driver_for_node(node_id)
+            if hasattr(drv, "probe"):
+                await drv.probe()
+            # Probe OK: resetear contador de fallos, actualizar last_seen
+            with db() as c:
+                if is_offline_by_heartbeat:
+                    # W4.2: nodo caído por heartbeat que volvió a responder -> online
+                    c.execute("""UPDATE nodes SET last_seen=datetime('now'),
+                                 probe_fail_count=0, health='probe_ok', status='online' WHERE id=?""", (node_id,))
+                    log.info(f"nodo {node_id} volvió a online tras recuperarse")
+                else:
+                    c.execute("""UPDATE nodes SET last_seen=datetime('now'),
+                                 probe_fail_count=0, health='probe_ok' WHERE id=?""", (node_id,))
+        except Exception as e:
+            # Probe falló: incrementar contador
+            with db() as c:
+                c.execute("UPDATE nodes SET probe_fail_count=probe_fail_count+1 WHERE id=?", (node_id,))
+                r = c.execute("SELECT probe_fail_count, status FROM nodes WHERE id=?", (node_id,)).fetchone()
+                fail_count = r["probe_fail_count"] if r else 0
+                new_status = r["status"] if r else "online"
+                if fail_count >= HEARTBEAT_FAIL_THRESHOLD and new_status != "offline":
+                    # Pasar a offline pero NO tocar las VMs
+                    c.execute("UPDATE nodes SET status='offline', health=? WHERE id=?",
+                              (f"probe_failed_{fail_count}x: {str(e)[:80]}", node_id))
+                    log.warning(f"nodo {node_id} pasó a offline tras {fail_count} probes fallidos")
+
+
 async def node_heartbeat_loop():
     """F1: Heartbeat de nodos — probe periódico y failover automático."""
     import logging
@@ -479,30 +531,7 @@ async def node_heartbeat_loop():
     while True:
         await asyncio.sleep(HEARTBEAT_INTERVAL)
         try:
-            with db() as c:
-                rows = c.execute("SELECT * FROM nodes WHERE status IN ('online', 'drain')").fetchall()
-            for row in rows:
-                node_id = row["id"]
-                try:
-                    drv = _driver_for_node(node_id)
-                    if hasattr(drv, "probe"):
-                        await drv.probe()
-                    # Probe OK: resetear contador de fallos, actualizar last_seen
-                    with db() as c:
-                        c.execute("""UPDATE nodes SET last_seen=datetime('now'),
-                                     probe_fail_count=0, health='probe_ok' WHERE id=?""", (node_id,))
-                except Exception as e:
-                    # Probe falló: incrementar contador
-                    with db() as c:
-                        c.execute("UPDATE nodes SET probe_fail_count=probe_fail_count+1 WHERE id=?", (node_id,))
-                        r = c.execute("SELECT probe_fail_count, status FROM nodes WHERE id=?", (node_id,)).fetchone()
-                        fail_count = r["probe_fail_count"] if r else 0
-                        cur_status = r["status"] if r else "online"
-                        if fail_count >= HEARTBEAT_FAIL_THRESHOLD and cur_status != "offline":
-                            # Pasar a offline pero NO tocar las VMs
-                            c.execute("UPDATE nodes SET status='offline', health=? WHERE id=?",
-                                      (f"probe_failed_{fail_count}x: {str(e)[:80]}", node_id))
-                            log.warning(f"nodo {node_id} pasó a offline tras {fail_count} probes fallidos")
+            await _heartbeat_tick()
         except Exception as e:
             import traceback
             log.error(f"node_heartbeat_loop: {e}\n{traceback.format_exc()}")
@@ -1331,15 +1360,21 @@ async def _get_free_gpus_count(node_id: str, node_kind: str) -> int | None:
 
 
 async def _scheduler_candidates_async(need_gpu: bool = False) -> list:
-    """Versión async de _scheduler_candidates que incluye free_gpus."""
+    """Versión async de _scheduler_candidates que incluye free_gpus.
+
+    W4.2: Con need_gpu, consultar free_gpus al driver de CADA nodo candidato,
+    sin mirar la columna `gpus`. Es fail-closed y con el cache TTL que ya existe.
+    La verdad es el driver, no la columna `nodes.gpus`.
+    """
     with db() as c:
         rows = [dict(r) for r in c.execute("SELECT * FROM nodes ORDER BY id")]
 
     cands = []
     for r in rows:
-        # Solo consultar GPUs si se necesita una y el nodo puede tener
+        # W4.2: Con need_gpu, consultar free_gpus de TODOS los nodos candidatos
+        # (el driver es la verdad; la columna gpus puede no estar actualizada)
         free_gpus = None
-        if need_gpu and r.get("gpus"):
+        if need_gpu:
             free_gpus = await _get_free_gpus_count(r["id"], r.get("kind", "pve"))
 
         cands.append(scheduler.Candidate(
@@ -1682,7 +1717,7 @@ async def _pci_mappings(drv=None) -> dict:
             out[m["id"]] = {"addr": kv.get("path"), "node": kv.get("node")}
     return out
 
-async def _gpu_health() -> dict:
+async def _gpu_health(node_id: str = "") -> dict:
     """Estado electrico de las GPUs del host via el worker (sysfs del host).
 
     El cloudapi corre en un LXC y no puede leer /sys/bus/pci del host: el
@@ -1690,6 +1725,9 @@ async def _gpu_health() -> dict:
     alive=False = config space lee todo ff (GPU colgada a nivel PCIe; solo
     revive con power-cycle/reboot). Fail-OPEN: si el worker no responde,
     ninguna GPU se marca muerta (no castigar al pool por un worker caido).
+
+    W4.2: Recibe node_id para soportar múltiples nodos con GPU (futuro: el
+    endpoint del worker dependerá del nodo). Por ahora usa INJECT_HOST global.
     """
     if not INJECT_TOKEN:
         return {}
@@ -1735,18 +1773,22 @@ def _gpu_pick_order(free: list, prefer_model: str) -> list:
     return want + rest
 
 
-async def _claim_free_gpu(prefer_model: str = "") -> dict:
+async def _claim_free_gpu(prefer_model: str = "", node_id: str = "") -> dict:
     """Reserva una GPU libre: crea el mapping PCI y devuelve {gpu, mapping_id}.
 
     Si prefer_model se indica, intenta ANTES una tarjeta de ese modelo (y si no
     queda ninguna de ese modelo, usa la siguiente libre). Si no hay ninguna
-    libre: 409. W2.5: delega al driver del nodo GPU (pve-1).
+    libre: 409.
+
+    W4.2: Recibe node_id del nodo elegido por el scheduler. NUNCA usa "pve-1" fijo.
     """
-    drv = _driver_for_node("pve-1")
+    if not node_id:
+        raise HTTPException(500, "_claim_free_gpu requiere node_id")
+    drv = _driver_for_node(node_id)
     try:
         result = await drv.claim_gpu(prefer_model)
         # Enriquecer la GPU con estado de salud
-        health = await _gpu_health()
+        health = await _gpu_health(node_id)
         g = result.get("gpu", {})
         g["dead"] = health.get(g.get("addr", ""), {}).get("alive", True) is False
         if g.get("dead"):
@@ -1758,9 +1800,14 @@ async def _claim_free_gpu(prefer_model: str = "") -> dict:
         raise HTTPException(e.status_code, e.detail)
 
 
-async def _release_gpu(mapping_id: str):
-    """Borra el mapping PCI (la GPU vuelve a estar libre). W2.5: usa driver."""
-    drv = _driver_for_node("pve-1")
+async def _release_gpu(mapping_id: str, node_id: str = ""):
+    """Borra el mapping PCI (la GPU vuelve a estar libre).
+
+    W4.2: Recibe node_id del nodo del recurso. NUNCA usa "pve-1" fijo.
+    """
+    if not node_id:
+        raise HTTPException(500, "_release_gpu requiere node_id")
+    drv = _driver_for_node(node_id)
     try:
         await drv.release_gpu(mapping_id)
     except drivers.DriverError:
@@ -2395,7 +2442,8 @@ async def admin_force_delete_resource(kind: str, ref_id: str):
             # el error y marcar deleted sobre una VM viva (bug 24/10).
             await _pve_ensure_gone(api, int(ref_id))
             if gmap:
-                await _release_gpu(gmap)
+                # W4.2: usar el node_id del recurso
+                await _release_gpu(gmap, node_id=_row_node_id(r))
             host_id = r["host_id"] if "host_id" in r.keys() else None
             try:
                 sshgw_down(int(ref_id), host_id)
@@ -2695,14 +2743,15 @@ async def reconcile_deleted_vms() -> dict:
             # una fila 'deleted' vieja del pool rotativo)
             with db() as c:
                 row = c.execute(
-                    "SELECT gpu_mapping FROM resources WHERE kind='vm' AND status IN ('deleted','failed') AND ref_id=? LIMIT 1",
+                    "SELECT gpu_mapping, node_id FROM resources WHERE kind='vm' AND status IN ('deleted','failed') AND ref_id=? LIMIT 1",
                     (vmid,)).fetchone()
                 has_active = c.execute(
                     "SELECT 1 FROM resources WHERE kind='vm' AND status NOT IN ('deleted','failed') AND ref_id=? LIMIT 1",
                     (vmid,)).fetchone()
-            gmap = row[0] if row and row[0] else None
+            gmap = row["gpu_mapping"] if row and row["gpu_mapping"] else None
             if gmap and not has_active:
-                await _release_gpu(gmap)
+                # W4.2: usar el node_id del recurso
+                await _release_gpu(gmap, node_id=_row_node_id(row))
             done.append(f"{kind}:{vmid}")
         except HTTPException:
             done.append(f"{kind}:{vmid} (FALLO)")
@@ -2845,7 +2894,8 @@ async def _handle_failed_job(job: dict, log):
 
     if is_gpu and mapping_id:
         try:
-            await _release_gpu(mapping_id)
+            # W4.2: usar el node_id del job
+            await _release_gpu(mapping_id, node_id=node_id)
         except Exception as e:
             log.error(f"release_gpu {mapping_id} falló: {e}")
 
@@ -2967,7 +3017,8 @@ async def _reconcile_orphan_provisioning(log):
 
         if gpu_mapping:
             try:
-                await _release_gpu(gpu_mapping)
+                # W4.2: usar el node_id del recurso
+                await _release_gpu(gpu_mapping, node_id=node_id)
             except Exception as e:
                 log.error(f"release_gpu {gpu_mapping} falló: {e}")
 
@@ -3362,11 +3413,12 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
 
     # GPU: reservar AHORA (síncrono) para que el 409 se vea de inmediato.
     # Si no queda GPU libre, NO se inserta fila ni se consume vmid.
+    # W4.2: usar el nodo elegido por el scheduler (node["id"]).
     mapping_id = None
     gpu_model = None
     if is_gpu:
         try:
-            claimed = await _claim_free_gpu(body.gpu_model or "")
+            claimed = await _claim_free_gpu(body.gpu_model or "", node_id=node["id"])
             mapping_id = claimed["mapping_id"]
             gpu_model = claimed["gpu"].get("model") or body.gpu_model or None
         except HTTPException:
@@ -3407,16 +3459,26 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
             if quota_error:
                 c.execute("ROLLBACK")
             else:
-                # A-5: check de crédito atómico (saldo debe cubrir TODAS las VMs vivas + nueva)
-                total_vms = vm_count + 1
-                # Costo estimado de todas las VMs vivas + nueva por 1 hora
-                # (simplificado: solo verificamos que el saldo cubra el costo de la nueva)
+                # A-5/W4.2: check de crédito atómico (saldo debe cubrir TODAS las VMs vivas + nueva)
+                # Estados para cuota: LIVE_FOR_QUOTA ∪ BILLABLE = running, provisioning
+                live_states = ','.join(f"'{s}'" for s in sorted(lifecycle.LIVE_FOR_QUOTA | lifecycle.BILLABLE))
                 credit_row = c.execute("SELECT credits FROM users WHERE username=?", (client["id"],)).fetchone()
                 user_credits = credit_row["credits"] if credit_row else 0.0
+                # Calcular costo de TODAS las VMs vivas del cliente
+                live_vms = c.execute(f"""SELECT cpu, ram_mb, disk_gb, gpu_mapping, gpu_model
+                    FROM resources WHERE client_id=? AND kind='vm' AND status IN ({live_states})""",
+                    (client["id"],)).fetchall()
+                existing_cost = sum(
+                    vm_hourly_cost(v["cpu"], v["ram_mb"], v["disk_gb"],
+                                   1 if v["gpu_mapping"] else 0,
+                                   v["gpu_model"] if v["gpu_model"] else "")
+                    for v in live_vms
+                )
                 new_vm_cost = vm_hourly_cost(body.cpu, body.ram_gb*1024, body.disk_gb,
                                              1 if is_gpu else 0, body.gpu_model or "")
-                if user_credits < new_vm_cost:
-                    quota_error = f"créditos insuficientes ({user_credits:.2f} < {new_vm_cost:.2f} cr/h)"
+                total_cost = existing_cost + new_vm_cost
+                if user_credits < total_cost:
+                    quota_error = f"créditos insuficientes ({user_credits:.2f} < {total_cost:.2f} cr/h necesarios para todas tus VMs)"
                     c.execute("ROLLBACK")
                 else:
                     # A-4: INSERT atómico (también verifica vmid único)
@@ -3457,12 +3519,16 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
         if quota_error:
             # Liberar GPU si la reservamos
             if mapping_id:
-                await _release_gpu(mapping_id)
-            raise HTTPException(403, quota_error)
+                # W4.2: usar el nodo elegido por el scheduler
+                await _release_gpu(mapping_id, node_id=node["id"])
+            # W4.2: 402 para créditos insuficientes, 403 para cuota excedida
+            is_credit_error = "créditos" in quota_error
+            raise HTTPException(402 if is_credit_error else 403, quota_error)
         if inserted:
             break
         if mapping_id:
-            await _release_gpu(mapping_id)
+            # W4.2: usar el nodo elegido por el scheduler
+            await _release_gpu(mapping_id, node_id=node["id"])
             mapping_id = None
             gpu_model = None
         await asyncio.sleep(0.3)
@@ -3590,7 +3656,8 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
         except (drivers.DriverError, Exception):
             pass
         if is_gpu and mapping_id:
-            await _release_gpu(mapping_id)
+            # W4.2: usar el node_id del recurso
+            await _release_gpu(mapping_id, node_id=node["id"])
         # A-18: revertir sshgw_up y limpiar la clave si se creó
         try:
             sshgw_down(vmid, host_id)
@@ -3634,7 +3701,8 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
             # Si no gone_ok, la fila ya está en deleting, no hacemos nada (sweep lo reintenta)
             if is_gpu and mapping_id:
                 try:
-                    await _release_gpu(mapping_id)
+                    # W4.2: usar el node_id del recurso
+                    await _release_gpu(mapping_id, node_id=node["id"])
                 except Exception:
                     pass
             try:
@@ -3656,7 +3724,8 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
                 log.error(f"cleanup deleted-while-provisioning vm {vmid} en PVE fallo: {getattr(e, 'detail', e)}")
             if is_gpu and mapping_id:
                 try:
-                    await _release_gpu(mapping_id)
+                    # W4.2: usar el node_id del recurso
+                    await _release_gpu(mapping_id, node_id=node["id"])
                 except Exception:
                     pass
             try:
@@ -3731,7 +3800,8 @@ async def delete_vm(vmid: int, client: dict = Depends(current_client)):
     await _pve_ensure_gone(api, vmid)
     # liberar la GPU si era una VM con GPU (borrar el mapping PCI)
     if is_qemu:
-        await _release_gpu(gmap)
+        # W4.2: usar el node_id del recurso
+        await _release_gpu(gmap, node_id=_row_node_id(r))
     # bajar el gateway ssh de esta VM y borrar su hostname público
     try:
         sshgw_down(vmid, host_id)

@@ -609,19 +609,22 @@ class TestResponseFormat(unittest.TestCase):
 
 class TestHeartbeatBehavior(unittest.TestCase):
     """F1: El heartbeat NO modifica status de VMs."""
-    
+
     def test_heartbeat_code_no_vm_update(self):
-        """node_heartbeat_loop NO hace UPDATE de resources."""
+        """node_heartbeat_loop y _heartbeat_tick NO hacen UPDATE de resources."""
         import app
         import inspect
-        
-        source = inspect.getsource(app.node_heartbeat_loop)
+
+        # W4.2: la lógica está en _heartbeat_tick, el loop solo llama a tick
+        source_loop = inspect.getsource(app.node_heartbeat_loop)
+        source_tick = inspect.getsource(app._heartbeat_tick)
+        source = source_loop + source_tick
         # El heartbeat NO debe modificar resources (solo nodes)
         self.assertNotIn("UPDATE resources", source,
-            "node_heartbeat_loop NO debe modificar resources (F1)")
-        # Pero SÍ debe modificar nodes
-        self.assertIn("UPDATE nodes", source,
-            "node_heartbeat_loop debe modificar nodes")
+            "heartbeat NO debe modificar resources (F1)")
+        # Pero SÍ debe modificar nodes (en _heartbeat_tick)
+        self.assertIn("UPDATE nodes", source_tick,
+            "_heartbeat_tick debe modificar nodes")
 
 
 # ═══════════════════════════════════════════════════════════════════════════

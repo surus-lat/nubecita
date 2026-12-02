@@ -605,3 +605,75 @@ romper chequeo de credito atomico: MATADO
 quitar filtro client_id en broadcast WS: MATADO
 scheduler acepta nodos drain: MATADO
 ```
+
+
+## W4.2: Bugs e2e multinodo (test_w42.py)
+
+**Fecha:** 2026-12-02
+**Branch:** feat/scheduler
+
+### Resumen
+
+W4.2 corrige 3 bugs encontrados por test_w42.py (e2e multinodo real contra la app):
+1. GPU en el nodo equivocado (multinodo roto para GPU)
+2. Crédito no agregado (A-5 a medias)
+3. Heartbeat no testeable y nodos offline nunca vuelven
+
+### Bug 1: GPU en el nodo equivocado
+
+**Qué pasaba:**
+- `_scheduler_candidates_async` solo consultaba `free_gpus` si `nodes.gpus > 0`
+- `_claim_free_gpu` y `_release_gpu` siempre iban a "pve-1" hardcodeado
+
+**Fix:**
+- Con `need_gpu`, consultar `free_gpus` al driver de CADA nodo candidato (el driver es
+  la verdad, no la columna `nodes.gpus`)
+- `_claim_free_gpu(prefer_model, node_id)` y `_release_gpu(mapping_id, node_id)` usan
+  el driver del nodo pasado
+- Todos los call-sites de `_release_gpu` actualizados para pasar `node_id`
+
+### Bug 2: Crédito no agregado
+
+**Qué pasaba:**
+- 5 POST en ráfaga con saldo para 1,5 VM-hora creaban 5 VMs
+- El check solo verificaba el costo de la VM nueva, no el costo agregado
+
+**Fix:**
+- Dentro de la misma transacción BEGIN IMMEDIATE:
+  - Calcular costo de TODAS las VMs vivas del cliente (en LIVE_FOR_QUOTA ∪ BILLABLE)
+  - Verificar `saldo >= Σ(costo VMs vivas) + costo(nueva)`
+- HTTP 402 para créditos insuficientes, 403 para cuota excedida
+
+### Bug 3: Heartbeat no testeable y nodos offline nunca vuelven
+
+**Qué pasaba:**
+- La lógica vivía en un `while True` con `sleep` → no testeable
+- Solo seleccionaba `status IN ('online','drain')` → nodos offline por heartbeat nunca
+  se volvían a probar
+
+**Fix:**
+- Extraer `async def _heartbeat_tick()` con la lógica de una vuelta
+- El tick también prueba nodos `offline` con `health LIKE 'probe_failed%'`
+  (caídos por heartbeat, no por admin)
+- Un probe OK sobre un nodo offline-por-heartbeat lo devuelve a `online`
+- Nodos offline por admin o en drain conservan su status
+- NUNCA se tocan las VMs
+
+### Tests
+
+Ver `test_w42.py`:
+- `test_gpu_se_reserva_en_el_nodo_elegido`: GPU se reserva en pve-2, no pve-1
+- `test_rafaga_credito_alcanza_para_una`: 5 POST concurrentes solo crean 1 VM
+- `test_offline_sin_tocar_vms_y_vuelve`: nodo vuelve a online tras recuperarse
+
+Evidencia de rojo→verde en `docs/hardening/w4.2-red.txt`.
+
+### Mutation testing (W4.2)
+
+3 mutantes adicionales, todos matados:
+
+| Mutación | Resultado | Test que lo mata |
+|----------|-----------|------------------|
+| _claim_free_gpu vuelve a "pve-1" fijo | MATADO | test_gpu_se_reserva_en_el_nodo_elegido |
+| Crédito solo mira la VM nueva | MATADO | test_rafaga_credito_alcanza_para_una |
+| Tick no reconsulta nodos offline | MATADO | test_offline_sin_tocar_vms_y_vuelve |

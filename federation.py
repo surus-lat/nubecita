@@ -282,7 +282,15 @@ def migrate(conn) -> None:
         advertisement_json TEXT NOT NULL,
         fetched_at TEXT DEFAULT (datetime('now'))
     )""")
-    
+
+    # W7.1: columna entry_hash en fed_ledger (idempotente)
+    try:
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(fed_ledger)").fetchall()]
+        if "entry_hash" not in cols:
+            conn.execute("ALTER TABLE fed_ledger ADD COLUMN entry_hash TEXT")
+    except Exception:
+        pass
+
     conn.commit()
 
 

@@ -1,11 +1,9 @@
-"""FederatedDriver: driver para nodos virtuales que representan peers federados (W7).
+"""FederatedDriver: driver para nodos tipo 'federated' (W7.1).
 
-Un peer con role=provider aparece como un nodo kind=federated en la tabla nodes.
-El scheduler lo ve como cualquier otro nodo, pero con labels:
-  - origin=federated
-  - class=shared (solo pedidos interrumpibles)
+Los nodos federated representan capacidad en otra nubecita (par federado).
+El driver hace llamadas HTTP firmadas al par para crear/start/stop/delete VMs.
 
-Implementa NodeDriver delegando operaciones al peer vía /fed/v1/*.
+Implementa NodeDriver.
 """
 from __future__ import annotations
 
@@ -15,363 +13,249 @@ import json
 import time
 from typing import Optional
 
-import httpx
-
 from .base import DriverError, NodeDriver
 
 
 class FederatedDriver:
-    """Driver para nodos tipo 'federated' (peers de otra nubecita).
-    
-    Las operaciones se delegan al peer vía HTTP firmado.
-    El estado se consulta desde el último advertisement cacheado.
+    """Driver para nodos tipo 'federated' (capacidad en otra nubecita).
+
+    Las operaciones hacen HTTP firmado al par. El estado se sincroniza
+    via el heartbeat del nodo (refresco de delegaciones).
     """
     kind = "federated"
     IMPLEMENTED = True
-    
-    # Timeout para requests al peer (segundos)
-    DEFAULT_TIMEOUT = 30
-    
+
+    # Timeout para requests al par
+    REQUEST_TIMEOUT = 30
+
     def __init__(self, node_row: dict):
         self._node_row = node_row
-        self._node_id = node_row.get("id", "federated-1")
-        self._peer_id = node_row.get("peer_id") or self._node_id.replace("federated-", "")
+        self._node_id = node_row.get("id", "federated-unknown")
+        # El endpoint del par está en nodes.endpoint (igual que harvester)
         self._endpoint = node_row.get("endpoint", "")
-        # Lazy import para evitar ciclos
-        self._db_module = None
+        # Derivar peer_id del node_id (federated-{peer_id})
+        if self._node_id.startswith("federated-"):
+            self._peer_id = self._node_id[len("federated-"):]
+        else:
+            self._peer_id = self._node_id
+        # Lazy import de módulos
+        self._app_module = None
         self._fed_module = None
-    
+
     @property
     def node_id(self) -> str:
         return self._node_id
-    
+
     @property
-    def node_name(self) -> str:
+    def peer_id(self) -> str:
         return self._peer_id
-    
-    def _get_db(self):
-        if self._db_module is None:
+
+    def _get_app(self):
+        if self._app_module is None:
             import app
-            self._db_module = app
-        return self._db_module.db
-    
-    def _get_fed(self):
+            self._app_module = app
+        return self._app_module
+
+    def _get_federation(self):
         if self._fed_module is None:
             import federation
             self._fed_module = federation
         return self._fed_module
-    
+
     def _get_peer_row(self) -> Optional[dict]:
-        """Obtiene la fila del peer de fed_peers."""
-        db = self._get_db()
-        with db() as c:
+        """Obtiene la fila del par de fed_peers."""
+        app = self._get_app()
+        with app.db() as c:
             row = c.execute(
                 "SELECT * FROM fed_peers WHERE peer_id=?",
                 (self._peer_id,)
             ).fetchone()
         return dict(row) if row else None
-    
+
     async def _request(self, method: str, path: str, body: dict = None) -> dict:
-        """Hace un request firmado al peer."""
-        fed = self._get_fed()
-        peer = self._get_peer_row()
-        if not peer:
-            raise DriverError(500, f"peer {self._peer_id} no existe en fed_peers")
-        if not peer.get("enabled"):
-            raise DriverError(503, f"peer {self._peer_id} está deshabilitado")
+        """Request HTTP firmado al par.
         
-        endpoint = peer.get("endpoint", "")
-        if not endpoint:
-            raise DriverError(500, f"peer {self._peer_id} no tiene endpoint")
+        W7.1: Verifica la firma de la respuesta. Sin firma -> DriverError.
+        """
+        import httpx
+        fed = self._get_federation()
         
-        url = f"{endpoint}{path}"
         body_bytes = json.dumps(body).encode() if body else b""
-        
-        # Firmar el request
         headers = fed.sign_request(method, path, body_bytes)
         headers["Content-Type"] = "application/json"
         
+        peer = self._get_peer_row()
+        if not peer:
+            raise DriverError(500, f"peer {self._peer_id} no encontrado")
+        
+        url = f"{peer['endpoint']}{path}"
+        
+        # W7.1: verificar TLS salvo en tests
+        verify = not fed.FED_ALLOW_HTTP_FOR_TESTS
+        
+        async with httpx.AsyncClient(verify=verify, timeout=self.REQUEST_TIMEOUT) as client:
+            try:
+                if method == "GET":
+                    r = await client.get(url, headers=headers)
+                elif method == "POST":
+                    r = await client.post(url, headers=headers, content=body_bytes)
+                elif method == "DELETE":
+                    r = await client.delete(url, headers=headers)
+                else:
+                    raise DriverError(500, f"método HTTP no soportado: {method}")
+            except httpx.ConnectError as e:
+                raise DriverError(503, f"par inalcanzable: {e}")
+            except httpx.TimeoutException:
+                raise DriverError(504, "timeout conectando al par")
+        
+        if r.status_code >= 400:
+            raise DriverError(r.status_code, f"par respondió {r.status_code}: {r.text[:200]}")
+        
+        # W7.1: verificar firma de la respuesta (OBLIGATORIO)
+        resp_sig = r.headers.get("X-Fed-Signature")
+        resp_date = r.headers.get("X-Fed-Date", "")
+        resp_nonce = r.headers.get("X-Fed-Nonce", "")
+        
+        if not resp_sig:
+            raise DriverError(401, "respuesta del par sin firma")
+        
+        # Verificar la firma
+        body_hash = hashlib.sha256(r.content).hexdigest()
+        msg = f"response\n{resp_date}\n{resp_nonce}\n{body_hash}".encode()
+        
+        if not fed.verify_signature(peer["public_key"], msg, resp_sig):
+            raise DriverError(401, "firma de respuesta del par inválida")
+        
         try:
-            async with httpx.AsyncClient(verify=False, timeout=self.DEFAULT_TIMEOUT) as client:
-                r = await client.request(
-                    method, url,
-                    headers=headers,
-                    content=body_bytes if body else None
-                )
-            
-            if r.status_code >= 400:
-                detail = r.text[:200] if r.text else f"HTTP {r.status_code}"
-                raise DriverError(r.status_code, f"peer {self._peer_id}: {detail}")
-            
-            # Verificar firma de la respuesta
-            resp_body = r.content
-            resp_sig = r.headers.get("X-Fed-Signature")
-            resp_date = r.headers.get("X-Fed-Date")
-            resp_nonce = r.headers.get("X-Fed-Nonce")
-            resp_instance = r.headers.get("X-Fed-Instance")
-            
-            if resp_sig and resp_date and resp_nonce:
-                body_hash = hashlib.sha256(resp_body).hexdigest()
-                msg = f"response\n{resp_date}\n{resp_nonce}\n{body_hash}".encode()
-                peer_pubkey = peer.get("public_key", "")
-                if peer_pubkey and not fed.verify_signature(peer_pubkey, msg, resp_sig):
-                    raise DriverError(401, f"firma de respuesta inválida del peer {self._peer_id}")
-            
-            return r.json() if r.content else {}
-            
-        except httpx.HTTPError as e:
-            raise DriverError(502, f"error conectando a peer {self._peer_id}: {e}")
-    
-    # ─── Consultas de advertisement ───────────────────────────────────────
-    
-    async def _get_advertisement(self) -> dict:
-        """Obtiene el advertisement del peer (cacheado o fetch)."""
-        db = self._get_db()
-        
-        # Ver si hay cache reciente
-        with db() as c:
+            return r.json()
+        except Exception:
+            return {"raw": r.text}
+
+    def _get_delegation_by_local_vmid(self, vmid: int) -> Optional[dict]:
+        """Busca la delegación por local_vmid."""
+        app = self._get_app()
+        with app.db() as c:
             row = c.execute(
-                """SELECT advertisement_json, fetched_at FROM fed_advertisements 
-                   WHERE peer_id=? AND fetched_at > datetime('now', '-15 minutes')""",
-                (self._peer_id,)
+                """SELECT * FROM fed_delegations WHERE local_vmid=? AND peer_id=?""",
+                (str(vmid), self._peer_id)
             ).fetchone()
-        
-        if row:
-            return json.loads(row["advertisement_json"])
-        
-        # Fetch fresco
-        try:
-            adv = await self._request("GET", "/fed/v1/advertisement")
-            with db() as c:
-                c.execute(
-                    """INSERT OR REPLACE INTO fed_advertisements (peer_id, advertisement_json, fetched_at)
-                       VALUES (?, ?, datetime('now'))""",
-                    (self._peer_id, json.dumps(adv))
-                )
-            return adv
-        except DriverError:
-            # Usar cache viejo si existe
-            with db() as c:
-                row = c.execute(
-                    "SELECT advertisement_json FROM fed_advertisements WHERE peer_id=?",
-                    (self._peer_id,)
-                ).fetchone()
-            if row:
-                return json.loads(row["advertisement_json"])
-            raise
-    
-    async def exists_map(self, strict: bool = False) -> dict[str, str]:
-        """Mapa de delegaciones activas en el peer."""
-        db = self._get_db()
-        
-        # Consultar delegaciones locales que están en este peer
-        with db() as c:
-            rows = c.execute(
-                """SELECT delegation_id, local_vmid FROM fed_delegations 
-                   WHERE peer_id=? AND status IN ('running', 'stopped', 'paused')""",
-                (self._peer_id,)
-            ).fetchall()
-        
-        return {r["local_vmid"]: "qemu" for r in rows if r.get("local_vmid")}
-    
-    async def status(self, vmid: int, kind: str = "") -> dict:
-        """Estado de una delegación."""
-        db = self._get_db()
-        
-        with db() as c:
-            row = c.execute(
-                """SELECT * FROM fed_delegations 
-                   WHERE peer_id=? AND local_vmid=?""",
-                (self._peer_id, str(vmid))
-            ).fetchone()
-        
-        if not row:
-            return {"status": "absent", "vmid": vmid}
-        
-        # Mapear status de delegación a status de VM
-        status_map = {
-            "pending": "provisioning",
-            "running": "running",
-            "stopped": "stopped",
-            "paused": "paused",
-            "deleted": "absent",
-            "failed": "failed",
-        }
-        return {
-            "status": status_map.get(row["status"], row["status"]),
-            "vmid": vmid,
-            "delegation_id": row["delegation_id"],
-        }
-    
-    # ─── Ciclo de vida (delegan al peer) ──────────────────────────────────
-    
+        return dict(row) if row else None
+
+    # ─── Ciclo de vida (HTTP firmado al par) ──────────────────────────────
+
     async def create_vm(self, spec: dict) -> dict:
-        """Crea una delegación en el peer."""
-        fed = self._get_fed()
-        db = self._get_db()
+        """Crea una VM vía delegación al par.
         
-        # Generar delegation_id único
-        import secrets
-        delegation_id = f"del_{secrets.token_hex(12)}"
+        spec debe tener: vmid, name, cpu, ram_mb, disk_gb, ssh_keys, delegation_id
+        """
+        delegation_id = spec.get("delegation_id")
+        if not delegation_id:
+            raise DriverError(400, "spec.delegation_id requerido para nodo federated")
         
-        # Preparar datos para el peer
         body = {
             "delegation_id": delegation_id,
-            "cpu": spec.get("cpu", 1),
-            "ram_mb": spec.get("ram_mb", 1024),
-            "disk_gb": spec.get("disk_gb", 10),
+            "cpu": spec["cpu"],
+            "ram_mb": spec["ram_mb"],
+            "disk_gb": spec["disk_gb"],
             "ssh_keys": spec.get("ssh_keys", []),
-            "user_ref": spec.get("user_ref", "unknown"),
+            "user_ref": spec.get("user_ref", ""),
         }
         
-        # Enviar al peer
         result = await self._request("POST", "/fed/v1/delegations", body)
-        
-        # Guardar la delegación localmente
-        with db() as c:
-            c.execute(
-                """INSERT INTO fed_delegations 
-                   (delegation_id, peer_id, user_ref, cpu, ram_mb, disk_gb, 
-                    status, local_vmid, ssh_reach_json)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (delegation_id, self._peer_id, body["user_ref"],
-                 body["cpu"], body["ram_mb"], body["disk_gb"],
-                 "running", str(spec.get("vmid", 0)),
-                 json.dumps(result.get("ssh_reach", {})))
-            )
-        
-        return {
-            "vmid": spec.get("vmid"),
-            "status": "running",
-            "delegation_id": delegation_id,
-            "ssh_reach": result.get("ssh_reach"),
-        }
-    
+        return {"status": result.get("status", "provisioning"), "ssh_reach": result.get("ssh_reach", {})}
+
     async def start(self, vmid: int, kind: str = "") -> dict:
-        """Start de una delegación."""
-        db = self._get_db()
-        
-        with db() as c:
-            row = c.execute(
-                "SELECT delegation_id FROM fed_delegations WHERE peer_id=? AND local_vmid=?",
-                (self._peer_id, str(vmid))
-            ).fetchone()
-        
-        if not row:
+        """Arranca una VM del par."""
+        deleg = self._get_delegation_by_local_vmid(vmid)
+        if not deleg:
             raise DriverError(404, f"delegación no encontrada para vmid {vmid}")
         
-        result = await self._request("POST", f"/fed/v1/delegations/{row['delegation_id']}/start")
-        
-        with db() as c:
-            c.execute(
-                "UPDATE fed_delegations SET status='running', updated_at=datetime('now') WHERE delegation_id=?",
-                (row["delegation_id"],)
-            )
-        
-        return {"vmid": vmid, "status": "running"}
-    
+        result = await self._request("POST", f"/fed/v1/delegations/{deleg['delegation_id']}/start", {})
+        return result
+
     async def stop(self, vmid: int, kind: str = "") -> dict:
-        """Stop de una delegación."""
-        db = self._get_db()
-        
-        with db() as c:
-            row = c.execute(
-                "SELECT delegation_id FROM fed_delegations WHERE peer_id=? AND local_vmid=?",
-                (self._peer_id, str(vmid))
-            ).fetchone()
-        
-        if not row:
+        """Detiene una VM del par."""
+        deleg = self._get_delegation_by_local_vmid(vmid)
+        if not deleg:
             raise DriverError(404, f"delegación no encontrada para vmid {vmid}")
         
-        result = await self._request("POST", f"/fed/v1/delegations/{row['delegation_id']}/stop")
-        
-        with db() as c:
-            c.execute(
-                "UPDATE fed_delegations SET status='stopped', updated_at=datetime('now') WHERE delegation_id=?",
-                (row["delegation_id"],)
-            )
-        
-        return {"vmid": vmid, "status": "stopped"}
-    
-    async def restart(self, vmid: int, kind: str = "") -> dict:
-        """Restart de una delegación."""
-        await self.stop(vmid, kind)
-        return await self.start(vmid, kind)
-    
+        result = await self._request("POST", f"/fed/v1/delegations/{deleg['delegation_id']}/stop", {})
+        return result
+
     async def destroy(self, vmid: int, kind: str = "") -> None:
-        """Delete de una delegación."""
-        db = self._get_db()
-        
-        with db() as c:
-            row = c.execute(
-                "SELECT delegation_id FROM fed_delegations WHERE peer_id=? AND local_vmid=?",
-                (self._peer_id, str(vmid))
-            ).fetchone()
-        
-        if not row:
+        """Destruye una VM del par."""
+        deleg = self._get_delegation_by_local_vmid(vmid)
+        if not deleg:
             return  # Ya no existe
         
-        try:
-            await self._request("POST", f"/fed/v1/delegations/{row['delegation_id']}/delete")
-        except DriverError:
-            pass  # El peer puede haber borrado primero
-        
-        with db() as c:
-            c.execute(
-                "UPDATE fed_delegations SET status='deleted', updated_at=datetime('now') WHERE delegation_id=?",
-                (row["delegation_id"],)
-            )
-    
+        await self._request("POST", f"/fed/v1/delegations/{deleg['delegation_id']}/delete", {})
+
     async def ensure_gone(self, vmid: int, kind: str = "") -> None:
-        """Garantiza que la delegación no existe."""
+        """Garantiza que la VM del par no existe."""
         await self.destroy(vmid, kind)
-    
-    # ─── GPU (no soportado en federación MVP) ─────────────────────────────
-    
-    async def free_gpus(self) -> list[dict]:
-        """GPUs no soportadas en federación MVP."""
-        return []
-    
-    async def claim_gpu(self, prefer_model: str = "") -> dict:
-        raise DriverError(501, "GPU no soportada en federación")
-    
-    async def release_gpu(self, mapping_id: str) -> None:
-        pass
-    
-    # ─── Capacidad y salud ────────────────────────────────────────────────
-    
-    async def probe(self) -> dict:
-        """Probe del peer vía GET /fed/v1/advertisement."""
+
+    async def status(self, vmid: int, kind: str = "") -> dict:
+        """Estado de una VM del par (via GET delegations)."""
+        deleg = self._get_delegation_by_local_vmid(vmid)
+        if not deleg:
+            return {"status": "absent"}
+        
         try:
-            adv = await self._get_advertisement()
+            result = await self._request("GET", f"/fed/v1/delegations/{deleg['delegation_id']}", None)
+            return {"status": result.get("status", "unknown"), "ssh_reach": result.get("ssh_reach", {})}
+        except DriverError:
+            return {"status": deleg.get("status", "unknown")}
+
+    async def exists_map(self, strict: bool = False) -> dict[str, str]:
+        """Mapa vmid->kind de las VMs delegadas a este par."""
+        app = self._get_app()
+        with app.db() as c:
+            rows = c.execute(
+                """SELECT local_vmid FROM fed_delegations 
+                   WHERE peer_id=? AND status NOT IN ('deleted', 'failed')""",
+                (self._peer_id,)
+            ).fetchall()
+        return {str(r["local_vmid"]): "federated" for r in rows if r["local_vmid"]}
+
+    # ─── Capacidad (desde advertisement cacheado) ─────────────────────────
+
+    async def probe(self) -> dict:
+        """Estado del par (consulta advertisement)."""
+        try:
+            result = await self._request("GET", "/fed/v1/advertisement", None)
+            cap = result.get("capacity", {})
             return {
-                "node": self._peer_id,
-                "status": "online",
-                "capacity": adv.get("capacity", {}),
+                "node": self._node_id,
+                "cpu_free": cap.get("free_cpu", 0),
+                "ram_free_mb": cap.get("free_ram_mb", 0),
+                "disk_free_gb": cap.get("free_disk_gb", 0),
             }
         except DriverError as e:
-            raise DriverError(503, f"peer {self._peer_id} no responde: {e.detail}")
-    
-    async def next_free_id(self, kind: str = "qemu", base: int = 6100,
+            raise DriverError(503, f"par no responde: {e.detail}")
+
+    async def free_gpus(self) -> list[dict]:
+        """Los nodos federados no ofrecen GPUs."""
+        return []
+
+    async def next_free_id(self, kind: str = "federated", base: int = 6100,
                           limit: int = 200, used: set = None) -> int:
-        """Siguiente vmid libre (consulta exists_map + used del ledger)."""
-        used = used or set()
-        exists = await self.exists_map()
-        for i in range(base, base + limit):
-            if str(i) not in used and str(i) not in exists:
-                return i
-        raise DriverError(500, "no hay vmid libre en el rango")
-    
-    async def detect_kind(self, vmid: int, fallback: str = "") -> str:
-        """Kind de la VM (siempre 'qemu' para federación)."""
-        return "qemu"
-    
+        """El vmid local lo asigna el consumer, no el par."""
+        raise DriverError(500, "next_free_id no aplica a nodos federated")
+
     # ─── Operaciones no soportadas ────────────────────────────────────────
-    
-    async def inject_ssh(self, vmid: int, keys: str) -> dict:
-        return {"ok": True, "note": "ssh keys managed by provider"}
-    
-    async def exec_command(self, vmid: int, cmd: str) -> dict:
-        raise DriverError(501, "exec_command no soportado en federación")
 
+    async def suspend(self, vmid: int, kind: str = "") -> dict:
+        """La pausa de VMs federadas la decide el par (W6)."""
+        raise DriverError(501, "suspend no soportado en nodos federated (el par decide)")
 
+    async def resume(self, vmid: int, kind: str = "") -> dict:
+        """La reanudación de VMs federadas la decide el par (W6)."""
+        raise DriverError(501, "resume no soportado en nodos federated (el par decide)")
+
+    async def create_lxc(self, data: dict) -> dict:
+        """Los nodos federated no crean LXC directamente."""
+        raise DriverError(501, "create_lxc no soportado en nodos federated")
+
+    async def restart(self, vmid: int, kind: str = "") -> dict:
+        """Restart no soportado (usar stop+start)."""
+        raise DriverError(501, "restart no soportado en nodos federated")

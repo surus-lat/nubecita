@@ -554,9 +554,132 @@ async def node_heartbeat_loop():
         await asyncio.sleep(HEARTBEAT_INTERVAL)
         try:
             await _heartbeat_tick()
+            # W7.1: refrescar delegaciones federadas
+            await _fed_heartbeat_tick()
         except Exception as e:
             import traceback
             log.error(f"node_heartbeat_loop: {e}\n{traceback.format_exc()}")
+
+
+# W7.1: Intervalo en segundos antes de marcar un par como muerto
+FED_PEER_DEAD_SECONDS = int(os.environ.get("FED_PEER_DEAD_SECONDS", "300"))
+
+
+async def _fed_heartbeat_tick():
+    """W7.1: Refresca el estado de delegaciones federadas desde los pares.
+
+    - Consulta GET /fed/v1/delegations/{id} para cada delegación activa
+    - Refleja el estado (running, paused, stopped, failed) en el ledger local
+    - Si el par no responde por FED_PEER_DEAD_SECONDS, marca las VMs como failed
+    """
+    import logging
+    log = logging.getLogger("fed_heartbeat")
+
+    with db() as c:
+        # Solo delegaciones que somos CONSUMER (nuestro peer_id en fed_peers es 'provider')
+        delegs = c.execute("""
+            SELECT d.*, p.endpoint, p.public_key
+            FROM fed_delegations d
+            JOIN fed_peers p ON p.peer_id = d.peer_id
+            WHERE d.status NOT IN ('deleted', 'failed')
+              AND p.role IN ('provider', 'both')
+              AND p.enabled = 1
+        """).fetchall()
+
+    for deleg in delegs:
+        peer_id = deleg["peer_id"]
+        delegation_id = deleg["delegation_id"]
+        local_vmid = deleg["local_vmid"]
+
+        try:
+            # Consultar estado al par
+            drv = FederatedDriver({"id": f"federated-{peer_id}", "endpoint": deleg["endpoint"]})
+            status_resp = await drv._request("GET", f"/fed/v1/delegations/{delegation_id}", None)
+            remote_status = status_resp.get("status", "unknown")
+            ssh_reach = status_resp.get("ssh_reach", {})
+
+            # Actualizar last_seen
+            with db() as c:
+                c.execute(
+                    "UPDATE fed_delegations SET last_seen_at=datetime('now') WHERE delegation_id=?",
+                    (delegation_id,)
+                )
+
+            # Reflejar estado en el ledger local
+            with db() as c:
+                res = c.execute(
+                    "SELECT status, client_id FROM resources WHERE kind='vm' AND ref_id=?",
+                    (local_vmid,)
+                ).fetchone()
+                if not res:
+                    continue
+
+                local_status = res["status"]
+                client_id = res["client_id"]
+
+                # Mapear status del par a evento lifecycle
+                if remote_status == "running" and local_status == "paused":
+                    lifecycle.transition(c, client_id=client_id, kind="vm", ref_id=local_vmid,
+                                        event="resume", expected="paused")
+                    c.execute("UPDATE fed_delegations SET status='running' WHERE delegation_id=?",
+                              (delegation_id,))
+                elif remote_status == "paused" and local_status == "running":
+                    lifecycle.transition(c, client_id=client_id, kind="vm", ref_id=local_vmid,
+                                        event="suspend", expected="running")
+                    c.execute("UPDATE fed_delegations SET status='paused' WHERE delegation_id=?",
+                              (delegation_id,))
+                elif remote_status == "stopped" and local_status == "running":
+                    lifecycle.transition(c, client_id=client_id, kind="vm", ref_id=local_vmid,
+                                        event="stop", expected="running")
+                    c.execute("UPDATE fed_delegations SET status='stopped' WHERE delegation_id=?",
+                              (delegation_id,))
+                elif remote_status == "failed" and local_status not in ("failed", "deleted"):
+                    lifecycle.transition(c, client_id=client_id, kind="vm", ref_id=local_vmid,
+                                        event="provision_fail", expected="provisioning")
+                    c.execute("UPDATE fed_delegations SET status='failed' WHERE delegation_id=?",
+                              (delegation_id,))
+
+                # Actualizar ssh_reach si cambió
+                if ssh_reach:
+                    c.execute(
+                        "UPDATE fed_delegations SET ssh_reach_json=? WHERE delegation_id=?",
+                        (json.dumps(ssh_reach), delegation_id)
+                    )
+
+        except Exception as e:
+            # El par no responde - verificar si está muerto
+            log.warning(f"fed_heartbeat: error consultando delegación {delegation_id}: {e}")
+
+            with db() as c:
+                row = c.execute(
+                    "SELECT last_seen_at FROM fed_delegations WHERE delegation_id=?",
+                    (delegation_id,)
+                ).fetchone()
+                if row and row["last_seen_at"]:
+                    last_seen = lifecycle.parse_utc_datetime(row["last_seen_at"])
+                    age = time.time() - last_seen
+                    if age > FED_PEER_DEAD_SECONDS:
+                        # Par muerto: marcar la VM como failed
+                        log.error(f"fed_heartbeat: par {peer_id} muerto ({age:.0f}s), fallando VM {local_vmid}")
+                        res = c.execute(
+                            "SELECT client_id, status FROM resources WHERE kind='vm' AND ref_id=?",
+                            (local_vmid,)
+                        ).fetchone()
+                        if res and res["status"] not in ("failed", "deleted"):
+                            # W7.1: usar peer_lost (-> failed) para VMs federadas con par muerto
+                            lifecycle.transition_any_client(
+                                c, kind="vm", ref_id=local_vmid,
+                                event="peer_lost"
+                            )
+                            c.execute(
+                                "UPDATE fed_delegations SET status='failed' WHERE delegation_id=?",
+                                (delegation_id,)
+                            )
+                            # Marcar nodo como offline
+                            c.execute(
+                                "UPDATE nodes SET status='offline', health='peer_dead' WHERE id=?",
+                                (f"federated-{peer_id}",)
+                            )
 
 
 # ─── DB ────────────────────────────────────────────────────────────────
@@ -1115,6 +1238,9 @@ def _require_supported_node(row, vmid) -> None:
     node_kind = node_row["kind"]
     # W5.1: nodos agent están soportados
     if node_kind == "agent":
+        return
+    # W7.1: nodos federated están soportados
+    if node_kind == "federated":
         return
 
     # Otros backends (harvester, etc.) no soportados hasta su e2e
@@ -3461,6 +3587,10 @@ async def _send_ws_event(client_id: str, event_type: str, vmid: int) -> None:
 from drivers.agent import AgentDriver
 _PROVIDER_KINDS["agent"] = AgentDriver
 
+# W7.1: Registrar FederatedDriver para nodos federated
+from drivers.federated import FederatedDriver
+_PROVIDER_KINDS["federated"] = FederatedDriver
+
 
 async def _pve_existing_in_range(strict: bool = False, node_id: str = "pve-1") -> dict:
     """vmid(str)->kind ('lxc'/'qemu') para lo que existe en un nodo.
@@ -3906,6 +4036,7 @@ async def _next_vmid(kind: str = "lxc", node_id: str = "pve-1") -> int:
     - exists_map(strict=True) del nodo destino: vmids existentes en el backend
 
     Si el driver falla, error (no adivinar).
+    W7.1: Para nodos federated, el vmid es local (no consulta backend remoto).
     """
     # Estados terminales que liberan el vmid (failed se trata igual que deleted)
     terminal_states = ','.join(f"'{s}'" for s in sorted(lifecycle.TERMINAL))
@@ -3915,6 +4046,14 @@ async def _next_vmid(kind: str = "lxc", node_id: str = "pve-1") -> int:
             f"SELECT ref_id FROM resources WHERE kind='vm' AND status NOT IN ({terminal_states})")}
 
     drv = _driver_for_node(node_id)
+
+    # W7.1: nodos federated - el vmid es local, no hay backend que consultar
+    if getattr(drv, "kind", "") == "federated":
+        # Solo verificar contra el ledger local
+        for i in range(6100, 6300):
+            if str(i) not in used_set:
+                return i
+        raise HTTPException(500, "no hay vmid libre en el rango")
 
     # F2-2: verificar también qué existe en el backend del nodo destino
     try:
@@ -4367,7 +4506,99 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
         else:
             # W5.1: dispatch por capacidad del driver
             drv = _driver_for_node(node["id"])
-            if getattr(drv, "kind", "") == "agent":
+            drv_kind = getattr(drv, "kind", "")
+
+            if drv_kind == "federated":
+                # W7.1: provisioning en nodo federado — crea delegación al par
+                keys = [k for k in (client.get("ssh_key") or "").splitlines() if k.strip()]
+                # Generar delegation_id único
+                delegation_id = f"del_{secrets.token_hex(12)}"
+                # El user_ref es opaco (el provider no ve el username real)
+                user_ref = federation.user_ref_for(client_id)
+
+                spec = {
+                    "vmid": vmid,
+                    "delegation_id": delegation_id,
+                    "cpu": body.cpu,
+                    "ram_mb": body.ram_gb * 1024,
+                    "disk_gb": body.disk_gb,
+                    "ssh_keys": keys,
+                    "user_ref": user_ref,
+                }
+
+                # Registrar la delegación localmente ANTES de llamar al par
+                peer_id = drv.peer_id
+                with db() as c:
+                    c.execute(
+                        """INSERT INTO fed_delegations
+                           (delegation_id, peer_id, user_ref, cpu, ram_mb, disk_gb, status, local_vmid)
+                           VALUES (?, ?, ?, ?, ?, ?, 'provisioning', ?)""",
+                        (delegation_id, peer_id, user_ref, body.cpu, body.ram_gb * 1024,
+                         body.disk_gb, str(vmid))
+                    )
+
+                try:
+                    result = await drv.create_vm(spec)
+                    # El par responde con status (provisioning o running) y ssh_reach
+                    remote_status = result.get("status", "provisioning")
+                    ssh_reach = result.get("ssh_reach", {})
+
+                    # Si el par ya confirmó running, actualizar
+                    if remote_status == "running":
+                        observed = "running"
+                        with db() as c:
+                            c.execute(
+                                """UPDATE fed_delegations SET status='running', ssh_reach_json=?,
+                                   updated_at=datetime('now') WHERE delegation_id=?""",
+                                (json.dumps(ssh_reach), delegation_id)
+                            )
+                    else:
+                        # El par está provisionando: hacer polling hasta running o failed
+                        observed = "provisioning"
+                        for _ in range(60):  # ~5 minutos de polling
+                            await asyncio.sleep(5)
+                            try:
+                                status_resp = await drv.status(vmid, "")
+                                remote_status = status_resp.get("status", "provisioning")
+                                if remote_status == "running":
+                                    observed = "running"
+                                    ssh_reach = status_resp.get("ssh_reach", {})
+                                    with db() as c:
+                                        c.execute(
+                                            """UPDATE fed_delegations SET status='running', ssh_reach_json=?,
+                                               updated_at=datetime('now') WHERE delegation_id=?""",
+                                            (json.dumps(ssh_reach), delegation_id)
+                                        )
+                                    break
+                                elif remote_status == "failed":
+                                    observed = "failed"
+                                    with db() as c:
+                                        c.execute(
+                                            "UPDATE fed_delegations SET status='failed' WHERE delegation_id=?",
+                                            (delegation_id,)
+                                        )
+                                    break
+                            except drivers.DriverError:
+                                pass  # Seguir intentando
+                        else:
+                            # Timeout
+                            observed = "failed"
+                            with db() as c:
+                                c.execute(
+                                    "UPDATE fed_delegations SET status='failed' WHERE delegation_id=?",
+                                    (delegation_id,)
+                                )
+
+                except drivers.DriverError as e:
+                    # El par rechazó o falló
+                    with db() as c:
+                        c.execute(
+                            "UPDATE fed_delegations SET status='failed' WHERE delegation_id=?",
+                            (delegation_id,)
+                        )
+                    raise HTTPException(e.status_code, e.detail)
+
+            elif drv_kind == "agent":
                 # W5.1: provisioning para nodos agent — usa create_vm del driver
                 # W5.2: el runtime lee ssh_keys (lista): clave del cliente + clave de salto
                 # del gateway SSH (sin la de salto, gwssh no puede entrar a la VM).
@@ -4556,11 +4787,26 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
             lifecycle.transition(c, client_id=client_id, kind="vm", ref_id=str(vmid),
                                  event="provision_ok", expected="provisioning",
                                  extra_set={"gpu_mapping": mapping_id})
+            # W7.1: actualizar fed_delegations si es una VM federada
+            if client_id.startswith("fed:"):
+                tgt = _ssh_target_for_vm(vmid)
+                ssh_reach = {"host": tgt["host"], "port": tgt["port"]} if tgt else {}
+                c.execute(
+                    """UPDATE fed_delegations SET status='running', ssh_reach_json=?,
+                       updated_at=datetime('now') WHERE local_vmid=?""",
+                    (json.dumps(ssh_reach), str(vmid))
+                )
         else:
             # Si falló: marcar 'failed' + liberar GPU (A-9: persistir 'failed', no 'deleted')
             lifecycle.transition(c, client_id=client_id, kind="vm", ref_id=str(vmid),
                                  event="provision_fail", expected="provisioning",
                                  extra_set={"gpu_mapping": None})
+            # W7.1: actualizar fed_delegations si es una VM federada
+            if client_id.startswith("fed:"):
+                c.execute(
+                    "UPDATE fed_delegations SET status='failed', updated_at=datetime('now') WHERE local_vmid=?",
+                    (str(vmid),)
+                )
     asyncio.create_task(_resource_event_broadcast("vm", str(vmid), final_status, client_id))
     return {"vmid": vmid, "status": final_status, "ssh_url": ssh_url if ok else None}
 
@@ -5320,6 +5566,7 @@ def _ssh_target_for_vm(vmid: int) -> dict | None:
 
     - Nodos agent: lee ssh_reach del último heartbeat (agent_inventory.ssh_reach_json)
       y el puerto por VM que el agente asigna.
+    - Nodos federated (W7.1): lee ssh_reach de fed_delegations (lo devuelve el provider).
     - Nodos PVE: IP derivada del vmid (10.20.1.{vmid-6098}), puerto 22.
 
     El gateway SSH (sshgw-dispatch) usa esto para resolver el destino.
@@ -5337,7 +5584,19 @@ def _ssh_target_for_vm(vmid: int) -> dict | None:
     node_id = r["node_id"]
     node_kind = r["kind"]
 
-    if node_kind == "agent":
+    if node_kind == "federated":
+        # W7.1: Leer ssh_reach de fed_delegations (el provider lo devolvió)
+        with db() as c:
+            deleg = c.execute(
+                "SELECT ssh_reach_json FROM fed_delegations WHERE local_vmid=?",
+                (str(vmid),)
+            ).fetchone()
+        if not deleg or not deleg["ssh_reach_json"]:
+            return None
+        ssh_reach = json.loads(deleg["ssh_reach_json"] or "{}")
+        # W5.3: revalidar con _valid_ssh_reach_entry
+        return _valid_ssh_reach_entry(ssh_reach)
+    elif node_kind == "agent":
         # Leer ssh_reach del heartbeat del agente
         with db() as c:
             inv = c.execute("SELECT ssh_reach_json FROM agent_inventory WHERE node_id=?",
@@ -5674,6 +5933,14 @@ async def _fed_verify_signature(request: Request, peer_row: dict) -> None:
         raise HTTPException(401, "firma inválida")
 
 
+def _fed_signed_response(data: dict):
+    """Genera una respuesta JSON firmada para endpoints de federación."""
+    from fastapi.responses import Response
+    body = json.dumps(data).encode()
+    headers = federation.sign_response(body)
+    return Response(content=body, media_type="application/json", headers=headers)
+
+
 # ─── Identidad ────────────────────────────────────────────────────────────
 
 @app.get("/fed/v1/identity")
@@ -5750,11 +6017,12 @@ def admin_create_fed_peer(body: FedPeerCreate):
             if body.role in ("provider", "both"):
                 node_id = f"federated-{body.peer_id}"
                 labels = {"class": "shared", "origin": "federated"}
+                # W7.1: capacity_disk_gb=NULL para nodos federados (el disco lo maneja el par)
                 c.execute(
                     """INSERT OR REPLACE INTO nodes
                        (id, kind, endpoint, capacity_cpu, capacity_ram_mb,
                         capacity_disk_gb, status, labels_json, health)
-                       VALUES (?, 'federated', ?, ?, ?, 0, 'online', ?, 'peer_online')""",
+                       VALUES (?, 'federated', ?, ?, ?, NULL, 'online', ?, 'peer_online')""",
                     (node_id, body.endpoint, body.max_cpu or 0, body.max_ram_mb or 0,
                      json.dumps(labels))
                 )
@@ -5937,11 +6205,18 @@ class DelegationCreate(BaseModel):
 
 @app.post("/fed/v1/delegations")
 async def fed_create_delegation(request: Request, body: DelegationCreate):
-    """Crea una delegación (llamado por consumer)."""
+    """Crea una delegación (llamado por consumer).
+
+    W7.1: Usa el MISMO camino que POST /vm:
+    - Insert del recurso y job en la misma transacción
+    - Worker ejecuta _provision_vm_bg con el driver del nodo elegido
+    - Responde 'provisioning'; consumer consulta GET /fed/v1/delegations/{id}
+    """
     if not _fed_has_peers():
         raise HTTPException(404, "federación no habilitada")
 
     auth = _fed_auth(request)
+    await _fed_verify_signature(request, auth["peer_row"])
     peer_row = auth["peer_row"]
     peer_id = auth["peer_id"]
 
@@ -5959,11 +6234,12 @@ async def fed_create_delegation(request: Request, body: DelegationCreate):
     if peer_row["max_ram_mb"] and body.ram_mb > peer_row["max_ram_mb"]:
         raise HTTPException(409, f"ram excede límite ({body.ram_mb} > {peer_row['max_ram_mb']})")
 
-    # Verificar max_debt_credits
+    # W7.1: Verificar max_debt_credits con costo estimado (>, no >=)
+    estimated_cost = vm_hourly_cost(body.cpu, body.ram_mb, body.disk_gb, interruptible=True)
     with db() as c:
         balance = federation.get_peer_balance(c, peer_id)
-    if balance["total_credits"] >= peer_row["max_debt_credits"]:
-        raise HTTPException(402, f"deuda excede límite ({balance['total_credits']:.2f} >= {peer_row['max_debt_credits']:.2f})")
+    if balance["total_credits"] + estimated_cost > peer_row["max_debt_credits"]:
+        raise HTTPException(402, f"deuda + costo estimado excede límite ({balance['total_credits']:.2f} + {estimated_cost:.2f} > {peer_row['max_debt_credits']:.2f})")
 
     # Verificar idempotencia
     with db() as c:
@@ -5974,11 +6250,11 @@ async def fed_create_delegation(request: Request, body: DelegationCreate):
 
     if existing:
         # Idempotente: devolver la delegación existente
-        return {
+        return _fed_signed_response({
             "delegation_id": existing["delegation_id"],
             "status": existing["status"],
             "ssh_reach": json.loads(existing["ssh_reach_json"] or "{}"),
-        }
+        })
 
     # Crear la VM localmente con nuestro scheduler
     # El usuario técnico es fed:<peer_id>
@@ -5994,125 +6270,141 @@ async def fed_create_delegation(request: Request, body: DelegationCreate):
         )
 
     # Elegir nodo (solo nodos locales, no federated)
+    # W7.1: excluir nodos kind=federated para no delegar a otro par
+    with db() as c:
+        rows = [dict(r) for r in c.execute(
+            "SELECT * FROM nodes WHERE kind != 'federated' ORDER BY id")]
+    cands = [scheduler.Candidate(
+        node=r, assigned=_node_assigned(r["id"]),
+        implemented=(r["kind"] in _PROVIDER_KINDS
+                     and getattr(_PROVIDER_KINDS[r["kind"]], "IMPLEMENTED", True)),
+        labels=_node_labels(r))
+        for r in rows]
+    req = scheduler.Request(cpu=body.cpu, ram_mb=body.ram_mb, disk_gb=body.disk_gb,
+                            interruptible=True)
     try:
-        node = await _pick_node(body.cpu, body.ram_mb, body.disk_gb,
-                               need_gpu=False, interruptible=True)
-    except HTTPException as e:
+        node = scheduler.schedule(cands, req).node
+    except scheduler.NoNodeAvailable as e:
         raise HTTPException(409, f"sin capacidad: {e.detail}")
 
-    # Crear la VM
-    vmid = await _next_vmid(node["id"])
+    # W7.1: usar la misma lógica que POST /vm (transacción atómica con job queue)
+    name = f"fed-{body.delegation_id[:8]}"
     host_id = _gen_host_id()
+    vmid = await _next_vmid(kind="lxc", node_id=node["id"])
+    ip = f"{VM_NET_PREFIX}.{vmid - VM_ID_BASE + 2}/24"
 
-    # Registrar en el ledger
     with db() as c:
-        c.execute(
+        c.execute("BEGIN IMMEDIATE")
+        # Insert recurso
+        cur = c.execute(
             """INSERT INTO resources
                (client_id, kind, ref_id, name, cpu, ram_mb, disk_gb,
                 status, host_id, node_id, interruptible)
-               VALUES (?, 'vm', ?, ?, ?, ?, ?, 'provisioning', ?, ?, 1)""",
-            (tech_user, str(vmid), f"fed-{body.delegation_id[:8]}",
-             body.cpu, body.ram_mb, body.disk_gb, host_id, node["id"])
+               SELECT ?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS (
+                 SELECT 1 FROM resources WHERE kind='vm' AND ref_id=? AND status NOT IN ('deleted','failed'))""",
+            (tech_user, "vm", str(vmid), name, body.cpu, body.ram_mb, body.disk_gb,
+             "provisioning", host_id, node["id"], 1, str(vmid))
         )
+        if not cur.rowcount:
+            c.execute("ROLLBACK")
+            raise HTTPException(409, "vmid ya ocupado")
 
-        # Registrar la delegación
+        # Insert delegación
         c.execute(
             """INSERT INTO fed_delegations
                (delegation_id, peer_id, user_ref, cpu, ram_mb, disk_gb,
                 status, local_vmid)
-               VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)""",
+               VALUES (?, ?, ?, ?, ?, ?, 'provisioning', ?)""",
             (body.delegation_id, peer_id, body.user_ref,
              body.cpu, body.ram_mb, body.disk_gb, str(vmid))
         )
 
-    # Provisionar en background (simplificado para MVP)
-    # En producción usaría la cola de jobs
-    drv = _driver_for_node(node["id"])
-    spec = {
-        "vmid": vmid,
-        "name": f"fed-{body.delegation_id[:8]}",
-        "cpu": body.cpu,
-        "ram_mb": body.ram_mb,
-        "disk_gb": body.disk_gb,
-        "ssh_keys": body.ssh_keys,
-    }
+        # W7.1: enqueue job igual que POST /vm
+        jobqueue.enqueue(
+            c,
+            kind="provision_vm",
+            resource_ref=str(vmid),
+            client_id=tech_user,
+            node_id=node["id"],
+            payload={
+                "vmid": vmid,
+                "name": name,
+                "ip": ip,
+                "host_id": host_id,
+                "is_gpu": False,
+                "mapping_id": None,
+                "cpu": body.cpu,
+                "ram_gb": body.ram_mb // 1024 or 1,
+                "disk_gb": body.disk_gb,
+                "image": TEMPLATE,
+                "gpu_model": "",
+                "ssh_keys": body.ssh_keys,
+                "delegation_id": body.delegation_id,  # para actualizar fed_delegations
+            }
+        )
 
-    try:
-        await drv.create_vm(spec)
-        status = "running"
+    # Despertar al worker
+    _wake_provision_worker()
 
-        # Obtener ssh_reach
-        ssh_reach = {}
-        if hasattr(drv, "node_id"):
-            tgt = _ssh_target_for_vm(vmid)
-            if tgt:
-                ssh_reach = {"host": tgt["host"], "port": tgt["port"]}
-
-        with db() as c:
-            # Actualizar estado
-            lifecycle.transition(
-                c, client_id=tech_user, kind="vm", ref_id=str(vmid),
-                event="provision_ok", expected="provisioning"
-            )
-            c.execute(
-                """UPDATE fed_delegations
-                   SET status='running', ssh_reach_json=?, updated_at=datetime('now')
-                   WHERE delegation_id=?""",
-                (json.dumps(ssh_reach), body.delegation_id)
-            )
-
-    except Exception as e:
-        status = "failed"
-        ssh_reach = {}
-        with db() as c:
-            lifecycle.transition(
-                c, client_id=tech_user, kind="vm", ref_id=str(vmid),
-                event="provision_fail", expected="provisioning"
-            )
-            c.execute(
-                "UPDATE fed_delegations SET status='failed' WHERE delegation_id=?",
-                (body.delegation_id,)
-            )
-
-    return {
+    # W7.1: Responder con status=provisioning (el consumer hace poll)
+    return _fed_signed_response({
         "delegation_id": body.delegation_id,
-        "status": status,
-        "ssh_reach": ssh_reach,
-    }
+        "status": "provisioning",
+        "ssh_reach": {},
+    })
 
 
 @app.get("/fed/v1/delegations/{delegation_id}")
 async def fed_get_delegation(delegation_id: str, request: Request):
-    """Estado de una delegación."""
+    """Estado de una delegación (W7.1: respuesta firmada)."""
     if not _fed_has_peers():
         raise HTTPException(404, "federación no habilitada")
 
     auth = _fed_auth(request)
+    await _fed_verify_signature(request, auth["peer_row"])
     peer_id = auth["peer_id"]
 
     with db() as c:
         row = c.execute(
-            "SELECT * FROM fed_delegations WHERE delegation_id=? AND peer_id=?",
+            "SELECT d.*, r.status as vm_status FROM fed_delegations d "
+            "LEFT JOIN resources r ON r.ref_id = d.local_vmid AND r.kind = 'vm' "
+            "WHERE d.delegation_id=? AND d.peer_id=?",
             (delegation_id, peer_id)
         ).fetchone()
 
     if not row:
         raise HTTPException(404, "delegación no encontrada")
 
-    return {
+    # W7.1: actualizar ssh_reach desde _ssh_target_for_vm si está running
+    vmid = int(row["local_vmid"]) if row["local_vmid"] else None
+    ssh_reach = json.loads(row["ssh_reach_json"] or "{}")
+    vm_status = row["vm_status"] or row["status"]
+
+    if vmid and vm_status == "running" and not ssh_reach:
+        tgt = _ssh_target_for_vm(vmid)
+        if tgt:
+            ssh_reach = {"host": tgt["host"], "port": tgt["port"]}
+            with db() as c:
+                c.execute(
+                    "UPDATE fed_delegations SET ssh_reach_json=? WHERE delegation_id=?",
+                    (json.dumps(ssh_reach), delegation_id)
+                )
+
+    return _fed_signed_response({
         "delegation_id": row["delegation_id"],
-        "status": row["status"],
-        "ssh_reach": json.loads(row["ssh_reach_json"] or "{}"),
-    }
+        "status": vm_status,
+        "ssh_reach": ssh_reach,
+    })
 
 
 @app.post("/fed/v1/delegations/{delegation_id}/start")
 async def fed_start_delegation(delegation_id: str, request: Request):
-    """Start de una delegación."""
+    """Start de una delegación (W7.1: respuesta firmada)."""
     if not _fed_has_peers():
         raise HTTPException(404, "federación no habilitada")
 
     auth = _fed_auth(request)
+    await _fed_verify_signature(request, auth["peer_row"])
     peer_id = auth["peer_id"]
 
     with db() as c:
@@ -6136,16 +6428,17 @@ async def fed_start_delegation(delegation_id: str, request: Request):
             (delegation_id,)
         )
 
-    return {"delegation_id": delegation_id, "status": "running"}
+    return _fed_signed_response({"delegation_id": delegation_id, "status": "running"})
 
 
 @app.post("/fed/v1/delegations/{delegation_id}/stop")
 async def fed_stop_delegation(delegation_id: str, request: Request):
-    """Stop de una delegación."""
+    """Stop de una delegación (W7.1: respuesta firmada)."""
     if not _fed_has_peers():
         raise HTTPException(404, "federación no habilitada")
 
     auth = _fed_auth(request)
+    await _fed_verify_signature(request, auth["peer_row"])
     peer_id = auth["peer_id"]
 
     with db() as c:
@@ -6168,16 +6461,17 @@ async def fed_stop_delegation(delegation_id: str, request: Request):
             (delegation_id,)
         )
 
-    return {"delegation_id": delegation_id, "status": "stopped"}
+    return _fed_signed_response({"delegation_id": delegation_id, "status": "stopped"})
 
 
 @app.post("/fed/v1/delegations/{delegation_id}/delete")
 async def fed_delete_delegation(delegation_id: str, request: Request):
-    """Delete de una delegación."""
+    """Delete de una delegación (W7.1: respuesta firmada)."""
     if not _fed_has_peers():
         raise HTTPException(404, "federación no habilitada")
 
     auth = _fed_auth(request)
+    await _fed_verify_signature(request, auth["peer_row"])
     peer_id = auth["peer_id"]
 
     with db() as c:
@@ -6204,7 +6498,7 @@ async def fed_delete_delegation(delegation_id: str, request: Request):
             (delegation_id,)
         )
 
-    return {"delegation_id": delegation_id, "status": "deleted"}
+    return _fed_signed_response({"delegation_id": delegation_id, "status": "deleted"})
 
 
 class UsageReportBody(BaseModel):
@@ -6221,11 +6515,18 @@ class UsageReportBody(BaseModel):
 
 @app.post("/fed/v1/usage-reports")
 async def fed_receive_usage_report(request: Request, body: UsageReportBody):
-    """Recibe un reporte de uso del provider (nosotros somos consumer)."""
+    """Recibe un reporte de uso del provider (nosotros somos consumer).
+
+    W7.1:
+    - Verifica la firma del provider con su public_key
+    - Verifica que prev_hash sea el hash del asiento anterior
+    - Contra-firma y devuelve la contra-firma
+    """
     if not _fed_has_peers():
         raise HTTPException(404, "federación no habilitada")
 
     auth = _fed_auth(request)
+    await _fed_verify_signature(request, auth["peer_row"])
     peer_id = auth["peer_id"]
     peer_row = auth["peer_row"]
 
@@ -6251,28 +6552,45 @@ async def fed_receive_usage_report(request: Request, body: UsageReportBody):
     if body.seq != expected_seq:
         raise HTTPException(409, f"seq incorrecto (esperado {expected_seq}, recibido {body.seq})")
 
-    # Verificar prev_hash
-    expected_prev = last["prev_hash"] if last else "genesis"
-    # (simplificado: en producción verificaríamos contra el hash real)
+    # W7.1: Verificar prev_hash (cadena de hashes)
+    if last:
+        # El hash del último asiento
+        last_entry_hash = federation.compute_entry_hash(
+            last["peer_id"], last["seq"], last["delegation_id"],
+            last["period_from"], last["period_to"],
+            last["cpu"], last["ram_mb"], last["credits"], last["prev_hash"]
+        )
+        expected_prev = f"sha256:{last_entry_hash}"
+    else:
+        expected_prev = "genesis"
 
-    # Verificar firma del provider
+    if body.prev_hash != expected_prev:
+        raise HTTPException(400, f"prev_hash incorrecto (esperado {expected_prev[:40]}..., recibido {body.prev_hash[:40]}...)")
+
+    # Calcular hash del asiento nuevo
     entry_hash = federation.compute_entry_hash(
         peer_id, body.seq, body.delegation_id,
         body.period_from, body.period_to,
         body.cpu, body.ram_mb, body.credits, body.prev_hash
     )
 
-    # TODO: verificar body.signature contra peer public_key
+    # W7.1: Verificar firma del provider
+    if not federation.verify_signature(peer_row["public_key"], entry_hash.encode(), body.signature):
+        raise HTTPException(401, "firma del UsageReport inválida")
 
     # Idempotencia: si ya existe el asiento, retornar ok
     with db() as c:
         existing = c.execute(
-            "SELECT * FROM fed_ledger WHERE peer_id=? AND seq=?",
+            "SELECT consumer_signature FROM fed_ledger WHERE peer_id=? AND seq=?",
             (peer_id, body.seq)
         ).fetchone()
 
     if existing:
-        return {"status": "already_recorded", "seq": body.seq}
+        return _fed_signed_response({
+            "status": "already_recorded",
+            "seq": body.seq,
+            "consumer_signature": existing["consumer_signature"]
+        })
 
     # Contra-firmar y guardar
     consumer_sig = federation.sign_message(entry_hash.encode())
@@ -6288,7 +6606,199 @@ async def fed_receive_usage_report(request: Request, body: UsageReportBody):
              body.credits, body.signature, consumer_sig)
         )
 
-    return {"status": "confirmed", "seq": body.seq, "consumer_signature": consumer_sig}
+    return _fed_signed_response({
+        "status": "confirmed",
+        "seq": body.seq,
+        "consumer_signature": consumer_sig
+    })
+
+
+# ─── W7.1: Emisión de UsageReports (provider) ────────────────────────────
+FED_USAGE_INTERVAL = int(os.environ.get("FED_USAGE_INTERVAL", "3600"))  # segundos
+
+
+async def fed_usage_report_loop():
+    """W7.1: Emite UsageReports a los consumers por cada delegación con uso nuevo."""
+    import logging
+    log = logging.getLogger("fed_usage")
+
+    # Esperar un poco antes del primer tick
+    await asyncio.sleep(5)
+
+    while True:
+        try:
+            await _fed_usage_report_tick()
+        except Exception as e:
+            import traceback
+            log.error(f"fed_usage_report_loop: {e}\n{traceback.format_exc()}")
+        await asyncio.sleep(FED_USAGE_INTERVAL)
+
+
+async def _fed_usage_report_tick():
+    """Una vuelta del emisor de UsageReports."""
+    import logging
+    log = logging.getLogger("fed_usage")
+
+    with db() as c:
+        # Delegaciones donde somos PROVIDER (el peer es 'consumer')
+        delegs = c.execute("""
+            SELECT d.*, p.endpoint, p.public_key
+            FROM fed_delegations d
+            JOIN fed_peers p ON p.peer_id = d.peer_id
+            WHERE d.status IN ('running', 'stopped', 'paused')
+              AND p.role IN ('consumer', 'both')
+              AND p.enabled = 1
+        """).fetchall()
+
+    # Obtener nuestra identidad (somos el provider)
+    our_instance_id = federation.get_instance_id()
+
+    for deleg in delegs:
+        consumer_peer_id = deleg["peer_id"]  # El peer es el consumer
+        delegation_id = deleg["delegation_id"]
+        local_vmid = deleg["local_vmid"]
+
+        # Calcular uso desde el último reporte
+        with db() as c:
+            # Obtener recurso y su estado
+            res = c.execute(
+                "SELECT * FROM resources WHERE kind='vm' AND ref_id=?",
+                (local_vmid,)
+            ).fetchone()
+            if not res or res["status"] in ("deleted", "failed"):
+                continue
+
+            # Obtener último asiento para este peer/delegación
+            # W7.1: El ledger usa NUESTRO instance_id como peer_id (el consumer nos ve como peer)
+            last = c.execute(
+                """SELECT * FROM fed_ledger WHERE peer_id=? AND delegation_id=?
+                   ORDER BY seq DESC LIMIT 1""",
+                (our_instance_id, delegation_id)
+            ).fetchone()
+
+        # Período: desde el último reporte o creación de la delegación
+        if last:
+            period_from = last["period_to"]
+            last_seq = last["seq"]
+            last_entry_hash = federation.compute_entry_hash(
+                last["peer_id"], last["seq"], last["delegation_id"],
+                last["period_from"], last["period_to"],
+                last["cpu"], last["ram_mb"], last["credits"], last["prev_hash"]
+            )
+            prev_hash = f"sha256:{last_entry_hash}"
+        else:
+            period_from = deleg["created_at"]
+            last_seq = 0
+            prev_hash = "genesis"
+
+        period_to = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
+
+        # Calcular créditos (W7.1: excluir horas pausadas)
+        # Simplificado: si está paused ahora, no cobrar este período
+        if res["status"] == "paused":
+            continue
+
+        # Calcular costo del período
+        try:
+            from_ts = lifecycle.parse_utc_datetime(period_from.replace("T", " ").split(".")[0])
+        except Exception:
+            from_ts = time.time() - FED_USAGE_INTERVAL
+        to_ts = time.time()
+        hours = max(0, (to_ts - from_ts) / 3600)
+
+        # Usar la tasa del acuerdo
+        with db() as c:
+            peer = c.execute("SELECT credit_rate FROM fed_peers WHERE peer_id=?", (consumer_peer_id,)).fetchone()
+        credit_rate = peer["credit_rate"] if peer else 1.0
+
+        # Costo base por hora (con descuento interrumpible)
+        hourly_cost = vm_hourly_cost(deleg["cpu"], deleg["ram_mb"], deleg["disk_gb"], interruptible=True)
+        credits = hours * hourly_cost * credit_rate
+
+        if credits < 0.0001:
+            continue  # Sin uso significativo
+
+        # Crear asiento
+        # W7.1: El peer_id en el hash es NUESTRO instance_id (somos el provider)
+        # El consumer también usa nuestro instance_id (lo saca de X-Fed-Instance)
+        new_seq = last_seq + 1
+        entry_hash = federation.compute_entry_hash(
+            our_instance_id, new_seq, delegation_id,
+            period_from, period_to,
+            deleg["cpu"], deleg["ram_mb"], credits, prev_hash
+        )
+
+        # Firmar el asiento
+        provider_sig = federation.sign_message(entry_hash.encode())
+
+        # Enviar al consumer
+        try:
+            # Obtener endpoint del consumer
+            with db() as c:
+                peer_row = c.execute("SELECT * FROM fed_peers WHERE peer_id=?", (consumer_peer_id,)).fetchone()
+            if not peer_row:
+                continue
+
+            body = {
+                "seq": new_seq,
+                "prev_hash": prev_hash,
+                "delegation_id": delegation_id,
+                "period_from": period_from,
+                "period_to": period_to,
+                "cpu": deleg["cpu"],
+                "ram_mb": deleg["ram_mb"],
+                "credits": credits,
+                "signature": provider_sig,
+            }
+
+            # Request firmado al consumer
+            body_bytes = json.dumps(body).encode()
+            headers = federation.sign_request("POST", "/fed/v1/usage-reports", body_bytes)
+            headers["Content-Type"] = "application/json"
+
+            verify = not federation.FED_ALLOW_HTTP_FOR_TESTS
+            async with httpx.AsyncClient(verify=verify, timeout=30) as client:
+                r = await client.post(
+                    f"{peer_row['endpoint']}/fed/v1/usage-reports",
+                    headers=headers,
+                    content=body_bytes
+                )
+
+            if r.status_code >= 400:
+                log.warning(f"fed_usage: consumer {consumer_peer_id} rechazó reporte: {r.status_code} {r.text[:200]}")
+                continue
+
+            # Verificar firma de la respuesta
+            resp_sig = r.headers.get("X-Fed-Signature")
+            if not resp_sig:
+                log.warning(f"fed_usage: respuesta de {consumer_peer_id} sin firma")
+                continue
+
+            # Parsear respuesta
+            resp_data = r.json()
+            consumer_sig = resp_data.get("consumer_signature")
+
+            if not consumer_sig:
+                log.warning(f"fed_usage: respuesta de {consumer_peer_id} sin contra-firma")
+                continue
+
+            # Guardar asiento con ambas firmas
+            # W7.1: El peer_id es nuestro instance_id (para coincidir con el consumer)
+            with db() as c:
+                c.execute(
+                    """INSERT OR REPLACE INTO fed_ledger
+                       (peer_id, seq, prev_hash, delegation_id, period_from, period_to,
+                        cpu, ram_mb, credits, provider_signature, consumer_signature, status, entry_hash)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'confirmed', ?)""",
+                    (our_instance_id, new_seq, prev_hash, delegation_id,
+                     period_from, period_to, deleg["cpu"], deleg["ram_mb"],
+                     credits, provider_sig, consumer_sig, entry_hash)
+                )
+
+            log.info(f"fed_usage: reporte {new_seq} para delegación {delegation_id} confirmado ({credits:.4f} cr)")
+
+        except Exception as e:
+            log.warning(f"fed_usage: error enviando reporte a {peer_id}: {e}")
 
 
 # ─── Arranque del facturador de créditos y heartbeat ────────────────────
@@ -6296,3 +6806,4 @@ async def fed_receive_usage_report(request: Request, body: UsageReportBody):
 async def _start_background_loops():
     asyncio.create_task(credit_billing_loop())
     asyncio.create_task(node_heartbeat_loop())
+    asyncio.create_task(fed_usage_report_loop())

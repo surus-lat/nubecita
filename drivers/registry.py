@@ -86,6 +86,9 @@ def _init_drivers():
     register_driver_class("agent", AgentDriver)
 
     # HarvesterProvider se registra desde app.py (tiene IMPLEMENTED=False)
-    # FederatedDriver (W7) se registrará en su módulo
+
+    # W7: FederatedDriver para nodos tipo 'federated' (peers de otras nubecitas)
+    from .federated import FederatedDriver
+    register_driver_class("federated", FederatedDriver)
 
 _init_drivers()

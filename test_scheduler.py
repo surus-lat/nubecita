@@ -90,12 +90,19 @@ sh2 = cand(node("aula-2", 16, 65536, 500), **{"class": "shared"})
 check("interrumpible prefiere dedicado con lugar",
       schedule([sh2, ded], Request(2, 2048, 10, interruptible=True)).node["id"] == "ded")
 
-# 12. local antes que federado; federado si local lleno
+# 12. local antes que federado; federado si local lleno (solo interrumpible va a federado - W7)
+R_INT = Request(cpu=2, ram_mb=2048, disk_gb=10, interruptible=True)
 loc = cand(node("loc", 16, 65536, 500), assigned={"cpu": 12, "ram_mb": 0, "disk_gb": 0})
 fed = cand(node("par-unrn", 128, 524288, 5000), origin="federated")
-check("local antes que federado", schedule([fed, loc], R).node["id"] == "loc")
+check("local antes que federado", schedule([fed, loc], R_INT).node["id"] == "loc")
 loc_full = cand(node("loc", 4, 65536, 500), assigned={"cpu": 4, "ram_mb": 0, "disk_gb": 0})
-check("federado si el local esta lleno", schedule([fed, loc_full], R).node["id"] == "par-unrn")
+check("federado si el local esta lleno (interruptible)", schedule([fed, loc_full], R_INT).node["id"] == "par-unrn")
+
+# W7: no-interrumpible NUNCA va a federado
+try:
+    schedule([fed], R); check("no-interrumpible rechazado por federado", False)
+except NoNodeAvailable as e:
+    check("no-interrumpible rechazado por federado", e.status_code == 409 and "federado" in e.detail)
 
 # 13. desempate estable por id
 x = cand(node("x", 16, 65536, 500)); y = cand(node("y", 16, 65536, 500))

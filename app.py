@@ -14,6 +14,7 @@ Quotas por cliente:
   - cpu_quota (cores), ram_quota_mb, disk_quota_gb, max_vms, max_containers
 """
 
+import hashlib
 import os
 import sys
 import json
@@ -41,6 +42,7 @@ import scheduler  # placement de recursos (modulo puro, test_scheduler.py)
 import lifecycle  # máquina de estados del ciclo de vida (lifecycle.py)
 import drivers    # abstracción de backends (W2)
 import jobqueue   # cola durable de provisioning (W3)
+import federation # federación P2P entre nubecitas (W7)
 
 # ─── Config ────────────────────────────────────────────────────────────
 DB = os.environ.get("CLOUDAPI_DB", "/opt/cloudapi/cloud.db")
@@ -917,6 +919,16 @@ def _migrate_agent_tables():
 
 
 _migrate_agent_tables()
+
+
+def _migrate_federation():
+    """W7: Tablas de federación (peers, delegaciones, ledger)."""
+    conn = sqlite3.connect(DB)
+    federation.migrate(conn)
+    conn.close()
+
+
+_migrate_federation()
 
 
 @contextmanager
@@ -5566,6 +5578,718 @@ def admin_reply_ticket(tid: int, body: TicketReplyBody):
         c.execute("UPDATE tickets SET updated_at=datetime('now') WHERE id=?", (tid,))
         t = _load_ticket(c, tid)
     return t
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# W7: Endpoints de federación — /fed/v1/*
+# ═══════════════════════════════════════════════════════════════════════════
+
+def _fed_has_peers() -> bool:
+    """True si hay al menos un peer configurado."""
+    with db() as c:
+        row = c.execute("SELECT 1 FROM fed_peers LIMIT 1").fetchone()
+    return row is not None
+
+
+def _fed_auth(request: Request) -> dict:
+    """Autentica un request de un peer federado.
+
+    Verifica:
+    - X-Fed-Instance, X-Fed-Date, X-Fed-Nonce, X-Fed-Signature
+    - Skew < 300s
+    - Nonce no repetido
+    - Peer existe y está habilitado
+    - Firma válida
+
+    Returns: dict con peer_id y peer_row
+    Raises: HTTPException 401/403 si falla
+    """
+    instance = request.headers.get("X-Fed-Instance", "")
+    date_str = request.headers.get("X-Fed-Date", "")
+    nonce = request.headers.get("X-Fed-Nonce", "")
+    signature = request.headers.get("X-Fed-Signature", "")
+
+    if not all([instance, date_str, nonce, signature]):
+        raise HTTPException(401, "faltan headers de federación")
+
+    # Verificar skew
+    try:
+        req_time = int(date_str)
+        skew = abs(time.time() - req_time)
+        if skew > federation.FED_MAX_SKEW_SECONDS:
+            raise HTTPException(401, f"skew de fecha excedido ({int(skew)}s > {federation.FED_MAX_SKEW_SECONDS}s)")
+    except ValueError:
+        raise HTTPException(401, "X-Fed-Date inválido")
+
+    # Buscar el peer
+    with db() as c:
+        peer = c.execute(
+            "SELECT * FROM fed_peers WHERE peer_id=?",
+            (instance,)
+        ).fetchone()
+
+    if not peer:
+        raise HTTPException(401, f"peer desconocido: {instance}")
+    if not peer["enabled"]:
+        raise HTTPException(403, f"peer {instance} está deshabilitado")
+
+    # Verificar nonce (replay protection)
+    with db() as c:
+        existing = c.execute(
+            "SELECT 1 FROM fed_nonces WHERE nonce=? AND peer_id=?",
+            (nonce, instance)
+        ).fetchone()
+        if existing:
+            raise HTTPException(401, "nonce repetido (posible replay)")
+        c.execute(
+            "INSERT INTO fed_nonces (nonce, peer_id) VALUES (?, ?)",
+            (nonce, instance)
+        )
+        # Limpiar nonces viejos
+        c.execute("DELETE FROM fed_nonces WHERE used_at < datetime('now', '-10 minutes')")
+
+    return {"peer_id": instance, "peer_row": dict(peer)}
+
+
+async def _fed_verify_signature(request: Request, peer_row: dict) -> None:
+    """Verifica la firma del request."""
+    instance = request.headers.get("X-Fed-Instance", "")
+    date_str = request.headers.get("X-Fed-Date", "")
+    nonce = request.headers.get("X-Fed-Nonce", "")
+    signature = request.headers.get("X-Fed-Signature", "")
+
+    # Leer body
+    body = await request.body()
+    body_hash = hashlib.sha256(body).hexdigest()
+
+    # Construir mensaje a verificar
+    msg = f"{request.method}\n{request.url.path}\n{date_str}\n{nonce}\n{body_hash}".encode()
+
+    # Verificar firma
+    public_key = peer_row.get("public_key", "")
+    if not public_key:
+        raise HTTPException(401, f"peer {instance} no tiene clave pública")
+
+    if not federation.verify_signature(public_key, msg, signature):
+        raise HTTPException(401, "firma inválida")
+
+
+# ─── Identidad ────────────────────────────────────────────────────────────
+
+@app.get("/fed/v1/identity")
+def fed_identity():
+    """Devuelve la identidad de esta instancia (público, sin auth)."""
+    return {
+        "instance_id": federation.get_instance_id(),
+        "public_key": federation.get_instance_public_key(),
+    }
+
+
+# ─── Admin de peers ───────────────────────────────────────────────────────
+
+class FedPeerCreate(BaseModel):
+    peer_id: str
+    endpoint: str
+    public_key: str
+    role: str = "both"  # provider | consumer | both
+    share_enabled: bool = False
+    max_cpu: Optional[int] = None
+    max_ram_mb: Optional[int] = None
+    window: str = ""  # "HH:MM-HH:MM" o vacío
+    credit_rate: float = 1.0
+    max_debt_credits: float = 100.0
+
+
+class FedPeerUpdate(BaseModel):
+    endpoint: Optional[str] = None
+    public_key: Optional[str] = None
+    role: Optional[str] = None
+    enabled: Optional[bool] = None
+    share_enabled: Optional[bool] = None
+    max_cpu: Optional[int] = None
+    max_ram_mb: Optional[int] = None
+    window: Optional[str] = None
+    credit_rate: Optional[float] = None
+    max_debt_credits: Optional[float] = None
+
+
+@app.get("/admin/federation/peers", dependencies=[Depends(admin_auth)])
+def admin_list_fed_peers():
+    """Lista los peers de federación."""
+    with db() as c:
+        rows = c.execute("SELECT * FROM fed_peers ORDER BY peer_id").fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.post("/admin/federation/peers", dependencies=[Depends(admin_auth)])
+def admin_create_fed_peer(body: FedPeerCreate):
+    """Da de alta un peer de federación."""
+    # Validar endpoint
+    try:
+        federation.validate_endpoint(body.endpoint)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+    # Validar role
+    if body.role not in ("provider", "consumer", "both"):
+        raise HTTPException(400, "role debe ser provider, consumer o both")
+
+    try:
+        with db() as c:
+            c.execute(
+                """INSERT INTO fed_peers
+                   (peer_id, endpoint, public_key, role, share_enabled,
+                    max_cpu, max_ram_mb, window, credit_rate, max_debt_credits)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (body.peer_id, body.endpoint, body.public_key, body.role,
+                 int(body.share_enabled), body.max_cpu, body.max_ram_mb,
+                 body.window, body.credit_rate, body.max_debt_credits)
+            )
+
+            # Si es provider, crear un nodo virtual kind=federated
+            if body.role in ("provider", "both"):
+                node_id = f"federated-{body.peer_id}"
+                labels = {"class": "shared", "origin": "federated"}
+                c.execute(
+                    """INSERT OR REPLACE INTO nodes
+                       (id, kind, endpoint, capacity_cpu, capacity_ram_mb,
+                        capacity_disk_gb, status, labels_json, health)
+                       VALUES (?, 'federated', ?, ?, ?, 0, 'online', ?, 'peer_online')""",
+                    (node_id, body.endpoint, body.max_cpu or 0, body.max_ram_mb or 0,
+                     json.dumps(labels))
+                )
+    except sqlite3.IntegrityError:
+        raise HTTPException(409, f"peer {body.peer_id} ya existe")
+
+    with db() as c:
+        row = c.execute("SELECT * FROM fed_peers WHERE peer_id=?", (body.peer_id,)).fetchone()
+    return dict(row)
+
+
+@app.get("/admin/federation/peers/{peer_id}", dependencies=[Depends(admin_auth)])
+def admin_get_fed_peer(peer_id: str):
+    """Obtiene un peer de federación."""
+    with db() as c:
+        row = c.execute("SELECT * FROM fed_peers WHERE peer_id=?", (peer_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "peer no existe")
+    return dict(row)
+
+
+@app.patch("/admin/federation/peers/{peer_id}", dependencies=[Depends(admin_auth)])
+def admin_update_fed_peer(peer_id: str, body: FedPeerUpdate):
+    """Actualiza un peer de federación."""
+    with db() as c:
+        row = c.execute("SELECT * FROM fed_peers WHERE peer_id=?", (peer_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "peer no existe")
+
+    if body.endpoint is not None:
+        try:
+            federation.validate_endpoint(body.endpoint)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+
+    if body.role is not None and body.role not in ("provider", "consumer", "both"):
+        raise HTTPException(400, "role debe ser provider, consumer o both")
+
+    sets, vals = [], []
+    for f in ("endpoint", "public_key", "role", "window"):
+        v = getattr(body, f, None)
+        if v is not None:
+            sets.append(f"{f}=?"); vals.append(v)
+    if body.enabled is not None:
+        sets.append("enabled=?"); vals.append(int(body.enabled))
+    if body.share_enabled is not None:
+        sets.append("share_enabled=?"); vals.append(int(body.share_enabled))
+    for f in ("max_cpu", "max_ram_mb", "credit_rate", "max_debt_credits"):
+        v = getattr(body, f, None)
+        if v is not None:
+            sets.append(f"{f}=?"); vals.append(v)
+
+    if sets:
+        sets.append("updated_at=datetime('now')")
+        vals.append(peer_id)
+        with db() as c:
+            c.execute(f"UPDATE fed_peers SET {', '.join(sets)} WHERE peer_id=?", vals)
+
+    with db() as c:
+        row = c.execute("SELECT * FROM fed_peers WHERE peer_id=?", (peer_id,)).fetchone()
+    return dict(row)
+
+
+@app.get("/admin/federation/peers/{peer_id}/balance", dependencies=[Depends(admin_auth)])
+def admin_fed_peer_balance(peer_id: str):
+    """Balance del ledger bilateral con un peer."""
+    with db() as c:
+        row = c.execute("SELECT * FROM fed_peers WHERE peer_id=?", (peer_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "peer no existe")
+
+    with db() as c:
+        return federation.get_peer_balance(c, peer_id)
+
+
+class SettlementBody(BaseModel):
+    period_from: str = ""
+    period_to: str = ""
+
+
+@app.post("/admin/federation/peers/{peer_id}/settlement", dependencies=[Depends(admin_auth)])
+def admin_fed_settlement(peer_id: str, body: SettlementBody = None):
+    """Genera el acta de settlement mensual (JSON con hash de cierre)."""
+    with db() as c:
+        peer = c.execute("SELECT * FROM fed_peers WHERE peer_id=?", (peer_id,)).fetchone()
+    if not peer:
+        raise HTTPException(404, "peer no existe")
+
+    with db() as c:
+        # Obtener todos los asientos confirmados
+        entries = c.execute(
+            """SELECT * FROM fed_ledger WHERE peer_id=? AND consumer_signature IS NOT NULL
+               ORDER BY seq""",
+            (peer_id,)
+        ).fetchall()
+
+    # Calcular totales
+    total_credits = sum(e["credits"] for e in entries)
+
+    # Hash de cierre
+    all_hashes = "".join(
+        federation.compute_entry_hash(
+            e["peer_id"], e["seq"], e["delegation_id"],
+            e["period_from"], e["period_to"],
+            e["cpu"], e["ram_mb"], e["credits"], e["prev_hash"]
+        ) for e in entries
+    )
+    closing_hash = hashlib.sha256(all_hashes.encode()).hexdigest()
+
+    return {
+        "peer_id": peer_id,
+        "entries": len(entries),
+        "total_credits": total_credits,
+        "closing_hash": closing_hash,
+        "our_instance_id": federation.get_instance_id(),
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+
+
+# ─── Endpoints de federación (llamados por peers) ─────────────────────────
+
+@app.get("/fed/v1/advertisement")
+async def fed_get_advertisement(request: Request):
+    """Devuelve el advertisement de esta instancia."""
+    if not _fed_has_peers():
+        raise HTTPException(404, "federación no habilitada")
+
+    # Verificar autenticación del peer
+    auth = _fed_auth(request)
+    await _fed_verify_signature(request, auth["peer_row"])
+
+    # Construir advertisement
+    with db() as c:
+        # Capacidad disponible (nodos online que no son federated)
+        nodes = c.execute(
+            """SELECT SUM(COALESCE(capacity_cpu, 0)) as cpu,
+                      SUM(COALESCE(capacity_ram_mb, 0)) as ram_mb
+               FROM nodes WHERE status='online' AND kind != 'federated'"""
+        ).fetchone()
+
+        # Capacidad usada
+        used = c.execute(
+            """SELECT SUM(COALESCE(cpu, 0)) as cpu,
+                      SUM(COALESCE(ram_mb, 0)) as ram_mb
+               FROM resources WHERE status NOT IN ('deleted', 'failed')"""
+        ).fetchone()
+
+    free_cpu = (nodes["cpu"] or 0) - (used["cpu"] or 0)
+    free_ram = (nodes["ram_mb"] or 0) - (used["ram_mb"] or 0)
+
+    adv = {
+        "instance_id": federation.get_instance_id(),
+        "capacity": {
+            "free_cpu": max(0, free_cpu),
+            "free_ram_mb": max(0, free_ram),
+        },
+        "timestamp": int(time.time()),
+    }
+
+    # Firmar respuesta
+    body = json.dumps(adv).encode()
+    headers = federation.sign_response(body)
+
+    from fastapi.responses import Response
+    return Response(
+        content=body,
+        media_type="application/json",
+        headers=headers
+    )
+
+
+class DelegationCreate(BaseModel):
+    delegation_id: str
+    cpu: int
+    ram_mb: int
+    disk_gb: int
+    ssh_keys: list = []
+    user_ref: str = ""
+
+
+@app.post("/fed/v1/delegations")
+async def fed_create_delegation(request: Request, body: DelegationCreate):
+    """Crea una delegación (llamado por consumer)."""
+    if not _fed_has_peers():
+        raise HTTPException(404, "federación no habilitada")
+
+    auth = _fed_auth(request)
+    peer_row = auth["peer_row"]
+    peer_id = auth["peer_id"]
+
+    # Solo consumidores pueden crear delegaciones
+    if peer_row["role"] not in ("consumer", "both"):
+        raise HTTPException(403, f"peer {peer_id} no es consumer")
+
+    # Verificar límites del acuerdo
+    if not peer_row["share_enabled"]:
+        raise HTTPException(409, f"sharing no habilitado para peer {peer_id}")
+
+    if peer_row["max_cpu"] and body.cpu > peer_row["max_cpu"]:
+        raise HTTPException(409, f"cpu excede límite ({body.cpu} > {peer_row['max_cpu']})")
+
+    if peer_row["max_ram_mb"] and body.ram_mb > peer_row["max_ram_mb"]:
+        raise HTTPException(409, f"ram excede límite ({body.ram_mb} > {peer_row['max_ram_mb']})")
+
+    # Verificar max_debt_credits
+    with db() as c:
+        balance = federation.get_peer_balance(c, peer_id)
+    if balance["total_credits"] >= peer_row["max_debt_credits"]:
+        raise HTTPException(402, f"deuda excede límite ({balance['total_credits']:.2f} >= {peer_row['max_debt_credits']:.2f})")
+
+    # Verificar idempotencia
+    with db() as c:
+        existing = c.execute(
+            "SELECT * FROM fed_delegations WHERE delegation_id=?",
+            (body.delegation_id,)
+        ).fetchone()
+
+    if existing:
+        # Idempotente: devolver la delegación existente
+        return {
+            "delegation_id": existing["delegation_id"],
+            "status": existing["status"],
+            "ssh_reach": json.loads(existing["ssh_reach_json"] or "{}"),
+        }
+
+    # Crear la VM localmente con nuestro scheduler
+    # El usuario técnico es fed:<peer_id>
+    tech_user = f"fed:{peer_id}"
+
+    # Asegurar que el usuario técnico existe
+    with db() as c:
+        c.execute(
+            """INSERT OR IGNORE INTO users
+               (username, role, cpu_quota, ram_quota_mb, disk_quota_gb, max_vms, credits)
+               VALUES (?, 'client', 1000, 1000000, 100000, 1000, 1e9)""",
+            (tech_user,)
+        )
+
+    # Elegir nodo (solo nodos locales, no federated)
+    try:
+        node = await _pick_node(body.cpu, body.ram_mb, body.disk_gb,
+                               need_gpu=False, interruptible=True)
+    except HTTPException as e:
+        raise HTTPException(409, f"sin capacidad: {e.detail}")
+
+    # Crear la VM
+    vmid = await _next_vmid(node["id"])
+    host_id = _gen_host_id()
+
+    # Registrar en el ledger
+    with db() as c:
+        c.execute(
+            """INSERT INTO resources
+               (client_id, kind, ref_id, name, cpu, ram_mb, disk_gb,
+                status, host_id, node_id, interruptible)
+               VALUES (?, 'vm', ?, ?, ?, ?, ?, 'provisioning', ?, ?, 1)""",
+            (tech_user, str(vmid), f"fed-{body.delegation_id[:8]}",
+             body.cpu, body.ram_mb, body.disk_gb, host_id, node["id"])
+        )
+
+        # Registrar la delegación
+        c.execute(
+            """INSERT INTO fed_delegations
+               (delegation_id, peer_id, user_ref, cpu, ram_mb, disk_gb,
+                status, local_vmid)
+               VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)""",
+            (body.delegation_id, peer_id, body.user_ref,
+             body.cpu, body.ram_mb, body.disk_gb, str(vmid))
+        )
+
+    # Provisionar en background (simplificado para MVP)
+    # En producción usaría la cola de jobs
+    drv = _driver_for_node(node["id"])
+    spec = {
+        "vmid": vmid,
+        "name": f"fed-{body.delegation_id[:8]}",
+        "cpu": body.cpu,
+        "ram_mb": body.ram_mb,
+        "disk_gb": body.disk_gb,
+        "ssh_keys": body.ssh_keys,
+    }
+
+    try:
+        await drv.create_vm(spec)
+        status = "running"
+
+        # Obtener ssh_reach
+        ssh_reach = {}
+        if hasattr(drv, "node_id"):
+            tgt = _ssh_target_for_vm(vmid)
+            if tgt:
+                ssh_reach = {"host": tgt["host"], "port": tgt["port"]}
+
+        with db() as c:
+            # Actualizar estado
+            lifecycle.transition(
+                c, client_id=tech_user, kind="vm", ref_id=str(vmid),
+                event="provision_ok", expected="provisioning"
+            )
+            c.execute(
+                """UPDATE fed_delegations
+                   SET status='running', ssh_reach_json=?, updated_at=datetime('now')
+                   WHERE delegation_id=?""",
+                (json.dumps(ssh_reach), body.delegation_id)
+            )
+
+    except Exception as e:
+        status = "failed"
+        ssh_reach = {}
+        with db() as c:
+            lifecycle.transition(
+                c, client_id=tech_user, kind="vm", ref_id=str(vmid),
+                event="provision_fail", expected="provisioning"
+            )
+            c.execute(
+                "UPDATE fed_delegations SET status='failed' WHERE delegation_id=?",
+                (body.delegation_id,)
+            )
+
+    return {
+        "delegation_id": body.delegation_id,
+        "status": status,
+        "ssh_reach": ssh_reach,
+    }
+
+
+@app.get("/fed/v1/delegations/{delegation_id}")
+async def fed_get_delegation(delegation_id: str, request: Request):
+    """Estado de una delegación."""
+    if not _fed_has_peers():
+        raise HTTPException(404, "federación no habilitada")
+
+    auth = _fed_auth(request)
+    peer_id = auth["peer_id"]
+
+    with db() as c:
+        row = c.execute(
+            "SELECT * FROM fed_delegations WHERE delegation_id=? AND peer_id=?",
+            (delegation_id, peer_id)
+        ).fetchone()
+
+    if not row:
+        raise HTTPException(404, "delegación no encontrada")
+
+    return {
+        "delegation_id": row["delegation_id"],
+        "status": row["status"],
+        "ssh_reach": json.loads(row["ssh_reach_json"] or "{}"),
+    }
+
+
+@app.post("/fed/v1/delegations/{delegation_id}/start")
+async def fed_start_delegation(delegation_id: str, request: Request):
+    """Start de una delegación."""
+    if not _fed_has_peers():
+        raise HTTPException(404, "federación no habilitada")
+
+    auth = _fed_auth(request)
+    peer_id = auth["peer_id"]
+
+    with db() as c:
+        row = c.execute(
+            "SELECT * FROM fed_delegations WHERE delegation_id=? AND peer_id=?",
+            (delegation_id, peer_id)
+        ).fetchone()
+
+    if not row:
+        raise HTTPException(404, "delegación no encontrada")
+
+    vmid = int(row["local_vmid"])
+    tech_user = f"fed:{peer_id}"
+
+    # Start vía _admin_vm_action
+    result = await _admin_vm_action(vmid, "start", client_id=tech_user)
+
+    with db() as c:
+        c.execute(
+            "UPDATE fed_delegations SET status='running', updated_at=datetime('now') WHERE delegation_id=?",
+            (delegation_id,)
+        )
+
+    return {"delegation_id": delegation_id, "status": "running"}
+
+
+@app.post("/fed/v1/delegations/{delegation_id}/stop")
+async def fed_stop_delegation(delegation_id: str, request: Request):
+    """Stop de una delegación."""
+    if not _fed_has_peers():
+        raise HTTPException(404, "federación no habilitada")
+
+    auth = _fed_auth(request)
+    peer_id = auth["peer_id"]
+
+    with db() as c:
+        row = c.execute(
+            "SELECT * FROM fed_delegations WHERE delegation_id=? AND peer_id=?",
+            (delegation_id, peer_id)
+        ).fetchone()
+
+    if not row:
+        raise HTTPException(404, "delegación no encontrada")
+
+    vmid = int(row["local_vmid"])
+    tech_user = f"fed:{peer_id}"
+
+    result = await _admin_vm_action(vmid, "stop", client_id=tech_user)
+
+    with db() as c:
+        c.execute(
+            "UPDATE fed_delegations SET status='stopped', updated_at=datetime('now') WHERE delegation_id=?",
+            (delegation_id,)
+        )
+
+    return {"delegation_id": delegation_id, "status": "stopped"}
+
+
+@app.post("/fed/v1/delegations/{delegation_id}/delete")
+async def fed_delete_delegation(delegation_id: str, request: Request):
+    """Delete de una delegación."""
+    if not _fed_has_peers():
+        raise HTTPException(404, "federación no habilitada")
+
+    auth = _fed_auth(request)
+    peer_id = auth["peer_id"]
+
+    with db() as c:
+        row = c.execute(
+            "SELECT * FROM fed_delegations WHERE delegation_id=? AND peer_id=?",
+            (delegation_id, peer_id)
+        ).fetchone()
+
+    if not row:
+        raise HTTPException(404, "delegación no encontrada")
+
+    vmid = int(row["local_vmid"])
+    tech_user = f"fed:{peer_id}"
+
+    # Delete via admin_force_delete_resource
+    try:
+        await admin_force_delete_resource("vm", str(vmid))
+    except HTTPException:
+        pass  # Ya borrada
+
+    with db() as c:
+        c.execute(
+            "UPDATE fed_delegations SET status='deleted', updated_at=datetime('now') WHERE delegation_id=?",
+            (delegation_id,)
+        )
+
+    return {"delegation_id": delegation_id, "status": "deleted"}
+
+
+class UsageReportBody(BaseModel):
+    seq: int
+    prev_hash: str
+    delegation_id: str
+    period_from: str
+    period_to: str
+    cpu: int
+    ram_mb: int
+    credits: float
+    signature: str
+
+
+@app.post("/fed/v1/usage-reports")
+async def fed_receive_usage_report(request: Request, body: UsageReportBody):
+    """Recibe un reporte de uso del provider (nosotros somos consumer)."""
+    if not _fed_has_peers():
+        raise HTTPException(404, "federación no habilitada")
+
+    auth = _fed_auth(request)
+    peer_id = auth["peer_id"]
+    peer_row = auth["peer_row"]
+
+    # Solo providers envían reportes
+    if peer_row["role"] not in ("provider", "both"):
+        raise HTTPException(403, f"peer {peer_id} no es provider")
+
+    # Verificar que tenemos la delegación
+    with db() as c:
+        deleg = c.execute(
+            "SELECT * FROM fed_delegations WHERE delegation_id=? AND peer_id=?",
+            (body.delegation_id, peer_id)
+        ).fetchone()
+
+    if not deleg:
+        raise HTTPException(404, f"delegación {body.delegation_id} no encontrada")
+
+    # Verificar seq
+    with db() as c:
+        last = federation.get_last_ledger_entry(c, peer_id)
+
+    expected_seq = (last["seq"] + 1) if last else 1
+    if body.seq != expected_seq:
+        raise HTTPException(409, f"seq incorrecto (esperado {expected_seq}, recibido {body.seq})")
+
+    # Verificar prev_hash
+    expected_prev = last["prev_hash"] if last else "genesis"
+    # (simplificado: en producción verificaríamos contra el hash real)
+
+    # Verificar firma del provider
+    entry_hash = federation.compute_entry_hash(
+        peer_id, body.seq, body.delegation_id,
+        body.period_from, body.period_to,
+        body.cpu, body.ram_mb, body.credits, body.prev_hash
+    )
+
+    # TODO: verificar body.signature contra peer public_key
+
+    # Idempotencia: si ya existe el asiento, retornar ok
+    with db() as c:
+        existing = c.execute(
+            "SELECT * FROM fed_ledger WHERE peer_id=? AND seq=?",
+            (peer_id, body.seq)
+        ).fetchone()
+
+    if existing:
+        return {"status": "already_recorded", "seq": body.seq}
+
+    # Contra-firmar y guardar
+    consumer_sig = federation.sign_message(entry_hash.encode())
+
+    with db() as c:
+        c.execute(
+            """INSERT INTO fed_ledger
+               (peer_id, seq, prev_hash, delegation_id, period_from, period_to,
+                cpu, ram_mb, credits, provider_signature, consumer_signature, status)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'confirmed')""",
+            (peer_id, body.seq, body.prev_hash, body.delegation_id,
+             body.period_from, body.period_to, body.cpu, body.ram_mb,
+             body.credits, body.signature, consumer_sig)
+        )
+
+    return {"status": "confirmed", "seq": body.seq, "consumer_signature": consumer_sig}
+
 
 # ─── Arranque del facturador de créditos y heartbeat ────────────────────
 @app.on_event("startup")

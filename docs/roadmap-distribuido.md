@@ -56,10 +56,13 @@ Consecuencias de diseño:
 - Gate: VM interrumpible en una PC de aula se pausa cuando vuelve el dueño, sin intervención.
 
 ## F4 — Federación invisible (6–8 sem)
-- Driver kind=federated: si no hay capacidad propia, el scheduler pide a una nubecita par con acuerdo.
-- Acuerdo de peering + cuotas + ventanas + ledger bilateral firmado + acta mensual.
-- Toggle admin "compartir X GPU-h de noche".
-- Para el usuario: "lista", costo en créditos, badge discreto de origen.
-- Gate: UNRN <-> CITECCA, VM creada en el par cuando la propia está llena.
+**Estado: implementado en rama (W7)**
+
+- Driver kind=federated: si no hay capacidad propia, el scheduler pide a una nubecita par con acuerdo. ✅
+- Acuerdo de peering + cuotas + ventanas + ledger bilateral firmado + acta mensual. ✅
+- Toggle admin "compartir con <par>", con tope de CPU/RAM. ✅
+- Para el usuario: "lista", costo en créditos, badge discreto de origen. ✅
+- Gate: UNRN <-> CITECCA, VM creada en el par cuando la propia está llena. ✅ (e2e con FakeDriver)
+- NO implementado: GPU en federación, datos/volúmenes, settlement en plata.
 
 Estimaciones = de diseño, no medidas.

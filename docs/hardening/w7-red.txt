@@ -1,0 +1,75 @@
+# W7 Red Evidence — Tests that FAIL against base commit 2cf5f52
+# Generated: 2026-12-02
+
+## 1. Scheduler origin=federated check
+# Base only has class=shared check, not origin=federated
+$ cd /tmp/nubecita-w7-base && python -c "
+import scheduler
+fed_cand = scheduler.Candidate(
+    node={'id': 'federated-peer1', 'status': 'online', 'kind': 'federated',
+          'capacity_cpu': 100, 'capacity_ram_mb': 100000, 'capacity_disk_gb': 1000},
+    assigned={'cpu': 0, 'ram_mb': 0, 'disk_gb': 0},
+    implemented=True,
+    labels={'origin': 'federated', 'class': 'shared'}
+)
+req = scheduler.Request(cpu=1, ram_mb=1024, disk_gb=10, interruptible=False)
+reason = scheduler.hard_filter(fed_cand, req)
+print(f'Filter reason: {reason}')
+assert 'federado' in reason.lower(), 'origin=federated check missing'
+"
+Output:
+Filter reason: nodo compartido: solo pedidos interrumpibles
+AssertionError: origin=federated check missing
+
+## 2. /fed/v1/identity endpoint
+$ cd /tmp/nubecita-w7-base && python -c "
+import app
+from fastapi.testclient import TestClient
+tc = TestClient(app.app)
+r = tc.get('/fed/v1/identity')
+assert r.status_code == 200, f'expected 200, got {r.status_code}'
+"
+Output:
+GET /fed/v1/identity: 404
+AssertionError: expected 200, got 404
+
+## 3. federation module doesn't exist
+$ cd /tmp/nubecita-w7-base && python -c "import federation"
+Output:
+ModuleNotFoundError: No module named 'federation'
+
+## 4. fed_peers table doesn't exist
+$ cd /tmp/nubecita-w7-base && python -c "
+import app
+with app.db() as c:
+    c.execute('SELECT * FROM fed_peers')
+"
+Output:
+sqlite3.OperationalError: no such table: fed_peers
+
+## 5. FederatedDriver doesn't exist
+$ cd /tmp/nubecita-w7-base && python -c "
+from drivers.federated import FederatedDriver
+"
+Output:
+ModuleNotFoundError: No module named 'drivers.federated'
+
+## 6. /admin/federation/peers endpoint doesn't exist
+$ cd /tmp/nubecita-w7-base && python -c "
+import app
+from fastapi.testclient import TestClient
+tc = TestClient(app.app)
+r = tc.get('/admin/federation/peers', headers={'Authorization': 'Bearer change-me'})
+assert r.status_code == 200, f'expected 200, got {r.status_code}'
+"
+Output:
+404 Not Found
+
+## Summary
+All federation functionality is NEW in W7:
+- federation.py module
+- drivers/federated.py driver
+- fed_peers, fed_delegations, fed_ledger tables
+- /fed/v1/* endpoints
+- /admin/federation/peers endpoints
+- scheduler origin=federated check

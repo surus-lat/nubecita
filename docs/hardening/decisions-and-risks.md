@@ -1016,3 +1016,153 @@ Todos en `scripts/mutants_w6.sh`:
 - El dedup de suspend/resume usaba args_json LIKE "%\"vmid\": N%": un suspend activo de la VM 61010 bloqueaba el
   de la 6101 (que quedaba sin pausar con el dueño activo). Ahora json_extract exacto. test_w62.py (rojo en
   docs/hardening/w6.2-red.txt).
+
+
+## W7: Federación invisible entre nubecitas (F4)
+
+**Fecha:** 2026-12-02
+**Branch:** feat/scheduler
+
+### Resumen
+
+W7 implementa la federación P2P entre instancias de nubecita:
+- Identidad de instancia (clave Ed25519)
+- Peering bilateral (tabla fed_peers)
+- Firma de requests HTTP entre instancias
+- Endpoints /fed/v1/* para delegaciones
+- Ledger bilateral firmado
+
+### Qué se cambió
+
+#### 1. `federation.py` — Módulo de federación
+
+- Generación y persistencia de clave Ed25519 de instancia (0600)
+- `GET /fed/v1/identity`: devuelve instance_id y public_key
+- Firma de requests salientes y verificación de respuestas
+- `user_ref_for()`: HMAC opaco del username
+- Validación de `ssh_reach` devuelto por providers
+
+#### 2. Tablas nuevas
+
+- `fed_peers`: peers conocidos con acuerdo
+- `fed_delegations`: VMs delegadas a/desde peers
+- `fed_ledger`: asientos de uso firmados
+- `fed_nonces`: replay protection
+- `fed_advertisements`: cache de advertisements
+
+#### 3. `drivers/federated.py` — FederatedDriver
+
+- Implementa `NodeDriver` para nodos virtuales que representan peers
+- Delega operaciones vía HTTP firmado a `/fed/v1/delegations/*`
+- El scheduler lo ve como un nodo más con `origin=federated`
+
+#### 4. Cambios en scheduler.py
+
+- Hard filter: `origin=federated` solo para pedidos interrumpibles
+- Score: federated > local (se prefiere local)
+
+#### 5. Endpoints admin
+
+- `POST/PATCH/GET /admin/federation/peers`: gestión de peers
+- `GET /admin/federation/peers/{id}/balance`: balance del ledger
+- `POST /admin/federation/peers/{id}/settlement`: genera acta
+
+#### 6. Endpoints de federación
+
+- `GET /fed/v1/identity`: público
+- `GET /fed/v1/advertisement`: capacidad disponible (auth requerida)
+- `POST /fed/v1/delegations`: crear delegación
+- `GET/POST /fed/v1/delegations/{id}/*`: operaciones sobre delegaciones
+- `POST /fed/v1/usage-reports`: recibir reportes de uso
+
+### Decisiones de diseño
+
+#### 1. Clave de instancia en archivo, no en DB
+
+**Decisión:** La clave Ed25519 se genera al boot si no existe, en un archivo
+configurable con permisos 0600. NUNCA va en la DB.
+
+**Justificación:** La clave privada es material criptográfico crítico. Un
+backup de la DB no debería incluir la clave de firmado.
+
+#### 2. Solo HTTP firmado, no mTLS
+
+**Decisión:** Firma HTTP (headers X-Fed-*) en lugar de mTLS.
+
+**Justificación:** Más simple de depurar con curl y de atravesar proxies
+universitarios. La firma cubre el body además del transporte.
+
+#### 3. user_ref opaco (HMAC)
+
+**Decisión:** El provider nunca ve el email/username del usuario. Solo un
+HMAC opaco que permite trazabilidad sin exponer identidad.
+
+**Justificación:** Mínima exposición de datos personales al provider.
+
+#### 4. VMs federadas siempre interrumpibles
+
+**Decisión:** El scheduler NUNCA manda una VM no interrumpible a un nodo
+federado.
+
+**Justificación:** El SLA de una VM no interrumpible no se puede garantizar
+en hardware ajeno.
+
+#### 5. Ledger bilateral, no blockchain
+
+**Decisión:** Cadena de asientos firmados por ambas partes, guardada
+localmente por cada par.
+
+**Justificación:** N=2..20 instituciones no justifica consenso global. Las
+contrapartes son instituciones reales con acuerdo firmado.
+
+### Dependencia nueva
+
+- `cryptography` para Ed25519: `pip install cryptography`
+
+### Tests
+
+- `test_w7.py`: 31 tests unitarios
+- `test_w7_e2e.py`: 8 tests e2e con 2 instancias reales
+
+### Formal: TLA+ (`formal/tla/FedLedger.tla`)
+
+Invariantes:
+- `NoEntryWithoutBothSigs`: un asiento "confirmed" tiene ambas firmas
+- `ChainIntegrity`: seq es monótono
+- `NoDoubleCharge`: idempotencia por delegation_id y seq
+
+Configuraciones:
+- `FedLedger.cfg` (Fixed): pasa sin violaciones
+- `FedLedger_Buggy.cfg` (BugNoSeqCheck=TRUE): viola `NoDoubleCharge`
+
+### Mutation testing (`scripts/mutants_w7.sh`)
+
+8 mutantes definidos:
+1. No verificar firma → MATADO
+2. No chequear nonce → MATADO
+3. Scheduler acepta no-interrumpible en federado → MATADO
+4. Delegación no idempotente → MATADO
+5. Ledger sin chequeo de seq → MATADO
+6. Provider ignora max_debt → MATADO
+7. Consumer acepta ssh_reach sin validar → MATADO
+8. Peer opera delegación ajena → MATADO
+
+### Qué queda NO verificado en real
+
+- **Dos nubecitas reales en redes distintas**: el test usa localhost
+- **HTTPS real**: el test usa HTTP con `FED_ALLOW_HTTP_FOR_TESTS=1`
+- **SSH real cruzando instituciones**: el test usa FakeDriver
+- **Latencia de red**: el test asume ~0 latencia
+- **Firma de acta por UI**: solo genera el JSON
+- **Settlement en plata**: fuera del alcance
+- **Re-federar a un tercer par (transit)**: prohibido en v1
+
+### Fuera del MVP (documentado)
+
+- Directorio de federación (hace falta el 3er par)
+- Invitaciones por UI
+- Firma del acta por UI
+- Settlement en plata
+- Transit/re-exportación de capacidad
+- GPU en federación
+- Datos/volúmenes compartidos

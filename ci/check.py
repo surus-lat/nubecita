@@ -352,6 +352,8 @@ def main():
         ("test_w6.py", "test_w6"),    # W6: pedido interrumpible
         ("test_w61.py", "test_w61"),  # W6.1: dueño-primero con agente real
         ("test_w62.py", "test_w62"),  # W6.2: dedup vmid exacto
+        ("test_w7.py", "test_w7"),  # W7: federación
+        ("test_w7_e2e.py", "test_w7_e2e"),  # W7: e2e federación
         ("test_harvester.py", "test_harvester"),
         ("test_tickets.py", "test_tickets"),
     ]

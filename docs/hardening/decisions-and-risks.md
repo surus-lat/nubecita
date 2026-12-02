@@ -955,3 +955,57 @@ El camino del cliente hacia un nodo agent NO funcionaba:
 - TLA+ AgentCommands: lo corre ci/check.py (el revisor no lo ejecuto, CI si).
 - NO verificado en real: KVM, SSH completo usuario->gateway->agente->VM, Windows, Mac, NAT reverse.
   Deteccion de "ack ok sin crear": depende del reconcile contra el inventario del agente; no verificado e2e.
+
+## W6.1 — Dueño-primero con agente real
+
+### Decisiones
+
+1. **OwnerPolicy como protocolo**: El agente acepta un `owner_policy` que implementa
+   `.state() -> (bool, str)`. Esto permite múltiples fuentes de detección:
+   - `ManualFlag`: archivo en disco, controlado por `pause-now`/`resume-now`
+   - `Schedule`: ventanas horarias configurables
+   - `LinuxIdle`: best-effort via loginctl o /proc/loadavg
+   - `Combined`: cualquiera activo ⇒ activo
+
+2. **Antiflapping con contador**: Se agregó `inactive_heartbeat_count` a `agent_inventory`.
+   El resume solo se ejecuta después de `OWNER_INACTIVE_THRESHOLD` heartbeats inactivos
+   consecutivos (default 3). Cualquier heartbeat activo resetea el contador.
+
+3. **Deduplicación de comandos**: Antes de encolar suspend/resume, se verifica que no
+   exista un comando pending/leased para el mismo vmid. Esto evita N suspends/resumes
+   por heartbeat.
+
+4. **Retry de operaciones fallidas**: Si un resume falla (ack con ok=False), el VM
+   queda paused. En el siguiente heartbeat (si sigue inactive y supera el threshold),
+   se re-encola el resume. Ídem para suspend fallido mientras el dueño está activo.
+
+5. **QemuRuntime con QMP**: Se agregó `-qmp unix:<vm_dir>/qmp.sock,server,nowait` al
+   argv de QEMU. `suspend()` envía `{"execute":"stop"}`, `resume()` envía
+   `{"execute":"cont"}`.
+
+6. **UI wording**: El pill de `paused` muestra como title "Pausada: la máquina donde
+   corre la está usando su dueño; vuelve sola". El checkbox dice "Interrumpible (más
+   barato: se puede pausar si el dueño de la máquina la necesita)".
+
+### Qué queda NO verificado en real
+
+- **QMP real**: El test usa FakeRuntime con _qmp mockeado. La implementación real
+  del protocolo QMP (socket Unix, greeting, capabilities) no está ejercitada en tests.
+
+- **Idle real**: LinuxIdle usa loginctl y /proc/loadavg; en el sandbox no hay sesiones
+  reales ni carga representativa.
+
+- **Windows/Mac**: OwnerPolicy tiene Schedule y ManualFlag que son portables, pero
+  LinuxIdle es solo Linux. En Mac/Windows usaría ManualFlag o una policy custom.
+
+- **Timing del heartbeat**: El test usa heartbeats inmediatos; en real hay 30s entre
+  heartbeats. El flapping real depende del timing del dueño vs los intervalos.
+
+### Mutantes cubiertos
+
+Todos en `scripts/mutants_w6.sh`:
+- heartbeat sin owner_active → matado por test_agente_real_reporta_owner_y_pausa
+- sin dedup de suspend → matado por test_sin_suspend_duplicados
+- resume sin threshold → matado por test_antiflapping_resume_tras_N
+- sin reintento de resume → matado por test_resume_fallido_se_reintenta
+- suspend sin QMP → matado por test_qmp_stop_cont

@@ -1128,7 +1128,63 @@ def _node_labels(row: dict) -> dict:
         return {}
 
 
+# ─── Cache de GPUs libres por nodo (W2) ───────────────────────────────────
+# TTL corto (30s) y fail-closed: si el driver falla, el nodo no ofrece GPU.
+_FREE_GPUS_CACHE: dict = {}  # node_id -> {"ts": float, "count": int}
+_FREE_GPUS_TTL = 30  # segundos
+
+
+async def _get_free_gpus_count(node_id: str, node_kind: str) -> int | None:
+    """Cantidad de GPUs libres en un nodo (con cache TTL).
+
+    Fail-closed: si el probe falla, devuelve 0 (el nodo no ofrece GPU).
+    None solo si el nodo no tiene GPUs en su fila (gpus=0 o NULL).
+    """
+    now = time.time()
+    cached = _FREE_GPUS_CACHE.get(node_id)
+    if cached and (now - cached["ts"]) < _FREE_GPUS_TTL:
+        return cached["count"]
+
+    # Consultar al driver
+    try:
+        drv = _driver_for_node(node_id)
+        if hasattr(drv, "free_gpus"):
+            free = await drv.free_gpus()
+            count = len(free) if free else 0
+        else:
+            count = 0
+    except Exception:
+        # Fail-closed: si el driver falla, el nodo no ofrece GPU
+        count = 0
+
+    _FREE_GPUS_CACHE[node_id] = {"ts": now, "count": count}
+    return count
+
+
+async def _scheduler_candidates_async(need_gpu: bool = False) -> list:
+    """Versión async de _scheduler_candidates que incluye free_gpus."""
+    with db() as c:
+        rows = [dict(r) for r in c.execute("SELECT * FROM nodes ORDER BY id")]
+
+    cands = []
+    for r in rows:
+        # Solo consultar GPUs si se necesita una y el nodo puede tener
+        free_gpus = None
+        if need_gpu and r.get("gpus"):
+            free_gpus = await _get_free_gpus_count(r["id"], r.get("kind", "pve"))
+
+        cands.append(scheduler.Candidate(
+            node=r,
+            assigned=_node_assigned(r["id"]),
+            implemented=(r["kind"] in _PROVIDER_KINDS
+                         and getattr(_PROVIDER_KINDS[r["kind"]], "IMPLEMENTED", True)),
+            free_gpus=free_gpus,
+            labels=_node_labels(r)))
+    return cands
+
+
 def _scheduler_candidates() -> list:
+    """DEPRECATED (sync): usar _scheduler_candidates_async() para incluir free_gpus."""
     with db() as c:
         rows = [dict(r) for r in c.execute("SELECT * FROM nodes ORDER BY id")]
     return [scheduler.Candidate(
@@ -1146,11 +1202,16 @@ async def _pick_node(cpu: int, ram_mb: int, disk_gb: int, need_gpu: bool = False
     capacidad fisica, GPU, clase de nodo) + score (local > federado,
     dedicado > compartido, no gastar GPUs en pedidos CPU-only, menor
     ocupacion). 503 sin nodos operativos, 409 si ninguno tiene lugar.
-    Reemplaza al _pick_node(primer online) + _capacity_check separado."""
+    Reemplaza al _pick_node(primer online) + _capacity_check separado.
+
+    W2: si el pedido incluye GPU, consulta free_gpus por nodo al driver
+    (con cache TTL corto y fail-closed)."""
     req = scheduler.Request(cpu=cpu, ram_mb=ram_mb, disk_gb=disk_gb, gpu=need_gpu,
                             gpu_model=gpu_model or "", interruptible=interruptible)
     try:
-        return scheduler.schedule(_scheduler_candidates(), req).node
+        # W2: usar versión async que incluye free_gpus si se pide GPU
+        cands = await _scheduler_candidates_async(need_gpu=need_gpu)
+        return scheduler.schedule(cands, req).node
     except scheduler.NoNodeAvailable as e:
         raise HTTPException(e.status_code, e.detail)
 

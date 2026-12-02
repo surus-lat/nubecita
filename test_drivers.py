@@ -313,3 +313,91 @@ class TestDriverErrorTranslation(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Cache de free_gpus para el scheduler (W2)
+# ═══════════════════════════════════════════════════════════════════════════
+
+class TestFreeGPUsCache(unittest.TestCase):
+    """El scheduler accede a free_gpus por nodo con cache TTL."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="free_gpus_test_")
+        self.db_path = os.path.join(self.tmp, "test.db")
+        os.environ["CLOUDAPI_DB"] = self.db_path
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+        os.environ.pop("CLOUDAPI_DB", None)
+
+    def _init_db(self):
+        import sqlite3
+        conn = sqlite3.connect(self.db_path)
+        conn.executescript("""
+            CREATE TABLE users (username TEXT PRIMARY KEY, role TEXT, credits REAL DEFAULT 100);
+            CREATE TABLE nodes (
+                id TEXT PRIMARY KEY, kind TEXT DEFAULT 'pve', endpoint TEXT DEFAULT '',
+                token_ref TEXT DEFAULT '', capacity_cpu INTEGER, capacity_ram_mb INTEGER,
+                capacity_disk_gb INTEGER, gpus INTEGER DEFAULT 0, status TEXT DEFAULT 'online',
+                labels_json TEXT DEFAULT '{}'
+            );
+            CREATE TABLE resources (
+                id INTEGER PRIMARY KEY, client_id TEXT, kind TEXT, ref_id TEXT,
+                cpu INTEGER, ram_mb INTEGER, disk_gb INTEGER, status TEXT, node_id TEXT
+            );
+            CREATE TABLE credit_rates (rate_key TEXT PRIMARY KEY, value REAL);
+            INSERT INTO credit_rates VALUES ('cpu', 0.1), ('ram_gb', 0.01), ('disk_gb', 0.001), ('gpu', 9.5);
+            INSERT INTO users VALUES ('test', 'client', 100);
+        """)
+        conn.commit()
+        conn.close()
+
+    def test_scheduler_candidate_has_free_gpus(self):
+        """El Candidate del scheduler tiene campo free_gpus."""
+        from scheduler import Candidate
+        c = Candidate(node={"id": "test"}, assigned={}, free_gpus=2)
+        self.assertEqual(c.free_gpus, 2)
+
+    def test_scheduler_filters_by_free_gpus(self):
+        """El scheduler rechaza nodos sin GPUs libres si se pide GPU."""
+        from scheduler import Candidate, Request, schedule, NoNodeAvailable
+
+        # Nodo sin GPUs libres
+        c1 = Candidate(
+            node={"id": "n1", "status": "online", "gpus": 2},
+            assigned={}, implemented=True, free_gpus=0
+        )
+        # Nodo con GPUs libres
+        c2 = Candidate(
+            node={"id": "n2", "status": "online", "gpus": 2},
+            assigned={}, implemented=True, free_gpus=1
+        )
+
+        req = Request(cpu=1, ram_mb=1024, disk_gb=10, gpu=True)
+
+        # Con ambos candidatos, debe elegir n2
+        result = schedule([c1, c2], req)
+        self.assertEqual(result.node["id"], "n2")
+
+        # Solo con n1 (sin GPUs), debe fallar
+        with self.assertRaises(NoNodeAvailable):
+            schedule([c1], req)
+
+    def test_scheduler_ignores_free_gpus_if_no_gpu_requested(self):
+        """Si no se pide GPU, free_gpus no importa."""
+        from scheduler import Candidate, Request, schedule
+
+        c1 = Candidate(
+            node={"id": "n1", "status": "online"},
+            assigned={}, implemented=True, free_gpus=0
+        )
+
+        req = Request(cpu=1, ram_mb=1024, disk_gb=10, gpu=False)
+        result = schedule([c1], req)
+        self.assertEqual(result.node["id"], "n1")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

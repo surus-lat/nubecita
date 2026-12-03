@@ -225,3 +225,85 @@ class DockerContainerDriver:
         if rc != 0:
             return {"status": "down", "error": err.strip()[:200]}
         return {"status": "up", "backend": "docker", "version": out.strip()}
+
+
+class IncusContainerDriver:
+    """Ejecuta contenedores OCI sobre Incus 7.0 LTS (Apache-2.0, sin CLA)."""
+
+    kind = "incus"
+
+    def __init__(self, incus_bin: Optional[str] = None, project: str = "default"):
+        self._bin = incus_bin or shutil.which("incus") or "incus"
+        self._project = project
+
+    def _base_cmd(self) -> list[str]:
+        return [self._bin, "--project", self._project]
+
+    async def deploy(self, job_id: str, client_id: str, image: str,
+                     cpu: int = 1, ram_mb: int = 256, replicas: int = 1,
+                     port: int = 8080, env: Optional[dict] = None) -> dict:
+        containers = []
+        img_ref = image if ":" in image else f"{image}:latest"
+        oci_img = img_ref if img_ref.startswith("docker:") else f"docker:{img_ref}"
+        for idx in range(max(1, int(replicas))):
+            cname = f"nb-{job_id}-{idx}"
+            cmd = self._base_cmd() + [
+                "launch", oci_img, cname,
+                "-c", f"limits.cpu={int(cpu)}",
+                "-c", f"limits.memory={int(ram_mb)}MiB",
+                "-c", f"user.nubecita.service={job_id}",
+                "-c", f"user.nubecita.client={client_id}",
+                "-c", f"user.nubecita.port={int(port)}",
+            ]
+            rc, _, err = await _run_cmd(cmd, timeout=120.0)
+            if rc != 0:
+                raise ContainerError(502, f"incus launch failed: {err.strip()[:200]}")
+            containers.append(cname)
+        return {"job_id": job_id, "backend": "incus", "containers": containers, "ports": []}
+
+    async def status(self, job_id: str) -> dict:
+        rc, out, err = await _run_cmd(self._base_cmd() + ["list", "--format", "json"], timeout=15.0)
+        if rc != 0:
+            raise ContainerError(502, f"incus list failed: {err.strip()[:200]}")
+        try:
+            items = json.loads(out or "[]")
+        except ValueError:
+            items = []
+        matched = [i for i in items if (i.get("config") or {}).get("user.nubecita.service") == job_id]
+        if not matched:
+            return {"status": "absent", "running": 0, "total": 0, "ports": []}
+        running = sum(1 for i in matched if str(i.get("status", "")).lower() == "running")
+        return {
+            "status": "running" if running > 0 else "stopped",
+            "running": running,
+            "total": len(matched),
+            "ports": [],
+        }
+
+    async def stop(self, job_id: str) -> None:
+        st = await self.status(job_id)
+        if st["total"] == 0:
+            return
+        rc, out, _ = await _run_cmd(self._base_cmd() + ["list", "--format", "json"], timeout=15.0)
+        for item in json.loads(out or "[]"):
+            if (item.get("config") or {}).get("user.nubecita.service") == job_id:
+                await _run_cmd(self._base_cmd() + ["delete", "--force", item["name"]], timeout=30.0)
+
+    async def logs(self, job_id: str, tail: int = 200) -> str:
+        rc, out, _ = await _run_cmd(self._base_cmd() + ["list", "--format", "json"], timeout=15.0)
+        parts = []
+        for item in json.loads(out or "[]"):
+            if (item.get("config") or {}).get("user.nubecita.service") == job_id:
+                _, lout, lerr = await _run_cmd(
+                    self._base_cmd() + ["console", "--show-log", item["name"]], timeout=15.0
+                )
+                parts.append(f"=== {item['name']} ===\n{(lout + lerr)[-4000:]}")
+        return "\n".join(parts)
+
+    async def health(self) -> dict:
+        if not shutil.which(self._bin):
+            return {"status": "down", "error": "incus CLI not installed"}
+        rc, out, err = await _run_cmd([self._bin, "version"], timeout=5.0)
+        if rc != 0:
+            return {"status": "down", "error": err.strip()[:200]}
+        return {"status": "up", "backend": "incus", "version": out.strip()}

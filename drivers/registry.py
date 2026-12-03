@@ -91,4 +91,8 @@ def _init_drivers():
     from .federated import FederatedDriver
     register_driver_class("federated", FederatedDriver)
 
+    # Issue #15: IncusDriver (Incus 7.0 LTS, Apache-2.0)
+    from .incus import IncusDriver
+    register_driver_class("incus", IncusDriver)
+
 _init_drivers()

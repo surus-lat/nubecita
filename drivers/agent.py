@@ -297,3 +297,8 @@ class AgentDriver:
         cmd_id = self._enqueue_command("exec", {"vmid": vmid, "cmd": cmd})
         result = await self._wait_ack(cmd_id)
         return result
+
+    async def export_vm(self, vmid: int, kind: str = "", dest_path: Optional[str] = None) -> dict:
+        """Solicita al agente exportar el disco qcow2 de la VM (tested exit capability)."""
+        cmd_id = self._enqueue_command("export_vm", {"vmid": vmid, "dest_path": dest_path or ""})
+        return await self._wait_ack(cmd_id, timeout=180)

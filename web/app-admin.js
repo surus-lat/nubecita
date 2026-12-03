@@ -27,8 +27,25 @@ function adminHtml(){
     </div>`;
   if(adminTab==="nodes")return `
     <div id="aNodes">
-      <div class="card"><h2>Nodos / backends</h2>
-        <div class="hint" style="margin:0 0 10px">Cada backend (Proxmox o Harvester) es una fila. «drain» desvía lo nuevo a los demás nodos sin tocar lo que ya corre. Los nodos harvester quedan inactivos hasta su prueba e2e (runbook).</div>
+      <div class="card">
+        <div style="display:flex;align-items:center;gap:10px">
+          <h2 style="margin:0;flex:1">Nodos / backends</h2>
+          <button onclick="toggleEnrollBox()">+ Enrolar máquina</button>
+        </div>
+        <div class="hint" style="margin:8px 0 10px">Unifica servidores Proxmox, equipos locales con agente (dedicados o compartidos) y nodos federados. «Drain» desvía nuevas cargas sin cortar lo que ya corre.</div>
+        <div id="enrollBox" class="card mt" style="display:none;margin-bottom:14px;background:var(--bg)">
+          <h3 style="margin:0 0 8px">Generar token de enrolamiento (un solo uso)</h3>
+          <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:end">
+            <div><label style="display:block;font-size:12px">Clase del equipo</label>
+              <select id="enClass"><option value="dedicated">Dedicado (servidor 24/7)</option><option value="shared">Compartido (workstation / PC)</option></select></div>
+            <div><label style="display:block;font-size:12px">Horario libre (opcional, compartida)</label>
+              <input id="enSched" placeholder="19:00-08:00" style="width:140px"></div>
+            <div><label style="display:block;font-size:12px">Nota / etiqueta</label>
+              <input id="enNote" placeholder="lab-gpu-01" style="width:160px"></div>
+            <button onclick="generateEnrollToken(this)">Generar comando</button>
+          </div>
+          <div id="enrollOut" class="mt"></div>
+        </div>
         <div id="nodeList" data-err="nodeList"></div>
       </div>
     </div>`;
@@ -41,6 +58,10 @@ function adminHtml(){
         </div>
         <div class="filt mt" id="tkFilt"></div>
         <div id="tkList" data-err="tkList"></div>
+      </div>
+      <div class="card mt">
+        <h2 style="margin:0 0 8px">Solicitudes institucionales («Sumar mi institución»)</h2>
+        <div id="leadList" data-err="leadList"></div>
       </div>
     </div>`;
   return `
@@ -112,13 +133,14 @@ async function renderOverview(){
       ${bar(n.memory_used||0,n.memory_total||1)}
       <div class="qrow"><span>Disco</span><span class="val">${Math.round((n.disk_used||0)/1048576)} / ${Math.round((n.disk_total||0)/1048576)} GB</span></div>
       ${bar(n.disk_used||0,n.disk_total||1)}`;
-  const m=sys.nomad||{};
+  const m=sys.containers||sys.nomad||{};
+  const cLabel=m.backend==="nomad"?"Nomad (contenedores)":"Docker (contenedores)";
   $("#ovCtrl").innerHTML=
-    `<div class="qrow"><span>Nomad (contenedores)</span>${m.status==="up"?pill("running"):pill(m.status||"stopped")}</div>
+    `<div class="qrow"><span>${cLabel}</span>${m.status==="up"?pill("running"):pill(m.status||"stopped")}</div>
      ${m.version?`<div class="hint">v${esc(m.version)}${m.leader?" · leader "+esc(m.leader):""}</div>`:
        (m.error?`<div class="msg err">${esc(m.error)}</div>`:"")}
-     <div class="qrow" style="margin-top:14px"><span>Backend cloudapi</span>${pill("running")}</div>
-     <div class="hint">Uvicorn en el CT 6003, systemd. Si la página carga, el backend está vivo.</div>`;
+     <div class="qrow" style="margin-top:14px"><span>Backend nubecita</span>${pill("running")}</div>
+     <div class="hint">Control plane FastAPI/Uvicorn activo.</div>`;
   const gws=Array.isArray(sys.ssh_gateways)?sys.ssh_gateways:[];
   $("#ovGw").innerHTML=gws.length
     ?`<div class="tblwrap"><table><tr><th>Unit</th><th>Estado</th></tr>${gws.map(g=>
@@ -521,10 +543,11 @@ async function renderNodes(){
   let rows;
   try{rows=await api("/admin/nodes",undefined,undefined,"admin");}catch(e){errT(e.message);return;}
   const fmt=(a,b)=>b==null?"—":`${a??0}/${b}`;
+  const kindLabel=k=>k==="pve"?"Proxmox":(k==="agent"?"Agente":(k==="federated"?"Federado":esc(k||"—")));
   host.innerHTML=`<div class="tblwrap"><table><tr><th>Nodo</th><th>Tipo</th><th>Estado</th><th>CPU</th><th>RAM</th><th>Disco</th><th>GPU</th><th>Visto</th><th></th></tr>
-    ${rows.map(n=>{const a=n.assigned||{};return `<tr>
-      <td class="mono">${esc(n.id)}</td>
-      <td>${n.kind==="pve"?"Proxmox":"Harvester"}</td>
+    ${rows.map(n=>{const a=n.assigned||{};const lbl=n.labels||{};const isShared=lbl.class==="shared";return `<tr>
+      <td class="mono">${esc(n.id)}${isShared?` <span style="font-size:10px;background:rgba(226,167,58,.18);color:var(--warm);padding:1px 6px;border-radius:8px">Compartida</span>`:""}${n.tunnel_connected?` <span style="font-size:10px;background:rgba(42,163,154,.16);color:var(--acc);padding:1px 6px;border-radius:8px">Túnel WSS</span>`:""}${n.owner_active?` <span style="font-size:10px;background:rgba(214,63,134,.15);color:#d63f86;padding:1px 6px;border-radius:8px" title="${esc(n.owner_reason||"dueño usando el equipo")}">Dueño activo</span>`:""}</td>
+      <td>${kindLabel(n.kind)}</td>
       <td>${pill(n.status)}</td>
       <td style="font-size:12px">${fmt(a.cpu,n.capacity_cpu)}</td>
       <td style="font-size:12px">${fmt(Math.round((a.ram_mb||0)/1024),n.capacity_ram_mb?Math.round(n.capacity_ram_mb/1024):null)} G</td>
@@ -555,9 +578,55 @@ async function setNodeStatus(id,st,btn){
   setTimeout(renderNodes,400);
 }
 
+function toggleEnrollBox(){
+  const el=$("#enrollBox");
+  if(el)el.style.display=el.style.display==="none"?"block":"none";
+}
+async function generateEnrollToken(btn){
+  if(btn)busy(btn);
+  const out=$("#enrollOut");
+  const cls=($("#enClass")?.value)||"dedicated";
+  const sched=($("#enSched")?.value||"").trim();
+  const note=($("#enNote")?.value||"").trim();
+  try{
+    const r=await api("/admin/agent-tokens","POST",{ttl_seconds:86400},"admin");
+    const srv=location.origin;
+    const schedFlag=sched?` --schedule "${sched}"`:"";
+    const shCmd=`curl -fsSL ${srv}/install/agent.sh | bash -s -- --server ${srv} --token ${r.token} --class ${cls}${schedFlag}`;
+    const psCmd=`irm ${srv}/install/agent.ps1 -OutFile install-agent.ps1; .\install-agent.ps1 -Server ${srv} -Token ${r.token} -NodeClass ${cls}`;
+    if(out)out.innerHTML=`
+      <div class="msg ok" style="margin-bottom:8px">Token de un solo uso válido por 24h: <code>${esc(r.token)}</code></div>
+      <div class="hint">Linux / macOS (instalador completo):</div>
+      <pre class="mono" style="padding:10px;border-radius:8px;background:#111;color:#eee;overflow-x:auto;font-size:12px">${esc(shCmd)}</pre>
+      <div class="hint mt">Windows PowerShell:</div>
+      <pre class="mono" style="padding:10px;border-radius:8px;background:#111;color:#eee;overflow-x:auto;font-size:12px">${esc(psCmd)}</pre>`;
+  }catch(e){errT(e.message);}
+  if(btn)unbusy(btn);
+}
+async function renderLeads(){
+  const host=$("#leadList"); if(!host)return;
+  let rows=[];
+  try{rows=await api("/admin/leads",undefined,undefined,"admin");}catch(e){host.innerHTML=`<div class="empty">${esc(e.message)}</div>`;return;}
+  if(!rows.length){host.innerHTML=`<div class="empty">Sin solicitudes todavía.</div>`;return;}
+  host.innerHTML=`<div class="tblwrap"><table><tr><th>Institución</th><th>Correo</th><th>Estado</th><th>Fecha</th></tr>
+    ${rows.map(l=>`<tr>
+      <td><b>${esc(l.institution)}</b></td>
+      <td class="mono" style="font-size:12px">${esc(l.email)}</td>
+      <td><select onchange="setLeadStatus(${l.id},this.value)">
+        ${["new","contacted","onboarded","archived"].map(s=>`<option value="${s}"${l.status===s?" selected":""}>${s}</option>`).join("")}
+      </select></td>
+      <td class="muted" style="font-size:12px">${esc(l.created_at||"")}</td>
+    </tr>`).join("")}
+  </table></div>`;
+}
+async function setLeadStatus(id,st){
+  try{await api("/admin/leads/"+id,"PATCH",{status:st},"admin");okT(`Solicitud #${id} → ${st}`);}
+  catch(e){errT(e.message);}
+}
 async function renderTickets(){
   const d=await api("/admin/tickets","GET",null,"admin");
   adminTkCache=d.tickets; drawTkFilt(); drawTkList(d.tickets);
+  renderLeads();
 }
 async function openAdminTicket(tid){
   let t;try{t=await api("/admin/tickets/"+tid,"GET",null,"admin");}catch(e){errT(e.message);return;}

@@ -82,6 +82,7 @@ export type CreateServiceBody = {
   cpu: number;
   ram_mb: number;
   replicas: number;
+  port?: number;
 };
 
 export type CreateServiceResponse = {

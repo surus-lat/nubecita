@@ -1,0 +1,19 @@
+services:
+  nubecita:
+    build: .
+    container_name: nubecita-server
+    restart: unless-stopped
+    ports:
+      - "${NUBECITA_PORT:-8000}:8000"
+    environment:
+      CLOUDAPI_DB: /data/nubecita.db
+      CONTAINER_BACKEND: docker
+      ADMIN_SECRET: "${ADMIN_SECRET:-change-me-admin-secret}"
+      CLOUD_DOMAIN: "${CLOUD_DOMAIN:-localhost:8000}"
+      SSH_DOMAIN: "${SSH_DOMAIN:-localhost}"
+    volumes:
+      - nubecita_data:/data
+      - /var/run/docker.sock:/var/run/docker.sock
+
+volumes:
+  nubecita_data:

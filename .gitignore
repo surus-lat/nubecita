@@ -24,5 +24,6 @@ web/*.bak*
 stok.json
 web/react-island.js
 
-# Lean build artifacts
+# Build artifacts
 formal/lean/.lake/
+dist/

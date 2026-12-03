@@ -44,6 +44,8 @@ import lifecycle  # máquina de estados del ciclo de vida (lifecycle.py)
 import drivers    # abstracción de backends (W2)
 import jobqueue   # cola durable de provisioning (W3)
 import federation # federación P2P entre nubecitas (W7)
+import tunnel     # túnel SSH/TCP saliente sobre WebSocket para agentes (F2)
+import containers # drivers de contenedores sin dependencia obligatoria de Nomad
 
 # ─── Config ────────────────────────────────────────────────────────────
 DB = os.environ.get("CLOUDAPI_DB", "/opt/cloudapi/cloud.db")
@@ -53,6 +55,12 @@ PVE_USER = "root@pam"
 PVE_TOKEN = "cloud-api"
 PVE_TOKEN_VAL = os.environ.get("PVE_TOKEN_VAL", "")
 NOMAD_HOST = os.environ.get("NOMAD_HOST", "http://nomad.example:4646")
+CONTAINER_BACKEND = os.environ.get(
+    "CONTAINER_BACKEND",
+    "nomad" if os.environ.get("NOMAD_HOST") else "docker",
+).lower()
+tunnel_manager = tunnel.TunnelManager()
+docker_driver = containers.DockerContainerDriver()
 # worker de inyección SSH en el host (pct push, solo vía token)
 INJECT_HOST = os.environ.get("INJECT_HOST", "http://inject.example:8090")
 INJECT_TOKEN = os.environ.get("INJECT_TOKEN", "")
@@ -938,6 +946,8 @@ def _migrate_nodes():
     # W4.3 B1: pve_node - nombre del nodo en PVE (default 'proxmox')
     if "pve_node" not in ncols:
         conn.execute("ALTER TABLE nodes ADD COLUMN pve_node TEXT NOT NULL DEFAULT 'proxmox'")
+    if "capabilities_json" not in ncols:
+        conn.execute("ALTER TABLE nodes ADD COLUMN capabilities_json TEXT NOT NULL DEFAULT '{}'")
     conn.execute("INSERT OR IGNORE INTO nodes (id, kind, endpoint) VALUES ('pve-1','pve',?)",
                  (PVE_HOST,))
     conn.commit()
@@ -1847,7 +1857,7 @@ def cf_del_ssh_host(host_id: str) -> None:
         raise HTTPException(502, f"CF del: {res.get('errors')}")
 
 @app.get("/internal/gw-user/{host_id}")
-def gw_user(host_id: str, request: Request):
+async def gw_user(host_id: str, request: Request):
     """Para el gateway SSH unico: host_id -> (vmid, ip, claves publicas del cliente).
     Llamado localmente por sshkeycmd/sshgw-dispatch (solo desde 127.0.0.1).
     FIX red team 29/11: el endpoint estaba expuesto al publico via tunnel y
@@ -1865,7 +1875,7 @@ def gw_user(host_id: str, request: Request):
             raise HTTPException(404, "no vm")
         k = c.execute("SELECT ssh_key FROM users WHERE username=?", (r["client_id"],)).fetchone()
     vmid_i = int(r["ref_id"])
-    tgt = _ssh_target_for_vm(vmid_i) or {"host": vmIp_of(vmid_i), "port": 22}
+    tgt = await _ssh_target_for_vm_async(vmid_i) or {"host": vmIp_of(vmid_i), "port": 22}
     # W5.2: 'ip' se mantiene (compat con gwssh viejo); host/port es el destino real
     # (para nodos agent sale del heartbeat del agente).
     return {"vmid": vmid_i, "ip": tgt["host"], "host": tgt["host"], "port": int(tgt["port"]),
@@ -2781,7 +2791,7 @@ async def admin_force_delete_resource(kind: str, ref_id: str):
             # garantia de borrado: detecta kind real, detiene, destruye y
             # VERIFICA que desaparecio de PVE (sube 502 si no) — nunca tragar
             # el error y marcar deleted sobre una VM viva (bug 24/10).
-            await _pve_ensure_gone(api, int(ref_id))
+            await _pve_ensure_gone(api, int(ref_id), node_id=_row_node_id(r))
             if gmap:
                 # W4.2: usar el node_id del recurso
                 await _release_gpu(gmap, node_id=_row_node_id(r))
@@ -2793,7 +2803,13 @@ async def admin_force_delete_resource(kind: str, ref_id: str):
             except Exception:
                 pass
         else:
-            await _nomad_ensure_gone(ref_id)
+            if CONTAINER_BACKEND == "docker":
+                try:
+                    await docker_driver.delete_service(ref_id)
+                except containers.ContainerError as e:
+                    raise HTTPException(e.status_code, e.detail)
+            else:
+                await _nomad_ensure_gone(ref_id)
     except HTTPException:
         raise
     with db() as c:
@@ -2808,8 +2824,26 @@ def _nodes_admin_view() -> list:
     out = []
     with db() as c:
         rows = [dict(r) for r in c.execute("SELECT * FROM nodes ORDER BY id")]
+        inv_rows = {
+            r["node_id"]: dict(r)
+            for r in c.execute(
+                "SELECT node_id, owner_active, owner_reason, last_seen FROM agent_inventory"
+            )
+        }
     for n in rows:
         n["assigned"] = _node_assigned(n["id"])
+        try:
+            n["labels"] = json.loads(n.get("labels_json") or "{}")
+        except Exception:
+            n["labels"] = {}
+        try:
+            n["capabilities"] = json.loads(n.get("capabilities_json") or "{}")
+        except Exception:
+            n["capabilities"] = {}
+        inv = inv_rows.get(n["id"], {})
+        n["owner_active"] = bool(inv.get("owner_active", 0))
+        n["owner_reason"] = inv.get("owner_reason", "")
+        n["tunnel_connected"] = tunnel_manager.has_node(n["id"])
         out.append(n)
     return out
 
@@ -3057,12 +3091,40 @@ def admin_system():
             out["pve_node"] = {"error": "driver no soporta system_info"}
     except Exception as e:
         out["pve_node"] = {"error": str(e)[:200]}
-    try:
-        with urllib.request.urlopen(NOMAD_HOST + "/v1/agent/self", timeout=10) as r:
-            a = json.loads(r.read().decode())
-        out["nomad"] = {"status": "up", "leader": a.get("Leader"), "version": a.get("Version")}
-    except Exception as e:
-        out["nomad"] = {"status": "down", "error": str(e)[:200]}
+    if CONTAINER_BACKEND == "docker":
+        try:
+            import asyncio as _aio
+            try:
+                _loop = _aio.get_running_loop()
+            except RuntimeError:
+                _loop = None
+            if _loop and _loop.is_running():
+                # Running inside sync FastAPI threadpool: call docker CLI directly
+                r = subprocess.run(["docker", "version", "--format", "{{.Server.Version}}"],
+                                   capture_output=True, text=True, timeout=5)
+                if r.returncode == 0:
+                    d_info = {"status": "up", "backend": "docker", "version": r.stdout.strip()}
+                else:
+                    d_info = {"status": "down", "backend": "docker", "error": r.stderr.strip()[:200]}
+            else:
+                d_info = _aio.run(docker_driver.health())
+            out["containers"] = d_info
+            out["nomad"] = d_info
+        except Exception as e:
+            err_info = {"status": "down", "backend": "docker", "error": str(e)[:200]}
+            out["containers"] = err_info
+            out["nomad"] = err_info
+    else:
+        try:
+            with urllib.request.urlopen(NOMAD_HOST + "/v1/agent/self", timeout=10) as r:
+                a = json.loads(r.read().decode())
+            n_info = {"status": "up", "backend": "nomad", "leader": a.get("Leader"), "version": a.get("Version")}
+            out["nomad"] = n_info
+            out["containers"] = n_info
+        except Exception as e:
+            err_info = {"status": "down", "backend": "nomad", "error": str(e)[:200]}
+            out["nomad"] = err_info
+            out["containers"] = err_info
     try:
         r = subprocess.run(["systemctl", "list-units", "--type=service", "--no-legend", "--no-pager"],
                            capture_output=True, text=True, timeout=15)
@@ -3127,7 +3189,39 @@ class AgentEnrollBody(BaseModel):
     disk_gb: int = 10
     gpus: list = []
     runtime: str = "fake"  # kvm | hyperv | lima | fake
+    node_class: str = "dedicated"  # dedicated | shared
+    capabilities: dict = {}
     agent_version: str = "1.0"
+
+
+INSTALL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "install")
+INSTALL_FILES = {
+    "agent.sh": ("install-agent.sh", "text/x-shellscript"),
+    "agent.ps1": ("install-agent.ps1", "text/plain; charset=utf-8"),
+    "server.sh": ("install-server.sh", "text/x-shellscript"),
+}
+
+
+@app.get("/install/{name}", include_in_schema=False)
+def download_installer(name: str):
+    from fastapi.responses import FileResponse
+    spec = INSTALL_FILES.get(name)
+    if not spec:
+        raise HTTPException(404, "instalador no encontrado")
+    p = os.path.join(INSTALL_DIR, spec[0])
+    if not os.path.exists(p):
+        raise HTTPException(404, "instalador no disponible")
+    return FileResponse(p, media_type=spec[1], filename=spec[0])
+
+
+@app.get("/agent/nubecita_agent.py", include_in_schema=False)
+def download_agent_script():
+    """Entrega el agente Python autoconfigurable (un solo archivo stdlib)."""
+    from fastapi.responses import FileResponse
+    p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "agent", "nubecita_agent.py")
+    if not os.path.exists(p):
+        raise HTTPException(404, "agente no disponible")
+    return FileResponse(p, media_type="text/x-python", filename="nubecita_agent.py")
 
 
 @app.post("/agent/enroll")
@@ -3135,10 +3229,13 @@ def agent_enroll(body: AgentEnrollBody):
     """Enrola un agente con un token de un solo uso.
 
     - CAS: solo un enroll concurrente con el mismo token tiene éxito.
-    - Crea un nodo kind='agent' con labels class=dedicated, origin=local.
+    - Crea un nodo kind='agent' con labels class=dedicated|shared, origin=local.
     - Devuelve node_id y una credencial larga (en DB solo el hash).
     - El token NUNCA aparece en logs ni en respuestas.
     """
+    if body.node_class not in ("dedicated", "shared"):
+        raise HTTPException(422, "node_class debe ser 'dedicated' o 'shared'")
+
     token_hash = _hash(body.token)
 
     with db() as c:
@@ -3160,17 +3257,22 @@ def agent_enroll(body: AgentEnrollBody):
     credential = secrets.token_urlsafe(48)
     credential_hash = _hash(credential)
 
-    # Labels para el scheduler: dedicated + local
-    labels = {"class": "dedicated", "origin": "local"}
+    # Labels para el scheduler: dedicated|shared + local
+    labels = {"class": body.node_class, "origin": "local"}
+    caps = dict(body.capabilities or {})
+    caps.setdefault("os", body.os)
+    caps.setdefault("arch", body.arch)
+    caps.setdefault("runtime", body.runtime)
+    caps.setdefault("agent_version", body.agent_version)
 
     with db() as c:
         # Crear el nodo
         c.execute(
             """INSERT INTO nodes (id, kind, endpoint, capacity_cpu, capacity_ram_mb,
-                                  capacity_disk_gb, gpus, status, labels_json, health)
-               VALUES (?, 'agent', '', ?, ?, ?, ?, 'online', ?, 'enrolled')""",
+                                  capacity_disk_gb, gpus, status, labels_json, capabilities_json, health)
+               VALUES (?, 'agent', '', ?, ?, ?, ?, 'online', ?, ?, 'enrolled')""",
             (node_id, body.cpu, body.ram_mb, body.disk_gb, len(body.gpus),
-             json.dumps(labels))
+             json.dumps(labels), json.dumps(caps))
         )
 
         # Guardar la credencial (solo el hash)
@@ -3216,6 +3318,26 @@ def _agent_auth(authorization: str = Header(default="")) -> dict:
         raise HTTPException(401, "invalid agent credential")
 
     return {"node_id": row["node_id"]}
+
+
+@app.websocket("/agent/tunnel")
+async def agent_tunnel_ws(websocket: WebSocket):
+    """Túnel SSH/TCP saliente desde el agente detrás de NAT (sin puertos abiertos)."""
+    auth = websocket.headers.get("authorization") or ""
+    if not auth and websocket.query_params.get("token"):
+        auth = f"Bearer {websocket.query_params.get('token')}"
+    try:
+        agent = _agent_auth(auth)
+    except HTTPException:
+        await websocket.close(code=4401)
+        return
+    await websocket.accept()
+    node_id = agent["node_id"]
+    sess = tunnel_manager.register(node_id, websocket)
+    try:
+        await sess.serve()
+    finally:
+        tunnel_manager.unregister(node_id, sess)
 
 
 def _valid_ssh_reach_entry(e) -> dict | None:
@@ -4579,7 +4701,8 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
     ssh_url = None
     ok = False
     try:
-        if is_gpu:
+        drv = _driver_for_node(node["id"])
+        if is_gpu and getattr(drv, "kind", "pve") == "pve":
             try:
                 await _sshgw_local_setup(vmid, host_id)
             except Exception:
@@ -4591,8 +4714,7 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
             except HTTPException:
                 pass
         else:
-            # W5.1: dispatch por capacidad del driver
-            drv = _driver_for_node(node["id"])
+            # W5.1: dispatch por capacidad del driver (incluye VMs con GPU en nodos agent)
 
             if getattr(drv, "kind", "") == "federated":
                 # W7.1: provisioning en nodo federado — crea delegación al par
@@ -4705,6 +4827,9 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
                     "ssh_keys": keys,
                     "image": body.image,
                     "ip": ip,
+                    "gpu": is_gpu,
+                    "gpu_model": body.gpu_model or "",
+                    "mapping_id": mapping_id,
                 }
                 try:
                     result = await drv.create_vm(spec)
@@ -4827,10 +4952,10 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
             # quedaba 'deleted' con la VM viva en PVE (huérfano invisible).
             gone_ok = True
             try:
-                await _pve_ensure_gone("qemu" if is_gpu else "lxc", vmid)
+                await _pve_ensure_gone("qemu" if is_gpu else "lxc", vmid, node_id=node["id"])
             except Exception as e:
                 gone_ok = False
-                log.error(f"cleanup deleting vm {vmid} en PVE falló: {getattr(e, 'detail', e)}")
+                log.error(f"cleanup deleting vm {vmid} en backend falló: {getattr(e, 'detail', e)}")
             if gone_ok:
                 lifecycle.transition(c, client_id=client_id, kind="vm", ref_id=str(vmid),
                                      event="delete_complete", expected="deleting", rowid=rid,
@@ -4855,10 +4980,10 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
             # fila viva = huerfano).
             gone_ok = True
             try:
-                await _pve_ensure_gone("qemu" if is_gpu else "lxc", vmid)
+                await _pve_ensure_gone("qemu" if is_gpu else "lxc", vmid, node_id=node["id"])
             except Exception as e:
                 gone_ok = False
-                log.error(f"cleanup deleted-while-provisioning vm {vmid} en PVE fallo: {getattr(e, 'detail', e)}")
+                log.error(f"cleanup deleted-while-provisioning vm {vmid} fallo: {getattr(e, 'detail', e)}")
             if is_gpu and mapping_id:
                 try:
                     # W4.2: usar el node_id del recurso
@@ -4906,10 +5031,32 @@ def list_vms(client: dict = Depends(current_client)):
     # Ocultar terminales (deleted, failed) y deleting
     hidden = ','.join(f"'{s}'" for s in sorted(lifecycle.TERMINAL | {'deleting'}))
     with db() as c:
-        rows = c.execute(f"SELECT * FROM resources WHERE client_id=? AND kind='vm' AND status NOT IN ({hidden})", (client["id"],)).fetchall()
+        rows = c.execute(
+            f"""SELECT r.*, n.kind AS node_kind, n.labels_json AS node_labels_json
+                FROM resources r
+                LEFT JOIN nodes n ON n.id = r.node_id
+                WHERE r.client_id=? AND r.kind='vm' AND r.status NOT IN ({hidden})""",
+            (client["id"],)
+        ).fetchall()
     out = []
     for r in rows:
-        out.append(dict(r))
+        d = dict(r)
+        nkind = d.pop("node_kind", "pve") or "pve"
+        raw_labels = d.pop("node_labels_json", "{}") or "{}"
+        try:
+            labels = json.loads(raw_labels)
+        except Exception:
+            labels = {}
+        d["federated"] = (nkind == "federated")
+        d["node_class"] = labels.get("class", "dedicated")
+        d["interruptible"] = bool(d.get("interruptible", 0))
+        if nkind == "federated":
+            d["ssh_via"] = "federated"
+        elif nkind == "agent":
+            d["ssh_via"] = "tunnel" if tunnel_manager.has_node(d.get("node_id", "")) else "direct"
+        else:
+            d["ssh_via"] = "pve"
+        out.append(d)
     return out
 
 @app.post("/vm/{vmid}/start")
@@ -5042,52 +5189,83 @@ async def create_service(body: ServiceCreate, client: dict = Depends(current_cli
     except sqlite3.IntegrityError:
         raise HTTPException(409, f"ya existe un servicio con el nombre '{body.name}'")
 
-    # Nomad API: POST /v1/jobs con JSON body
-    job_spec = {
-        "Job": {
-            "Datacenters": ["dc1"],
-            "ID": name,
-            "Type": "service",
-            "TaskGroups": [{
-                "Name": name,
-                "Count": body.replicas,
-                "Networks": [{
-                    "DynamicPorts": [{"Label": "http", "To": 80}]
-                }],
-                "Tasks": [{
-                    "Name": "app",
-                    "Driver": "docker",
-                    "Config": {
-                        "image": body.image,
-                        "ports": ["http"],
-                        "labels": {"client": client["id"]}
-                    },
-                    "Resources": {"CPU": body.cpu * 100, "Memory": body.ram_mb}
+    ports: list[int] = []
+    if CONTAINER_BACKEND == "docker":
+        try:
+            res = await docker_driver.create_service(
+                job_id=name,
+                image=body.image,
+                cpu=body.cpu,
+                ram_mb=body.ram_mb,
+                replicas=body.replicas,
+                port=body.port,
+                client_id=client["id"],
+            )
+            ports = res.get("ports", [])
+        except Exception as e:
+            detail = getattr(e, "detail", str(e))
+            with db() as c:
+                lifecycle.container_set(c, client_id=client["id"], ref_id=name, status="deleted")
+                c.execute("UPDATE resources SET status_reason=? WHERE client_id=? AND ref_id=? AND kind='container'",
+                          (f"docker_submit_failed: {detail}", client["id"], name))
+            raise HTTPException(502, f"Docker submit falló: {detail}")
+    else:
+        # Nomad API: POST /v1/jobs con JSON body
+        job_spec = {
+            "Job": {
+                "Datacenters": ["dc1"],
+                "ID": name,
+                "Type": "service",
+                "TaskGroups": [{
+                    "Name": name,
+                    "Count": body.replicas,
+                    "Networks": [{
+                        "DynamicPorts": [{"Label": "http", "To": body.port or 80}]
+                    }],
+                    "Tasks": [{
+                        "Name": "app",
+                        "Driver": "docker",
+                        "Config": {
+                            "image": body.image,
+                            "ports": ["http"],
+                            "labels": {"client": client["id"]}
+                        },
+                        "Resources": {"CPU": body.cpu * 100, "Memory": body.ram_mb}
+                    }]
                 }]
-            }]
+            }
         }
-    }
-    try:
-        async with httpx.AsyncClient(verify=False, timeout=60) as c:
-            r = await c.post(f"{NOMAD_HOST}/v1/jobs",
-                             headers=nomad_headers(),
-                             json=job_spec)
-        if r.status_code >= 400:
-            raise HTTPException(502, f"Nomad error {r.status_code}: {r.text[:200]}")
-    except Exception as e:
-        # A-21: Si Nomad falla, marcar como deleted con motivo
-        with db() as c:
-            lifecycle.container_set(c, client_id=client["id"], ref_id=name, status="deleted")
-            c.execute("UPDATE resources SET status_reason=? WHERE client_id=? AND ref_id=? AND kind='container'",
-                      (f"nomad_submit_failed: {e}", client["id"], name))
-        raise HTTPException(502, f"Nomad submit falló: {e}")
-    return {"job_id": name, "name": name, "cpu": total_cpu, "ram_mb": total_ram, "replicas": body.replicas}
+        try:
+            async with httpx.AsyncClient(verify=False, timeout=60) as c:
+                r = await c.post(f"{NOMAD_HOST}/v1/jobs",
+                                 headers=nomad_headers(),
+                                 json=job_spec)
+            if r.status_code >= 400:
+                raise HTTPException(502, f"Nomad error {r.status_code}: {r.text[:200]}")
+        except Exception as e:
+            # A-21: Si Nomad falla, marcar como deleted con motivo
+            with db() as c:
+                lifecycle.container_set(c, client_id=client["id"], ref_id=name, status="deleted")
+                c.execute("UPDATE resources SET status_reason=? WHERE client_id=? AND ref_id=? AND kind='container'",
+                          (f"nomad_submit_failed: {e}", client["id"], name))
+            raise HTTPException(502, f"Nomad submit falló: {e}")
+    return {"job_id": name, "name": name, "cpu": total_cpu, "ram_mb": total_ram,
+            "replicas": body.replicas, "ports": ports, "backend": CONTAINER_BACKEND}
 
 @app.get("/service")
-def list_services(client: dict = Depends(current_client)):
+async def list_services(client: dict = Depends(current_client)):
     with db() as c:
         rows = c.execute("SELECT * FROM resources WHERE client_id=? AND kind='container' AND status!='deleted'", (client["id"],)).fetchall()
-    return [dict(r) for r in rows]
+    out = []
+    for r in rows:
+        d = dict(r)
+        if CONTAINER_BACKEND == "docker":
+            try:
+                d["ports"] = await docker_driver.service_ports(d["ref_id"])
+            except Exception:
+                d["ports"] = []
+        out.append(d)
+    return out
 
 @app.delete("/service/{job_id}")
 async def delete_service(job_id: str, client: dict = Depends(current_client)):
@@ -5096,13 +5274,19 @@ async def delete_service(job_id: str, client: dict = Depends(current_client)):
                       (client["id"], job_id)).fetchone()
     if not r:
         raise HTTPException(404, "service no pertenece a este cliente")
-    try:
-        # Detener y purgar el job de Nomad + VERIFICAR que desaparecio
-        # (si no, se propaga y NO se marca deleted en el ledger).
-        await _nomad_ensure_gone(job_id)
-    except HTTPException as e:
-        if e.status_code == 502:
-            raise HTTPException(502, f"no se pudo purgar el job {job_id} de Nomad")
+    if CONTAINER_BACKEND == "docker":
+        try:
+            await docker_driver.delete_service(job_id)
+        except containers.ContainerError as e:
+            raise HTTPException(e.status_code, e.detail)
+    else:
+        try:
+            # Detener y purgar el job de Nomad + VERIFICAR que desaparecio
+            # (si no, se propaga y NO se marca deleted en el ledger).
+            await _nomad_ensure_gone(job_id)
+        except HTTPException as e:
+            if e.status_code == 502:
+                raise HTTPException(502, f"no se pudo purgar el job {job_id} de Nomad")
     with db() as c:
         lifecycle.container_set(c, client_id=client["id"], ref_id=job_id, status="deleted")
     return {"job_id": job_id, "status": "deleted"}
@@ -5145,8 +5329,14 @@ async def _nomad_set_count(job_id: str, count: int) -> dict:
 
 @app.get("/service/job/logs")
 async def service_job_logs(job_id: str, client: dict = Depends(current_client)):
-    """Últimos ~50KB de stdout por alloc del job, concatenados con prefijo del alloc."""
+    """Últimos ~50KB de stdout por alloc/contenedor del job."""
     await _svc_row(client["id"], job_id)
+    if CONTAINER_BACKEND == "docker":
+        try:
+            logs_txt = await docker_driver.logs(job_id)
+        except containers.ContainerError as e:
+            raise HTTPException(e.status_code, e.detail)
+        return {"job_id": job_id, "logs": logs_txt[-50000:]}
     try:
         allocs = await nomad_get(f"/job/{job_id}/allocations")
     except HTTPException:
@@ -5174,9 +5364,17 @@ async def service_job_logs(job_id: str, client: dict = Depends(current_client)):
 
 @app.post("/service/job/stop")
 async def service_job_stop(job_id: str, client: dict = Depends(current_client)):
-    """Detiene el job en Nomad (NO purga: el job queda re-levantable con /start)
-    y actualiza el ledger a 'stopped'."""
+    """Detiene el servicio (sin borrarlo) y actualiza el ledger a 'stopped'."""
     row = await _svc_row(client["id"], job_id)
+    if CONTAINER_BACKEND == "docker":
+        try:
+            await docker_driver.stop_service(job_id)
+        except containers.ContainerError as e:
+            if e.status_code != 404:
+                raise HTTPException(e.status_code, e.detail)
+        with db() as c:
+            lifecycle.container_set(c, client_id=client["id"], ref_id=job_id, status="stopped")
+        return {"job_id": job_id, "status": "stopped"}
     cur = await _nomad_job_status(job_id)
     if cur is None:
         # el job ya no existe en Nomad: solo el ledger
@@ -5200,9 +5398,16 @@ async def service_job_stop(job_id: str, client: dict = Depends(current_client)):
 
 @app.post("/service/job/start")
 async def service_job_start(job_id: str, client: dict = Depends(current_client)):
-    """Re-leva un job detenido (Nomad conserva el job si se detuvo sin purgar).
-    Si el job ya fue purgado/borrado en Nomad, devuelve 400 pidiendo recrearlo."""
+    """Re-levanta un servicio detenido."""
     row = await _svc_row(client["id"], job_id)
+    if CONTAINER_BACKEND == "docker":
+        try:
+            await docker_driver.start_service(job_id)
+        except containers.ContainerError as e:
+            raise HTTPException(400 if e.status_code == 404 else e.status_code, e.detail)
+        with db() as c:
+            lifecycle.container_set(c, client_id=client["id"], ref_id=job_id, status="running")
+        return {"job_id": job_id, "status": "running"}
     cur = await _nomad_job_status(job_id)
     if cur is None:
         raise HTTPException(400, "el job ya no existe en Nomad: recreá el servicio desde la UI")
@@ -5231,11 +5436,28 @@ class ServiceScale(BaseModel):
 
 @app.post("/service/job/scale")
 async def service_job_scale(job_id: str, body: ServiceScale, client: dict = Depends(current_client)):
-    """Cambia la cantidad de replicas del job en Nomad (PUT /v1/job/<id>)
-    y actualiza el ledger (cpu/ram totales)."""
+    """Cambia la cantidad de réplicas del servicio y actualiza el ledger."""
     if body.replicas < 1 or body.replicas > 100:
         raise HTTPException(400, "replicas debe ser entre 1 y 100")
     row = await _svc_row(client["id"], job_id)
+    if CONTAINER_BACKEND == "docker":
+        try:
+            existing = await docker_driver._ps_service(job_id)
+        except containers.ContainerError as e:
+            raise HTTPException(e.status_code, e.detail)
+        cur_count = max(len(existing), 1)
+        per_cpu = int(row["cpu"] or 0) // cur_count or 1
+        per_ram = int(row["ram_mb"] or 0) // cur_count or 0
+        if body.replicas > cur_count:
+            _check_container_quota(client, per_cpu * body.replicas, per_ram * body.replicas)
+        try:
+            await docker_driver.scale_service(job_id, body.replicas)
+        except containers.ContainerError as e:
+            raise HTTPException(400 if e.status_code == 404 else e.status_code, e.detail)
+        with db() as c:
+            lifecycle.container_set(c, client_id=client["id"], ref_id=job_id, status=row["status"],
+                                    cpu=per_cpu * body.replicas, ram_mb=per_ram * body.replicas)
+        return {"job_id": job_id, "replicas": body.replicas, "status": row["status"]}
     cur = await _nomad_job_status(job_id)
     if cur is None:
         raise HTTPException(400, "el job ya no existe en Nomad: recreá el servicio desde la UI")
@@ -5509,6 +5731,18 @@ async def refresh_vm_ssh_keys(vmid: int, client: dict = Depends(current_client))
     ensure_ssh_user(vmid)
     # W2.5: usar driver del nodo del recurso
     drv = _driver_for_resource(r)
+    if getattr(drv, "kind", "") == "agent":
+        keys = [l for l in (r2["ssh_key"] or "").splitlines() if l.strip()]
+        jump_pub = f"/opt/sshgw/vm{vmid}.key.pub"
+        if os.path.exists(jump_pub):
+            jp = open(jump_pub).read().strip()
+            if jp and jp not in keys:
+                keys.append(jp)
+        try:
+            await drv.inject_ssh(vmid, "\n".join(keys))
+        except drivers.DriverError as e:
+            raise HTTPException(e.status_code, e.detail)
+        return {"vmid": vmid, "ok": True}
     if is_qemu:
         # QEMU: la clave va al cloud-init drive vía config (requiere VM stop)
         try:
@@ -5588,7 +5822,9 @@ async def ws_ssh(websocket: WebSocket, vmid: int):
         await websocket.close(code=4404); return
     if not priv or not priv["ssh_private_key"]:
         await websocket.close(code=4402); return
-    ip = vmIp_of(vmid)
+    tgt = await _ssh_target_for_vm_async(vmid)
+    host = (tgt or {}).get("host") or vmIp_of(vmid)
+    port = int((tgt or {}).get("port") or 22)
     keyfile = f"/tmp/.sshkey_{row['id']}_{vmid}"
     with open(keyfile, "w") as f:
         f.write(priv["ssh_private_key"].rstrip() + "\n")
@@ -5597,10 +5833,10 @@ async def ws_ssh(websocket: WebSocket, vmid: int):
         proc = await asyncio.create_subprocess_exec(
             "ssh", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
             "-o", "LogLevel=ERROR", "-o", "RequestTTY=force", "-tt",
-            "-i", keyfile, f"root@{ip}",
+            "-p", str(port), "-i", keyfile, f"root@{host}",
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE)
-        await websocket.send_text(f"\r\n→ ssh root@{ip} (VM {vmid})")
+        await websocket.send_text(f"\r\n→ ssh root@{host}:{port} (VM {vmid})")
         async def t2w():
             try:
                 while True:
@@ -5690,16 +5926,19 @@ def _ssh_target_for_vm(vmid: int) -> dict | None:
         # W5.3: revalidar con _valid_ssh_reach_entry
         return _valid_ssh_reach_entry(ssh_reach)
     elif node_kind == "agent":
-        # Leer ssh_reach del heartbeat del agente
+        # F2 NAT traversal: si el agente tiene túnel WSS activo, enrutar por loopback del servidor
+        if tunnel_manager.has_node(node_id):
+            remote_port = sshgw_port(vmid)
+            local_port = tunnel_manager.ensure_forward_sync(node_id, remote_port)
+            if local_port:
+                return {"host": "127.0.0.1", "port": local_port}
+        # Fallback directo: leer ssh_reach del heartbeat del agente
         with db() as c:
             inv = c.execute("SELECT ssh_reach_json FROM agent_inventory WHERE node_id=?",
                            (node_id,)).fetchone()
         if not inv or not inv["ssh_reach_json"]:
             return None
         ssh_reach = json.loads(inv["ssh_reach_json"] or "{}")
-        # ssh_reach tiene formato: {"default": {"host": ip, "port": p}, vmid: {"host": ip, "port": p}}
-        # o formato viejo: {"mode": "direct", "host": ip, "port": p}
-        # Primero buscar override por vmid, si no, usar default/legacy
         vm_reach = ssh_reach.get(str(vmid)) or ssh_reach.get("default") or ssh_reach
         # W5.3: revalidar al leer (filas previas a la validacion en el heartbeat)
         return _valid_ssh_reach_entry(vm_reach)
@@ -5707,6 +5946,23 @@ def _ssh_target_for_vm(vmid: int) -> dict | None:
         # PVE: IP derivada del vmid, puerto 22
         ip = vmIp_of(vmid)
         return {"host": ip, "port": 22}
+
+
+async def _ssh_target_for_vm_async(vmid: int) -> dict | None:
+    """Versión async de _ssh_target_for_vm: abre forward del túnel si hace falta."""
+    with db() as c:
+        r = c.execute("""SELECT r.ref_id, r.node_id, n.kind
+                        FROM resources r
+                        JOIN nodes n ON n.id = r.node_id
+                        WHERE r.kind='vm' AND r.ref_id=? AND r.status NOT IN ('deleted','failed')
+                        LIMIT 1""", (str(vmid),)).fetchone()
+    if not r:
+        return None
+    if r["kind"] == "agent" and tunnel_manager.has_node(r["node_id"]):
+        local_port = await tunnel_manager.ensure_forward(r["node_id"], sshgw_port(vmid))
+        if local_port:
+            return {"host": "127.0.0.1", "port": local_port}
+    return _ssh_target_for_vm(vmid)
 
 
 # ─── Quota propia ──────────────────────────────────────────────────────
@@ -5758,6 +6014,97 @@ def _migrate_tickets():
     conn.close()
 
 _migrate_tickets()
+
+LEAD_STATUSES = ("new", "contacted", "onboarded", "archived")
+_LEAD_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_LEAD_RATE_BUCKET: dict[str, list[float]] = {}
+
+
+def _migrate_leads():
+    conn = sqlite3.connect(DB)
+    conn.executescript("""
+    CREATE TABLE IF NOT EXISTS institution_leads (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      email TEXT NOT NULL,
+      institution TEXT NOT NULL,
+      notes TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'new',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    """)
+    conn.commit()
+    conn.close()
+
+
+_migrate_leads()
+
+
+class LeadCreate(BaseModel):
+    email: str
+    institution: str
+    notes: str = ""
+
+
+class LeadUpdate(BaseModel):
+    status: str
+
+
+@app.post("/api/leads")
+def create_lead(body: LeadCreate, request: Request):
+    """Recibe solicitudes de 'Sumar mi institución' desde la landing pública."""
+    email = (body.email or "").strip().lower()
+    institution = (body.institution or "").strip()
+    notes = (body.notes or "").strip()[:1000]
+    if not email or not _LEAD_EMAIL_RE.match(email) or len(email) > 200:
+        raise HTTPException(422, "ingresá un correo institucional válido")
+    if not institution or len(institution) > 200:
+        raise HTTPException(422, "ingresá el nombre de tu institución")
+
+    ip = (request.headers.get("cf-connecting-ip") or (request.client.host if request.client else "") or "local")
+    now = time.time()
+    recent = [t for t in _LEAD_RATE_BUCKET.get(ip, []) if now - t < 3600]
+    if len(recent) >= 10:
+        raise HTTPException(429, "demasiados envíos; probá en unos minutos")
+    recent.append(now)
+    _LEAD_RATE_BUCKET[ip] = recent
+
+    with db() as c:
+        existing = c.execute(
+            "SELECT id, status FROM institution_leads WHERE email=? AND institution=? ORDER BY id DESC LIMIT 1",
+            (email, institution),
+        ).fetchone()
+        if existing:
+            return {"ok": True, "id": existing["id"], "status": existing["status"], "duplicate": True}
+        cur = c.execute(
+            "INSERT INTO institution_leads (email, institution, notes) VALUES (?, ?, ?)",
+            (email, institution, notes),
+        )
+        lid = cur.lastrowid
+    return {"ok": True, "id": lid, "status": "new"}
+
+
+@app.get("/admin/leads", dependencies=[Depends(admin_auth)])
+def admin_list_leads():
+    with db() as c:
+        rows = c.execute("SELECT * FROM institution_leads ORDER BY id DESC").fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.patch("/admin/leads/{lead_id}", dependencies=[Depends(admin_auth)])
+def admin_update_lead(lead_id: int, body: LeadUpdate):
+    if body.status not in LEAD_STATUSES:
+        raise HTTPException(422, f"status debe ser uno de {LEAD_STATUSES}")
+    with db() as c:
+        cur = c.execute(
+            "UPDATE institution_leads SET status=?, updated_at=datetime('now') WHERE id=?",
+            (body.status, lead_id),
+        )
+        if cur.rowcount == 0:
+            raise HTTPException(404, "solicitud no encontrada")
+        row = c.execute("SELECT * FROM institution_leads WHERE id=?", (lead_id,)).fetchone()
+    return dict(row)
+
 
 class TicketCreate(BaseModel):
     title: str

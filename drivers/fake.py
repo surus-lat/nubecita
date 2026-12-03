@@ -287,5 +287,18 @@ class FakeDriver:
         self.calls.append(("wait_config", vmid, expected, timeout))
         return expected
 
+    async def export_vm(self, vmid: int, kind: str = "", dest_path: Optional[str] = None) -> dict:
+        import os, tempfile
+        self.calls.append(("export_vm", vmid, kind))
+        vm = self._vms.get(vmid)
+        if not vm:
+            raise DriverError(404, f"VM {vmid} no existe en FakeDriver")
+        out = dest_path or os.path.join(tempfile.gettempdir(), f"nubecita-vm-{vmid}.qcow2")
+        # Cabecera mínima QCOW2 (QFI\xfb v3) para tests de salida verificada (SCS)
+        header = b"QFI\xfb" + (3).to_bytes(4, "big") + b"\x00" * 64
+        with open(out, "wb") as f:
+            f.write(header)
+        return {"vmid": vmid, "format": "qcow2", "path": out, "size_bytes": len(header)}
+
 
 # El FakeDriver se registra en registry._init_drivers()

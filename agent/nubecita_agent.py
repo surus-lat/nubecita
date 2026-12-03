@@ -22,6 +22,7 @@ import socket
 import ssl
 import struct
 import subprocess
+import tempfile
 import sys
 import threading
 import time
@@ -129,6 +130,76 @@ def detect_gpus() -> list[dict]:
     return gpus
 
 
+def collect_gpu_metrics() -> list[dict]:
+    """Muestrea telemetría viva de GPUs vía nvidia-smi (DCGM-compatible)."""
+    smi = shutil.which("nvidia-smi")
+    if not smi:
+        return []
+    try:
+        out = subprocess.check_output(
+            [
+                smi,
+                "--query-gpu=index,pci.bus_id,name,utilization.gpu,memory.used,memory.total,temperature.gpu,compute_cap,pcie.link.gen.current,pcie.link.width.current",
+                "--format=csv,noheader,nounits",
+            ],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+    except Exception:
+        return []
+    metrics = []
+    for line in out.splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 10:
+            continue
+        def _flt(v: str) -> float:
+            try:
+                return float(v)
+            except ValueError:
+                return 0.0
+        metrics.append({
+            "index": parts[0],
+            "addr": parts[1],
+            "model": parts[2],
+            "util_pct": _flt(parts[3]),
+            "mem_used_mb": _flt(parts[4]),
+            "mem_total_mb": _flt(parts[5]),
+            "temp_c": _flt(parts[6]),
+            "compute_cap": parts[7],
+            "pcie_gen": parts[8],
+            "pcie_width": parts[9],
+        })
+    return metrics
+
+
+def run_gpu_burn_in(run_stress: bool = False) -> dict:
+    """Verifica salud térmica, link PCIe y compute capability al enrolar."""
+    metrics = collect_gpu_metrics()
+    if not metrics:
+        return {"present": False, "gpu_pcie_ok": True, "gpu_burn_ok": True, "gpu_compute_cap": ""}
+    caps = sorted({m["compute_cap"] for m in metrics if m.get("compute_cap")})
+    min_cc = caps[0] if caps else ""
+    thermal_ok = all(m["temp_c"] < 88.0 for m in metrics)
+    pcie_ok = all(int(float(m.get("pcie_width") or 0)) >= 4 or m.get("pcie_width") in ("", "N/A") for m in metrics)
+    burn_ok = thermal_ok and pcie_ok
+    if run_stress and burn_ok:
+        gburn = shutil.which("gpu-burn") or shutil.which("gpu_burn")
+        if gburn:
+            try:
+                rc = subprocess.run([gburn, "5"], capture_output=True, timeout=20).returncode
+                burn_ok = (rc == 0)
+            except Exception:
+                burn_ok = False
+    return {
+        "present": True,
+        "gpu_compute_cap": min_cc,
+        "gpu_pcie_ok": pcie_ok,
+        "gpu_burn_ok": burn_ok,
+        "gpus": metrics,
+    }
+
+
 def _find_iso_tool() -> Optional[str]:
     for tool in ("genisoimage", "mkisofs", "xorriso", "cloud-localds"):
         p = shutil.which(tool)
@@ -149,6 +220,7 @@ def run_preflight(vm_dir: Optional[str] = None, base_image: Optional[str] = None
         "NUBECITA_BASE_IMAGE", "/var/lib/nubecita/images/ubuntu-24.04.qcow2"
     ))
     gpus = detect_gpus()
+    gpu_check = run_gpu_burn_in(run_stress=os.environ.get("NUBECITA_GPU_BURN", "0") == "1")
 
     kvm_exists = os.path.exists("/dev/kvm")
     kvm_rw = kvm_exists and os.access("/dev/kvm", os.R_OK | os.W_OK)
@@ -217,6 +289,9 @@ def run_preflight(vm_dir: Optional[str] = None, base_image: Optional[str] = None
             "iso_tool": iso_tool or "",
             "base_image_present": img_path.exists(),
             "gpu_count": len(gpus),
+            "gpu_compute_cap": gpu_check.get("gpu_compute_cap", ""),
+            "gpu_pcie_ok": gpu_check.get("gpu_pcie_ok", True),
+            "gpu_burn_ok": gpu_check.get("gpu_burn_ok", True),
             "reverse_tunnel": True,
         },
     }
@@ -320,6 +395,14 @@ class FakeRuntime:
             return {"vmid": vmid, "error": f"cannot resume from {self._vms[vmid]}"}
         self._vms[vmid] = "running"
         return {"vmid": vmid, "status": "running"}
+
+    def export_vm(self, vmid: int, dest_path: str = "") -> dict:
+        if vmid not in self._vms:
+            return {"vmid": vmid, "error": "not found"}
+        out = dest_path or os.path.join(tempfile.gettempdir(), f"nubecita-agent-vm-{vmid}.qcow2")
+        with open(out, "wb") as f:
+            f.write(b"QFI\xfb" + (3).to_bytes(4, "big") + b"\x00" * 64)
+        return {"vmid": vmid, "format": "qcow2", "path": out, "size_bytes": os.path.getsize(out)}
 
     def update_ssh_keys(self, vmid: int, keys: list[str]) -> dict:
         if vmid not in self._vms:
@@ -576,6 +659,15 @@ class QemuRuntime:
             return {"vmid": vmid, "error": "not found"}
         self.stop(vmid)
         return self.start(vmid)
+
+    def export_vm(self, vmid: int, dest_path: str = "") -> dict:
+        """Exporta el disco qcow2 de la VM (tested exit capability)."""
+        disk = self._vm_path(vmid) / "disk.qcow2"
+        if not disk.exists():
+            return {"vmid": vmid, "error": "disk not found"}
+        out = dest_path or os.path.join(tempfile.gettempdir(), f"nubecita-agent-vm-{vmid}.qcow2")
+        shutil.copy2(str(disk), out)
+        return {"vmid": vmid, "format": "qcow2", "path": out, "size_bytes": os.path.getsize(out)}
 
     def update_ssh_keys(self, vmid: int, keys: list[str]) -> dict:
         """Actualiza el ISO cloud-init con las nuevas SSH keys."""
@@ -1191,6 +1283,7 @@ class Agent:
             "ram_free_mb": cap.get("ram_free_mb", 0),
             "disk_free_gb": cap.get("disk_free_gb", 0),
             "gpus": cap.get("gpus", []),
+            "gpu_metrics": collect_gpu_metrics(),
             "vm_states": inv,
             "ssh_reach": self._get_ssh_reach(inv),
             "owner_active": owner_active,
@@ -1272,6 +1365,12 @@ class Agent:
                 if not callable(fn):
                     return False, {"error": "release_gpu not supported"}
                 result = fn(args.get("mapping_id", ""))
+                return ("error" not in result), result
+            elif op == "export_vm":
+                fn = getattr(self.runtime, "export_vm", None)
+                if not callable(fn):
+                    return False, {"error": "export_vm not supported"}
+                result = fn(args.get("vmid"), args.get("dest_path", ""))
                 return ("error" not in result), result
             else:
                 return False, {"error": f"unknown op: {op}"}

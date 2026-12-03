@@ -35,7 +35,7 @@ from typing import Optional
 import threading
 import httpx
 from fastapi import FastAPI, HTTPException, Depends, Header, WebSocket, WebSocketDisconnect, Request
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from pydantic import BaseModel, StrictInt
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -46,6 +46,7 @@ import jobqueue   # cola durable de provisioning (W3)
 import federation # federación P2P entre nubecitas (W7)
 import tunnel     # túnel SSH/TCP saliente sobre WebSocket para agentes (F2)
 import containers # drivers de contenedores sin dependencia obligatoria de Nomad
+import drivers.incus
 
 # ─── Config ────────────────────────────────────────────────────────────
 DB = os.environ.get("CLOUDAPI_DB", "/opt/cloudapi/cloud.db")
@@ -61,6 +62,7 @@ CONTAINER_BACKEND = os.environ.get(
 ).lower()
 tunnel_manager = tunnel.TunnelManager()
 docker_driver = containers.DockerContainerDriver()
+incus_container_driver = containers.IncusContainerDriver()
 # worker de inyección SSH en el host (pct push, solo vía token)
 INJECT_HOST = os.environ.get("INJECT_HOST", "http://inject.example:8090")
 INJECT_TOKEN = os.environ.get("INJECT_TOKEN", "")
@@ -1091,7 +1093,46 @@ def _migrate_agent_tables():
     # W6.1: contador de heartbeats inactivos consecutivos para antiflapping
     if "inactive_heartbeat_count" not in inv_cols:
         conn.execute("ALTER TABLE agent_inventory ADD COLUMN inactive_heartbeat_count INTEGER NOT NULL DEFAULT 0")
+    if "gpu_metrics_json" not in inv_cols:
+        conn.execute("ALTER TABLE agent_inventory ADD COLUMN gpu_metrics_json TEXT NOT NULL DEFAULT '[]'")
 
+    conn.commit()
+    conn.close()
+    _migrate_ecosystem()
+
+
+def _migrate_ecosystem():
+    """Issue #15: tablas de reservas anticipadas (Blazar) y OIDC device flow."""
+    conn = sqlite3.connect(DB)
+    conn.executescript("""
+    CREATE TABLE IF NOT EXISTS reservations (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        username TEXT NOT NULL,
+        node_id TEXT DEFAULT '',
+        cpu INTEGER NOT NULL DEFAULT 1,
+        ram_mb INTEGER NOT NULL DEFAULT 1024,
+        disk_gb INTEGER NOT NULL DEFAULT 10,
+        gpu_count INTEGER NOT NULL DEFAULT 0,
+        gpu_model TEXT NOT NULL DEFAULT '',
+        start_at REAL NOT NULL,
+        end_at REAL NOT NULL,
+        status TEXT NOT NULL DEFAULT 'active',
+        reason TEXT NOT NULL DEFAULT '',
+        created_at TEXT DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_reservations_window ON reservations(status, start_at, end_at);
+    CREATE TABLE IF NOT EXISTS device_auth_codes (
+        device_code TEXT PRIMARY KEY,
+        user_code TEXT NOT NULL UNIQUE,
+        client_name TEXT NOT NULL DEFAULT 'nubecita-cli',
+        username TEXT DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'pending',
+        access_token TEXT DEFAULT '',
+        issuer TEXT NOT NULL DEFAULT 'local',
+        expires_at REAL NOT NULL,
+        created_at TEXT DEFAULT (datetime('now'))
+    );
+    """)
     conn.commit()
     conn.close()
 
@@ -1662,27 +1703,51 @@ async def _get_free_gpus_count(node_id: str, node_kind: str) -> int | None:
     return count
 
 
-async def _scheduler_candidates_async(need_gpu: bool = False) -> list:
-    """Versión async de _scheduler_candidates que incluye free_gpus.
+def _active_reserved_for_node(node_id: str, exclude_username: Optional[str] = None, now_ts: Optional[float] = None) -> dict:
+    now_v = time.time() if now_ts is None else float(now_ts)
+    try:
+        with db() as c:
+            rows = c.execute(
+                """SELECT cpu, ram_mb, disk_gb, gpu_count FROM reservations
+                   WHERE status='active' AND start_at <= ? AND end_at > ?
+                     AND (node_id=? OR node_id='' OR node_id IS NULL)
+                     AND (? IS NULL OR username != ?)""",
+                (now_v, now_v, node_id, exclude_username, exclude_username),
+            ).fetchall()
+    except sqlite3.OperationalError:
+        return {"cpu": 0, "ram_mb": 0, "disk_gb": 0, "gpu_count": 0}
+    return {
+        "cpu": sum(int(r["cpu"] or 0) for r in rows),
+        "ram_mb": sum(int(r["ram_mb"] or 0) for r in rows),
+        "disk_gb": sum(int(r["disk_gb"] or 0) for r in rows),
+        "gpu_count": sum(int(r["gpu_count"] or 0) for r in rows),
+    }
 
-    W4.2: Con need_gpu, consultar free_gpus al driver de CADA nodo candidato,
-    sin mirar la columna `gpus`. Es fail-closed y con el cache TTL que ya existe.
-    La verdad es el driver, no la columna `nodes.gpus`.
-    """
+
+async def _scheduler_candidates_async(need_gpu: bool = False, client_id: Optional[str] = None) -> list:
+    """Versión async de _scheduler_candidates que incluye free_gpus y reservas activas."""
     with db() as c:
         rows = [dict(r) for r in c.execute("SELECT * FROM nodes ORDER BY id")]
 
     cands = []
     for r in rows:
-        # W4.2: Con need_gpu, consultar free_gpus de TODOS los nodos candidatos
-        # (el driver es la verdad; la columna gpus puede no estar actualizada)
         free_gpus = None
         if need_gpu:
             free_gpus = await _get_free_gpus_count(r["id"], r.get("kind", "pve"))
 
+        assigned = _node_assigned(r["id"])
+        rsv = _active_reserved_for_node(r["id"], exclude_username=client_id)
+        effective_assigned = {
+            "cpu": (assigned.get("cpu") or 0) + rsv["cpu"],
+            "ram_mb": (assigned.get("ram_mb") or 0) + rsv["ram_mb"],
+            "disk_gb": (assigned.get("disk_gb") or 0) + rsv["disk_gb"],
+        }
+        if free_gpus is not None and rsv["gpu_count"] > 0:
+            free_gpus = max(0, free_gpus - rsv["gpu_count"])
+
         cands.append(scheduler.Candidate(
             node=r,
-            assigned=_node_assigned(r["id"]),
+            assigned=effective_assigned,
             implemented=(r["kind"] in _PROVIDER_KINDS
                          and getattr(_PROVIDER_KINDS[r["kind"]], "IMPLEMENTED", True)),
             free_gpus=free_gpus,
@@ -1703,7 +1768,8 @@ def _scheduler_candidates() -> list:
 
 
 async def _pick_node(cpu: int, ram_mb: int, disk_gb: int, need_gpu: bool = False,
-                     gpu_model: str = "", interruptible: bool = False) -> dict:
+                     gpu_model: str = "", interruptible: bool = False,
+                     min_compute_cap: str = "", client_id: Optional[str] = None) -> dict:
     """Elige el MEJOR nodo para el pedido (scheduler.py): el usuario pide
     recursos y nunca elige nodo. Filtros duros (online, provider operativo,
     capacidad fisica, GPU, clase de nodo) + score (local > federado,
@@ -1714,10 +1780,10 @@ async def _pick_node(cpu: int, ram_mb: int, disk_gb: int, need_gpu: bool = False
     W2: si el pedido incluye GPU, consulta free_gpus por nodo al driver
     (con cache TTL corto y fail-closed)."""
     req = scheduler.Request(cpu=cpu, ram_mb=ram_mb, disk_gb=disk_gb, gpu=need_gpu,
-                            gpu_model=gpu_model or "", interruptible=interruptible)
+                            gpu_model=gpu_model or "", interruptible=interruptible,
+                            min_compute_cap=min_compute_cap or "")
     try:
-        # W2: usar versión async que incluye free_gpus si se pide GPU
-        cands = await _scheduler_candidates_async(need_gpu=need_gpu)
+        cands = await _scheduler_candidates_async(need_gpu=need_gpu, client_id=client_id)
         return scheduler.schedule(cands, req).node
     except scheduler.NoNodeAvailable as e:
         raise HTTPException(e.status_code, e.detail)
@@ -2121,6 +2187,46 @@ async def _release_gpu(mapping_id: str, node_id: str = ""):
     except drivers.DriverError:
         pass  # ya no existe; no bloquear
 
+VM_TEMPLATES = {
+    "ubuntu-24.04": {
+        "id": "ubuntu-24.04",
+        "label": "Ubuntu 24.04 LTS Base",
+        "description": "Linux mínimo con cloud-init y acceso SSH.",
+        "gpu_required": False,
+        "min_disk_gb": 5,
+        "ports": [22],
+        "packages": ["curl", "git", "htop"],
+    },
+    "nvidia-cuda-12.4": {
+        "id": "nvidia-cuda-12.4",
+        "label": "NVIDIA CUDA 12.4 + PyTorch",
+        "description": "Drivers NVIDIA, CUDA toolkit 12.4, PyTorch y utilidades benchy.",
+        "gpu_required": True,
+        "min_disk_gb": 8,
+        "ports": [22],
+        "packages": ["nvidia-cuda-toolkit", "python3-pip"],
+    },
+    "vllm-inference": {
+        "id": "vllm-inference",
+        "label": "vLLM Serving (OpenAI API)",
+        "description": "Servidor de inferencia vLLM listo en puerto 8000 con GPU.",
+        "gpu_required": True,
+        "min_disk_gb": 16,
+        "ports": [22, 8000],
+        "packages": ["vllm", "huggingface-hub"],
+    },
+    "jupyterlab-gpu": {
+        "id": "jupyterlab-gpu",
+        "label": "JupyterLab + CUDA",
+        "description": "Entorno interactivo JupyterLab en puerto 8888 para docencia e investigación.",
+        "gpu_required": True,
+        "min_disk_gb": 12,
+        "ports": [22, 8888],
+        "packages": ["jupyterlab", "numpy", "torch"],
+    },
+}
+
+
 class VMCreate(BaseModel):
     cpu: StrictInt = 1
     ram_gb: StrictInt = 2
@@ -2130,6 +2236,9 @@ class VMCreate(BaseModel):
     gpu: bool = False          # VM con GPU passthrough (QEMU). LXC no lo soporta.
     gpu_model: str = ""        # Modelo de GPU pedido (ej. "RTX A5000"). Vacio = cualquiera de las libres.
     interruptible: bool = False  # W6: VM interrumpible (más barata, puede ser pausada por el dueño del nodo)
+    template: str = "ubuntu-24.04"
+    min_compute_cap: str = ""
+
 
 
 class ServiceCreate(BaseModel):
@@ -3257,9 +3366,15 @@ def agent_enroll(body: AgentEnrollBody):
     credential = secrets.token_urlsafe(48)
     credential_hash = _hash(credential)
 
-    # Labels para el scheduler: dedicated|shared + local
+    # Labels para el scheduler: dedicated|shared + local + GPU caps (burn-in/CC)
     labels = {"class": body.node_class, "origin": "local"}
     caps = dict(body.capabilities or {})
+    if caps.get("gpu_compute_cap"):
+        labels["gpu_compute_cap"] = str(caps["gpu_compute_cap"])
+    if "gpu_burn_ok" in caps:
+        labels["gpu_burn_ok"] = bool(caps["gpu_burn_ok"])
+    if "gpu_pcie_ok" in caps:
+        labels["gpu_pcie_ok"] = bool(caps["gpu_pcie_ok"])
     caps.setdefault("os", body.os)
     caps.setdefault("arch", body.arch)
     caps.setdefault("runtime", body.runtime)
@@ -3512,6 +3627,8 @@ class AgentHeartbeatBody(BaseModel):
     # W6: Dueño-primero
     owner_active: bool = False    # True si el dueño de la máquina la está usando
     owner_reason: str = ""        # "idle_off" | "schedule" | "manual"
+    # Issue #15: telemetría GPU viva (utilization, VRAM, temperatura)
+    gpu_metrics: list = []
 
 
 @app.post("/agent/heartbeat")
@@ -3575,7 +3692,8 @@ async def agent_heartbeat(body: AgentHeartbeatBody, agent: dict = Depends(_agent
                owner_active=?,
                owner_reason=?,
                owner_active_since=?,
-               inactive_heartbeat_count=?
+               inactive_heartbeat_count=?,
+               gpu_metrics_json=?
                WHERE node_id=?""",
             (json.dumps(valid_states),
              json.dumps({
@@ -3589,6 +3707,7 @@ async def agent_heartbeat(body: AgentHeartbeatBody, agent: dict = Depends(_agent
              body.owner_reason or "",
              owner_active_since,
              inactive_count,
+             json.dumps(body.gpu_metrics or []),
              node_id)
         )
 
@@ -3799,6 +3918,7 @@ _PROVIDER_KINDS["agent"] = AgentDriver
 # W7.1: Registrar FederatedDriver para nodos federated
 from drivers.federated import FederatedDriver
 _PROVIDER_KINDS["federated"] = FederatedDriver
+_PROVIDER_KINDS["incus"] = drivers.incus.IncusDriver
 
 
 async def _pve_existing_in_range(strict: bool = False, node_id: str = "pve-1") -> dict:
@@ -4522,6 +4642,12 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
     el status a 'running' o 'failed' al terminar."""
     if body.cpu < 1 or body.ram_gb < 1 or body.disk_gb < 1:
         raise HTTPException(400, "cpu, ram_gb y disk_gb deben ser enteros positivos")
+    tpl_id = (getattr(body, "template", "ubuntu-24.04") or "ubuntu-24.04").strip()
+    if tpl_id not in VM_TEMPLATES:
+        raise HTTPException(400, f"plantilla desconocida: {tpl_id} (disponibles: {', '.join(VM_TEMPLATES)})")
+    tpl_meta = VM_TEMPLATES[tpl_id]
+    if tpl_meta.get("gpu_required") and not body.gpu:
+        raise HTTPException(400, f"la plantilla {tpl_id} requiere gpu=true")
     _check_vm_quota(client, body.cpu, body.ram_gb, body.disk_gb)
     is_gpu = bool(body.gpu)
     # GPU: la VM arranca del template 9100 (disco 8G con driver incluido) y
@@ -4540,7 +4666,9 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
     # W6: interruptible permite ir a nodos class=shared
     node = await _pick_node(body.cpu, body.ram_gb * 1024, body.disk_gb,
                             need_gpu=is_gpu, gpu_model=body.gpu_model or "",
-                            interruptible=body.interruptible)
+                            interruptible=body.interruptible,
+                            min_compute_cap=getattr(body, "min_compute_cap", "") or "",
+                            client_id=client["id"])
     vmid = host_id = name = ip = None
 
     # GPU: reservar AHORA (síncrono) para que el 409 se vea de inmediato.
@@ -4806,7 +4934,7 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
                         )
                     raise HTTPException(e.status_code, e.detail)
 
-            elif getattr(drv, "kind", "") == "agent":
+            elif getattr(drv, "kind", "") == "agent" or getattr(drv, "kind", "") == "incus":
                 # W5.1: provisioning para nodos agent — usa create_vm del driver
                 # W5.2: el runtime lee ssh_keys (lista): clave del cliente + clave de salto
                 # del gateway SSH (sin la de salto, gwssh no puede entrar a la VM).
@@ -5981,6 +6109,307 @@ def my_quota(client: dict = Depends(current_client)):
 @app.get("/health")
 def health():
     return {"ok": True, "ts": int(time.time())}
+
+
+@app.get("/templates")
+def list_templates():
+    """Catálogo de plantillas de VM listas para GPU/inferencia/docencia."""
+    return {"templates": list(VM_TEMPLATES.values())}
+
+
+@app.get("/vm/{vmid}/export")
+async def export_vm(vmid: int, client: dict = Depends(current_client)):
+    """Exporta la VM del usuario (qcow2 o backup tar.gz — principio SCS tested exit)."""
+    with db() as c:
+        r = c.execute(
+            "SELECT * FROM resources WHERE client_id=? AND kind='vm' AND ref_id=? AND status NOT IN ('deleted','failed') LIMIT 1",
+            (client["id"], str(vmid)),
+        ).fetchone()
+    if not r:
+        raise HTTPException(404, "VM no pertenece a este cliente")
+    node_id = _row_node_id(r)
+    drv = _driver_for_node(node_id)
+    api = "qemu" if (r["gpu_mapping"] if "gpu_mapping" in r.keys() else None) else "lxc"
+    export_fn = getattr(drv, "export_vm", None)
+    if not callable(export_fn):
+        raise HTTPException(501, f"driver {getattr(drv, 'kind', '')} no soporta export_vm")
+    try:
+        res = await export_fn(vmid, api)
+    except drivers.DriverError as e:
+        raise HTTPException(e.status_code, e.detail)
+    path = (res or {}).get("path")
+    if path and os.path.exists(path):
+        fname = os.path.basename(path)
+        return FileResponse(path, media_type="application/octet-stream", filename=fname)
+    return res
+
+
+class ReservationCreate(BaseModel):
+    cpu: StrictInt = 2
+    ram_gb: StrictInt = 4
+    disk_gb: StrictInt = 20
+    gpu_count: int = 0
+    gpu_model: str = ""
+    start_at: float
+    end_at: float
+    node_id: str = ""
+    reason: str = ""
+
+
+@app.post("/reservations")
+def create_reservation(body: ReservationCreate, client: dict = Depends(current_client)):
+    """Reserva anticipada de capacidad/GPU para una franja horaria (patrón Blazar)."""
+    if body.end_at <= body.start_at:
+        raise HTTPException(400, "end_at debe ser posterior a start_at")
+    if body.cpu < 1 or body.ram_gb < 1 or body.disk_gb < 1 or body.gpu_count < 0:
+        raise HTTPException(400, "valores de capacidad inválidos")
+    ram_mb = body.ram_gb * 1024
+    with db() as c:
+        if body.node_id:
+            nodes = c.execute("SELECT * FROM nodes WHERE id=? AND status='online'", (body.node_id,)).fetchall()
+        else:
+            nodes = c.execute("SELECT * FROM nodes WHERE status='online'").fetchall()
+        if not nodes:
+            raise HTTPException(409, "no hay nodos online disponibles para reservar")
+        cap_cpu = sum(int(n["capacity_cpu"] or 0) for n in nodes)
+        cap_ram = sum(int(n["capacity_ram_mb"] or 0) for n in nodes)
+        cap_disk = sum(int(n["capacity_disk_gb"] or 0) for n in nodes)
+        cap_gpu = sum(int(n["gpus"] or 0) for n in nodes)
+        overlaps = c.execute(
+            """SELECT cpu, ram_mb, disk_gb, gpu_count FROM reservations
+               WHERE status='active' AND start_at < ? AND end_at > ?
+                 AND (? = '' OR node_id = ? OR node_id = '')""",
+            (body.end_at, body.start_at, body.node_id, body.node_id),
+        ).fetchall()
+        used_cpu = sum(int(r["cpu"] or 0) for r in overlaps)
+        used_ram = sum(int(r["ram_mb"] or 0) for r in overlaps)
+        used_disk = sum(int(r["disk_gb"] or 0) for r in overlaps)
+        used_gpu = sum(int(r["gpu_count"] or 0) for r in overlaps)
+        if cap_cpu and used_cpu + body.cpu > cap_cpu:
+            raise HTTPException(409, f"capacidad CPU insuficiente en esa ventana ({used_cpu}+{body.cpu}>{cap_cpu})")
+        if cap_ram and used_ram + ram_mb > cap_ram:
+            raise HTTPException(409, f"capacidad RAM insuficiente en esa ventana ({used_ram}+{ram_mb}>{cap_ram})")
+        if cap_disk and used_disk + body.disk_gb > cap_disk:
+            raise HTTPException(409, f"capacidad disco insuficiente en esa ventana ({used_disk}+{body.disk_gb}>{cap_disk})")
+        if body.gpu_count > 0 and used_gpu + body.gpu_count > cap_gpu:
+            raise HTTPException(409, f"GPUs insuficientes en esa ventana ({used_gpu}+{body.gpu_count}>{cap_gpu})")
+        cur = c.execute(
+            """INSERT INTO reservations
+               (username, node_id, cpu, ram_mb, disk_gb, gpu_count, gpu_model, start_at, end_at, status, reason)
+               VALUES (?,?,?,?,?,?,?,?,?,'active',?)""",
+            (client["id"], body.node_id, body.cpu, ram_mb, body.disk_gb,
+             body.gpu_count, body.gpu_model, body.start_at, body.end_at, body.reason[:200]),
+        )
+        rid = cur.lastrowid
+        row = c.execute("SELECT * FROM reservations WHERE id=?", (rid,)).fetchone()
+    return dict(row)
+
+
+@app.get("/reservations")
+def list_reservations(client: dict = Depends(current_client)):
+    with db() as c:
+        rows = c.execute(
+            "SELECT * FROM reservations WHERE username=? ORDER BY start_at ASC",
+            (client["id"],),
+        ).fetchall()
+    return {"reservations": [dict(r) for r in rows]}
+
+
+@app.delete("/reservations/{res_id}")
+def cancel_reservation(res_id: int, client: dict = Depends(current_client)):
+    with db() as c:
+        cur = c.execute(
+            "UPDATE reservations SET status='cancelled' WHERE id=? AND username=? AND status='active'",
+            (res_id, client["id"]),
+        )
+        if cur.rowcount == 0:
+            raise HTTPException(404, "reserva activa no encontrada")
+    return {"id": res_id, "status": "cancelled"}
+
+
+class DeviceCodeRequest(BaseModel):
+    client_name: str = "nubecita-cli"
+
+
+class DeviceAuthorizeBody(BaseModel):
+    user_code: str
+
+
+class DeviceTokenRequest(BaseModel):
+    device_code: str
+
+
+@app.post("/auth/device/code")
+def oidc_device_code(body: DeviceCodeRequest, request: Request):
+    """RFC 8628 / OIDC Device Authorization endpoint para CLI `nubecita login`."""
+    device_code = secrets.token_urlsafe(32)
+    raw_u = secrets.token_hex(4).upper()
+    user_code = f"{raw_u[:4]}-{raw_u[4:]}"
+    ttl = 600
+    expires_at = time.time() + ttl
+    issuer = os.environ.get("OIDC_ISSUER_URL", "local")
+    base = str(request.base_url).rstrip("/")
+    with db() as c:
+        c.execute(
+            """INSERT INTO device_auth_codes
+               (device_code, user_code, client_name, status, issuer, expires_at)
+               VALUES (?,?,?,'pending',?,?)""",
+            (device_code, user_code, body.client_name[:80], issuer, expires_at),
+        )
+    return {
+        "device_code": device_code,
+        "user_code": user_code,
+        "verification_uri": f"{base}/consola?device_code={user_code}",
+        "expires_in": ttl,
+        "interval": 2,
+        "issuer": issuer,
+    }
+
+
+@app.post("/auth/device/authorize")
+def oidc_device_authorize(body: DeviceAuthorizeBody, client: dict = Depends(current_client)):
+    """Aprueba un user_code desde sesión web/OIDC y emite token CLI."""
+    code_norm = body.user_code.strip().upper()
+    now = time.time()
+    with db() as c:
+        row = c.execute(
+            "SELECT * FROM device_auth_codes WHERE user_code=?",
+            (code_norm,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, "user_code inválido")
+        if float(row["expires_at"]) <= now:
+            c.execute("UPDATE device_auth_codes SET status='expired' WHERE user_code=?", (code_norm,))
+            raise HTTPException(400, "código expirado")
+        if row["status"] != "pending":
+            raise HTTPException(409, f"código en estado {row['status']}")
+        tok = secrets.token_urlsafe(32)
+        c.execute(
+            "INSERT INTO user_tokens (username, token_hash, label) VALUES (?,?,?)",
+            (client["id"], _hash(tok), f"cli:{row['client_name']}"),
+        )
+        c.execute(
+            "UPDATE device_auth_codes SET status='approved', username=?, access_token=? WHERE user_code=?",
+            (client["id"], tok, code_norm),
+        )
+    return {"ok": True, "user_code": code_norm, "username": client["id"], "status": "approved"}
+
+
+@app.post("/auth/device/token")
+def oidc_device_token(body: DeviceTokenRequest):
+    """Intercambia device_code aprobado por access_token Bearer."""
+    now = time.time()
+    with db() as c:
+        row = c.execute(
+            "SELECT * FROM device_auth_codes WHERE device_code=?",
+            (body.device_code,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(400, "invalid_grant")
+        if float(row["expires_at"]) <= now:
+            c.execute("UPDATE device_auth_codes SET status='expired' WHERE device_code=?", (body.device_code,))
+            return JSONResponse({"error": "expired_token"}, status_code=400)
+        if row["status"] == "pending":
+            return JSONResponse({"error": "authorization_pending"}, status_code=400)
+        if row["status"] == "consumed":
+            return JSONResponse({"error": "expired_token"}, status_code=400)
+        if row["status"] != "approved":
+            return JSONResponse({"error": "access_denied"}, status_code=400)
+        tok = row["access_token"]
+        c.execute(
+            "UPDATE device_auth_codes SET status='consumed', access_token='' WHERE device_code=?",
+            (body.device_code,),
+        )
+    return {
+        "access_token": tok,
+        "token_type": "Bearer",
+        "username": row["username"],
+        "issuer": row["issuer"],
+    }
+
+
+def _collect_gpu_telemetry_rows() -> dict:
+    with db() as c:
+        inv_rows = c.execute("SELECT node_id, gpu_metrics_json, last_seen FROM agent_inventory").fetchall()
+        gpu_vms = c.execute(
+            "SELECT node_id, COUNT(*) AS n FROM resources WHERE kind='vm' AND status='running' AND gpu_mapping IS NOT NULL AND gpu_mapping != '' GROUP BY node_id"
+        ).fetchall()
+    active_by_node = {r["node_id"]: int(r["n"]) for r in gpu_vms}
+    nodes_out = []
+    idle_reserved = []
+    for r in inv_rows:
+        try:
+            metrics = json.loads(r["gpu_metrics_json"] or "[]")
+        except ValueError:
+            metrics = []
+        active_vms = active_by_node.get(r["node_id"], 0)
+        for gm in (metrics or []):
+            util = float(gm.get("util_pct") or 0.0)
+            is_idle = active_vms > 0 and util < 10.0
+            entry = {
+                "node_id": r["node_id"],
+                "last_seen": r["last_seen"],
+                "active_gpu_vms": active_vms,
+                "idle_reserved": is_idle,
+                **gm,
+            }
+            nodes_out.append(entry)
+            if is_idle:
+                idle_reserved.append(entry)
+    return {"gpus": nodes_out, "idle_reserved_gpus": idle_reserved}
+
+
+@app.get("/admin/gpu-telemetry", dependencies=[Depends(admin_auth)])
+def admin_gpu_telemetry():
+    """Telemetría viva de GPUs y detección de GPUs reservadas ociosas (<10% uso)."""
+    return _collect_gpu_telemetry_rows()
+
+
+@app.get("/metrics")
+def prometheus_metrics():
+    """Métricas Prometheus/OpenMetrics para VictoriaMetrics desde el día cero."""
+    lines = [
+        "# HELP nubecita_nodes_total Nodos por estado",
+        "# TYPE nubecita_nodes_total gauge",
+    ]
+    with db() as c:
+        for st, cnt in c.execute("SELECT status, COUNT(*) FROM nodes GROUP BY status").fetchall():
+            lines.append(f'nubecita_nodes_total{{status="{st}"}} {int(cnt)}')
+        lines.extend([
+            "# HELP nubecita_vms_total Recursos por estado",
+            "# TYPE nubecita_vms_total gauge",
+        ])
+        for st, cnt in c.execute("SELECT status, COUNT(*) FROM resources WHERE kind='vm' GROUP BY status").fetchall():
+            lines.append(f'nubecita_vms_total{{status="{st}"}} {int(cnt)}')
+        lines.extend([
+            "# HELP nubecita_jobs_total Cola durable de jobs por estado",
+            "# TYPE nubecita_jobs_total gauge",
+        ])
+        for st, cnt in c.execute("SELECT state, COUNT(*) FROM jobs GROUP BY state").fetchall():
+            lines.append(f'nubecita_jobs_total{{state="{st}"}} {int(cnt)}')
+    lines.extend([
+        "# HELP nubecita_tunnels_active Túneles reversos WebSocket conectados",
+        "# TYPE nubecita_tunnels_active gauge",
+        f"nubecita_tunnels_active {sum(1 for s in tunnel_manager._sessions.values() if not s._closed)}",
+    ])
+    telem = _collect_gpu_telemetry_rows()
+    lines.extend([
+        "# HELP nubecita_gpu_utilization_pct Utilización actual de GPU (%)",
+        "# TYPE nubecita_gpu_utilization_pct gauge",
+        "# HELP nubecita_gpu_memory_used_mb Memoria VRAM usada (MB)",
+        "# TYPE nubecita_gpu_memory_used_mb gauge",
+        "# HELP nubecita_gpu_temperature_celsius Temperatura de GPU (C)",
+        "# TYPE nubecita_gpu_temperature_celsius gauge",
+        "# HELP nubecita_gpu_idle_reserved 1 si GPU reservada por VM activa tiene <10% uso",
+        "# TYPE nubecita_gpu_idle_reserved gauge",
+    ])
+    for g in telem["gpus"]:
+        lbl = f'node="{g["node_id"]}",gpu="{g.get("index","0")}",model="{str(g.get("model","")).replace(chr(34), "")}"'
+        lines.append(f'nubecita_gpu_utilization_pct{{{lbl}}} {float(g.get("util_pct") or 0.0)}')
+        lines.append(f'nubecita_gpu_memory_used_mb{{{lbl}}} {float(g.get("mem_used_mb") or 0.0)}')
+        lines.append(f'nubecita_gpu_temperature_celsius{{{lbl}}} {float(g.get("temp_c") or 0.0)}')
+        lines.append(f'nubecita_gpu_idle_reserved{{{lbl}}} {1 if g.get("idle_reserved") else 0}')
+    return PlainTextResponse("\n".join(lines) + "\n", media_type="text/plain; version=0.0.4")
 
 
 # ─── Tickets / reportes de bugs ────────────────────────────────────────

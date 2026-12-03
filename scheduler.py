@@ -35,6 +35,14 @@ class Request:
     gpu: bool = False
     gpu_model: str = ""
     interruptible: bool = False
+    min_compute_cap: str = ""
+
+
+def _parse_cc(val: str) -> tuple[int, ...]:
+    try:
+        return tuple(int(x) for x in str(val).strip().split(".") if x.isdigit())
+    except Exception:
+        return ()
 
 
 @dataclass
@@ -91,6 +99,11 @@ def hard_filter(c: Candidate, req: Request) -> Optional[str]:
             return f"sin capacidad {label} en el nodo {n.get('id')}"
     if req.gpu and c.free_gpus is not None and c.free_gpus < 1:
         return f"sin GPU libre en el nodo {n.get('id')}"
+    if req.gpu and req.min_compute_cap:
+        node_cc = _parse_cc(str(c.labels.get("gpu_compute_cap") or ""))
+        need_cc = _parse_cc(req.min_compute_cap)
+        if need_cc and (not node_cc or node_cc < need_cc):
+            return f"compute capability GPU insuficiente en {n.get('id')} (req >= {req.min_compute_cap})"
     return None
 
 

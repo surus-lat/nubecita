@@ -276,7 +276,7 @@ def main():
 
     # 1) python compile
     print("1. Python compile:")
-    for rel in ("app.py", "scheduler.py", "lifecycle.py", "tunnel.py", "containers.py", os.path.join("agent", "nubecita_agent.py"), os.path.join("worker", "inject_worker.py")):
+    for rel in ("app.py", "scheduler.py", "lifecycle.py", "tunnel.py", "containers.py", os.path.join("drivers", "incus.py"), os.path.join("cli", "nubecita.py"), os.path.join("scripts", "generate_sbom.py"), os.path.join("agent", "nubecita_agent.py"), os.path.join("worker", "inject_worker.py")):
         path = os.path.join(wt, rel)
         if not os.path.exists(path):
             continue
@@ -364,6 +364,7 @@ def main():
         ("test_tunnel.py", "test_tunnel"),  # F2: túnel TCP/SSH sobre WebSocket
         ("test_containers.py", "test_containers"),  # Apache-2.0 Docker container driver
         ("test_vision_e2e.py", "test_vision_e2e"),  # paridad de visión: enroll/GPU/SSH/leads/installers
+        ("test_ecosystem_15.py", "test_ecosystem_15"),  # issue #15: Incus/export/reservas/OIDC/metrics/SBOM
     ]
     for test_file, name in tests:
         try:
@@ -398,6 +399,19 @@ def main():
     check_unittest_main_placement(wt, failures)
     if not any("unittest.main" in f for f in failures):
         print("  OK: unittest.main() al final de todos los test_*.py")
+
+    # 14) LBoM + SBOM/VEX (issue #15)
+    print("\n14. LBoM + SBOM/VEX:")
+    sbom_script = os.path.join(wt, "scripts", "generate_sbom.py")
+    if os.path.exists(sbom_script):
+        sr = subprocess.run([get_python(), sbom_script, "--repo-root", wt, "--check"],
+                            capture_output=True, text=True, timeout=30)
+        if sr.returncode != 0:
+            failures.append(f"LBoM/SBOM check: {(sr.stdout + sr.stderr).strip()[:300]}")
+        else:
+            print(f"  OK: {sr.stdout.strip()}")
+    else:
+        skipped.append("scripts/generate_sbom.py no existe")
 
     # Resultado final
     print("\n" + "=" * 40)

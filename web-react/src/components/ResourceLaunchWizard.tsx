@@ -123,6 +123,7 @@ export function ResourceLaunchWizard({ onCreated, initialCredits }: ResourceLaun
   // service-only
   const [ramMb, setRamMb] = useState(256);
   const [replicas, setReplicas] = useState(1);
+  const [port, setPort] = useState(80);
 
   // ── Estado de envío ─────────────────────────────────────────────────────
   const [busy, setBusy] = useState(false);
@@ -277,6 +278,7 @@ export function ResourceLaunchWizard({ onCreated, initialCredits }: ResourceLaun
           cpu,
           ram_mb: ramMb,
           replicas,
+          port,
         };
         const res = await createService(body);
         onCreated({ ref: res.job_id, name: res.name, status: res.status });
@@ -435,17 +437,31 @@ export function ResourceLaunchWizard({ onCreated, initialCredits }: ResourceLaun
               />
             </div>
           ) : (
-            <div style={{ flex: "1 1 120px" }}>
-              <label>Replicas</label>
-              <input
-                type="number"
-                min={1}
-                value={replicas}
-                onChange={(e) =>
-                  setReplicas(Math.max(1, Number(e.target.value) || 1))
-                }
-              />
-            </div>
+            <>
+              <div style={{ flex: "1 1 100px" }}>
+                <label>Replicas</label>
+                <input
+                  type="number"
+                  min={1}
+                  value={replicas}
+                  onChange={(e) =>
+                    setReplicas(Math.max(1, Number(e.target.value) || 1))
+                  }
+                />
+              </div>
+              <div style={{ flex: "1 1 100px" }}>
+                <label>Puerto</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={65535}
+                  value={port}
+                  onChange={(e) =>
+                    setPort(Math.max(1, Math.min(65535, Number(e.target.value) || 80)))
+                  }
+                />
+              </div>
+            </>
           )}
         </div>
 

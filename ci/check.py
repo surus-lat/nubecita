@@ -276,7 +276,7 @@ def main():
 
     # 1) python compile
     print("1. Python compile:")
-    for rel in ("app.py", "scheduler.py", "lifecycle.py", os.path.join("worker", "inject_worker.py")):
+    for rel in ("app.py", "scheduler.py", "lifecycle.py", "tunnel.py", "containers.py", os.path.join("agent", "nubecita_agent.py"), os.path.join("worker", "inject_worker.py")):
         path = os.path.join(wt, rel)
         if not os.path.exists(path):
             continue
@@ -361,6 +361,9 @@ def main():
         ("test_harvester.py", "test_harvester"),
         ("test_tickets.py", "test_tickets"),
         ("test_site.py", "test_site"),  # landing en / + consola en /consola
+        ("test_tunnel.py", "test_tunnel"),  # F2: túnel TCP/SSH sobre WebSocket
+        ("test_containers.py", "test_containers"),  # Apache-2.0 Docker container driver
+        ("test_vision_e2e.py", "test_vision_e2e"),  # paridad de visión: enroll/GPU/SSH/leads/installers
     ]
     for test_file, name in tests:
         try:

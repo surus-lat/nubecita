@@ -1,0 +1,11 @@
+.git
+__pycache__
+*.pyc
+*.db
+*.sqlite
+web-react/node_modules
+formal/.lake
+.pytest_cache
+test_*.py
+scripts/mutants_*.sh
+dist/

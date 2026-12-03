@@ -22,6 +22,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import AsyncMock, MagicMock, patch
 
+os.environ.setdefault("CONTAINER_BACKEND", "nomad")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 

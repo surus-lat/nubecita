@@ -1,23 +1,32 @@
 #!/usr/bin/env python3
-"""nubecita-agent: agente para sumar máquinas dedicadas a nubecita (W5).
+"""nubecita-agent: agente para sumar máquinas dedicadas o compartidas a nubecita.
 
 Uso:
-    nubecita-agent enroll --server URL --token TOKEN
-    nubecita-agent run [--server URL]
-    nubecita-agent pause-now     # W6.1: flag manual para indicar dueño activo
-    nubecita-agent resume-now    # W6.1: borrar el flag manual
+    nubecita-agent preflight
+    nubecita-agent enroll --server URL --token TOKEN [--class dedicated|shared] [--schedule 9-18]
+    nubecita-agent run [--server URL] [--runtime auto|qemu|fake] [--no-tunnel]
+    nubecita-agent pause-now     # flag manual para indicar dueño activo
+    nubecita-agent resume-now    # borrar el flag manual
 
-El agente se comunica SOLO hacia afuera (pull): hace heartbeat periódico,
-poll de comandos, y ack de resultados. No expone ningún puerto.
+El agente se comunica SOLO hacia afuera (pull + túnel saliente WSS). No expone ningún puerto.
 """
 import argparse
+import base64
 import hashlib
 import json
 import os
+import platform
+import shutil
+import signal
 import socket
+import ssl
+import struct
 import subprocess
+import tempfile
 import sys
+import threading
 import time
+import urllib.parse
 from pathlib import Path
 from typing import Optional, Protocol, Dict, Any, Tuple
 
@@ -29,6 +38,263 @@ CONFIG_FILE = CONFIG_DIR / "config.json"
 HEARTBEAT_INTERVAL = int(os.environ.get("NUBECITA_HEARTBEAT_INTERVAL", "30"))
 # Timeout de poll (segundos)
 POLL_TIMEOUT = int(os.environ.get("NUBECITA_POLL_TIMEOUT", "25"))
+# Base VMID para calcular puertos locales SSH
+VM_SSH_BASE_PORT = 2200
+VM_ID_BASE = 6100
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Preflight & Hardware Discovery (stdlib only)
+# ═══════════════════════════════════════════════════════════════════════════
+
+def _detect_cpu_count() -> int:
+    return os.cpu_count() or 1
+
+
+def _detect_ram_mb() -> int:
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    return max(256, int(line.split()[1]) // 1024)
+    except Exception:
+        pass
+    if platform.system().lower() == "darwin":
+        try:
+            out = subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True, timeout=3).strip()
+            return max(256, int(out) // (1024 * 1024))
+        except Exception:
+            pass
+    return 1024
+
+
+def _detect_ram_free_mb() -> int:
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return max(128, int(line.split()[1]) // 1024)
+    except Exception:
+        pass
+    return _detect_ram_mb()
+
+
+def _detect_disk_free_gb(path: Optional[Path] = None) -> int:
+    target = path or Path(os.environ.get("NUBECITA_VM_DIR", "/var/lib/nubecita/vms"))
+    probe = target
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    try:
+        usage = shutil.disk_usage(probe)
+        return max(1, int(usage.free // (1024 ** 3)))
+    except Exception:
+        return 10
+
+
+def detect_gpus() -> list[dict]:
+    """Detecta GPUs NVIDIA vía nvidia-smi (sin dependencias externas)."""
+    smi = shutil.which("nvidia-smi")
+    if not smi:
+        return []
+    try:
+        out = subprocess.check_output(
+            [
+                smi,
+                "--query-gpu=index,name,memory.total,uuid,pci.bus_id",
+                "--format=csv,noheader,nounits",
+            ],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+    except Exception:
+        return []
+    gpus = []
+    for line in out.splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 5:
+            continue
+        idx, name, mem_mb, uuid, pci = parts[:5]
+        try:
+            vram_mb = int(float(mem_mb))
+        except ValueError:
+            vram_mb = 0
+        gpus.append({
+            "index": idx,
+            "model": name,
+            "vram_mb": vram_mb,
+            "uuid": uuid,
+            "addr": pci,
+            "in_use_by": None,
+        })
+    return gpus
+
+
+def collect_gpu_metrics() -> list[dict]:
+    """Muestrea telemetría viva de GPUs vía nvidia-smi (DCGM-compatible)."""
+    smi = shutil.which("nvidia-smi")
+    if not smi:
+        return []
+    try:
+        out = subprocess.check_output(
+            [
+                smi,
+                "--query-gpu=index,pci.bus_id,name,utilization.gpu,memory.used,memory.total,temperature.gpu,compute_cap,pcie.link.gen.current,pcie.link.width.current",
+                "--format=csv,noheader,nounits",
+            ],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+    except Exception:
+        return []
+    metrics = []
+    for line in out.splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 10:
+            continue
+        def _flt(v: str) -> float:
+            try:
+                return float(v)
+            except ValueError:
+                return 0.0
+        metrics.append({
+            "index": parts[0],
+            "addr": parts[1],
+            "model": parts[2],
+            "util_pct": _flt(parts[3]),
+            "mem_used_mb": _flt(parts[4]),
+            "mem_total_mb": _flt(parts[5]),
+            "temp_c": _flt(parts[6]),
+            "compute_cap": parts[7],
+            "pcie_gen": parts[8],
+            "pcie_width": parts[9],
+        })
+    return metrics
+
+
+def run_gpu_burn_in(run_stress: bool = False) -> dict:
+    """Verifica salud térmica, link PCIe y compute capability al enrolar."""
+    metrics = collect_gpu_metrics()
+    if not metrics:
+        return {"present": False, "gpu_pcie_ok": True, "gpu_burn_ok": True, "gpu_compute_cap": ""}
+    caps = sorted({m["compute_cap"] for m in metrics if m.get("compute_cap")})
+    min_cc = caps[0] if caps else ""
+    thermal_ok = all(m["temp_c"] < 88.0 for m in metrics)
+    pcie_ok = all(int(float(m.get("pcie_width") or 0)) >= 4 or m.get("pcie_width") in ("", "N/A") for m in metrics)
+    burn_ok = thermal_ok and pcie_ok
+    if run_stress and burn_ok:
+        gburn = shutil.which("gpu-burn") or shutil.which("gpu_burn")
+        if gburn:
+            try:
+                rc = subprocess.run([gburn, "5"], capture_output=True, timeout=20).returncode
+                burn_ok = (rc == 0)
+            except Exception:
+                burn_ok = False
+    return {
+        "present": True,
+        "gpu_compute_cap": min_cc,
+        "gpu_pcie_ok": pcie_ok,
+        "gpu_burn_ok": burn_ok,
+        "gpus": metrics,
+    }
+
+
+def _find_iso_tool() -> Optional[str]:
+    for tool in ("genisoimage", "mkisofs", "xorriso", "cloud-localds"):
+        p = shutil.which(tool)
+        if p:
+            return tool
+    return None
+
+
+def run_preflight(vm_dir: Optional[str] = None, base_image: Optional[str] = None) -> dict:
+    """Inspecciona capacidades reales del host antes de enrolar o correr VMs."""
+    system = platform.system().lower()
+    arch = platform.machine()
+    cpu = _detect_cpu_count()
+    ram_mb = _detect_ram_mb()
+    vm_path = Path(vm_dir or os.environ.get("NUBECITA_VM_DIR", "/var/lib/nubecita/vms"))
+    disk_gb = _detect_disk_free_gb(vm_path)
+    img_path = Path(base_image or os.environ.get(
+        "NUBECITA_BASE_IMAGE", "/var/lib/nubecita/images/ubuntu-24.04.qcow2"
+    ))
+    gpus = detect_gpus()
+    gpu_check = run_gpu_burn_in(run_stress=os.environ.get("NUBECITA_GPU_BURN", "0") == "1")
+
+    kvm_exists = os.path.exists("/dev/kvm")
+    kvm_rw = kvm_exists and os.access("/dev/kvm", os.R_OK | os.W_OK)
+    qemu_bin = shutil.which("qemu-system-x86_64") or shutil.which("qemu-system-aarch64")
+    qemu_img = shutil.which("qemu-img")
+    iso_tool = _find_iso_tool()
+
+    checks = []
+    if system == "linux":
+        checks.append({
+            "name": "kvm",
+            "ok": kvm_rw,
+            "detail": "/dev/kvm accesible" if kvm_rw else (
+                "/dev/kvm existe sin permisos RW (agregá usuario al grupo kvm)"
+                if kvm_exists else "/dev/kvm no disponible (virtualización anidada o BIOS)"
+            ),
+        })
+        checks.append({
+            "name": "qemu",
+            "ok": bool(qemu_bin and qemu_img),
+            "detail": f"{qemu_bin} + {qemu_img}" if (qemu_bin and qemu_img) else "falta qemu-system-x86_64 o qemu-img",
+        })
+        checks.append({
+            "name": "cloud_init_iso",
+            "ok": bool(iso_tool),
+            "detail": iso_tool or "falta genisoimage / xorriso / cloud-localds",
+        })
+        checks.append({
+            "name": "base_image",
+            "ok": img_path.exists(),
+            "detail": str(img_path) if img_path.exists() else f"no encontrada ({img_path})",
+        })
+        runtime_detected = "kvm" if kvm_rw else "qemu-tcg"
+        ready = bool(kvm_rw and qemu_bin and qemu_img and iso_tool)
+    elif system == "darwin":
+        limactl = shutil.which("limactl")
+        checks.append({
+            "name": "lima",
+            "ok": bool(limactl),
+            "detail": limactl or "instalar Lima (brew install lima)",
+        })
+        runtime_detected = "lima"
+        ready = bool(limactl)
+    elif system == "windows":
+        runtime_detected = "hyperv"
+        checks.append({"name": "hyperv", "ok": True, "detail": "requiere módulo Hyper-V habilitado"})
+        ready = True
+    else:
+        runtime_detected = "unknown"
+        ready = False
+
+    return {
+        "ok": ready,
+        "os": system,
+        "arch": arch,
+        "cpu": cpu,
+        "ram_mb": ram_mb,
+        "disk_gb": disk_gb,
+        "gpus": gpus,
+        "runtime": runtime_detected,
+        "checks": checks,
+        "capabilities": {
+            "kvm": kvm_rw,
+            "qemu": bool(qemu_bin),
+            "qemu_img": bool(qemu_img),
+            "iso_tool": iso_tool or "",
+            "base_image_present": img_path.exists(),
+            "gpu_count": len(gpus),
+            "gpu_compute_cap": gpu_check.get("gpu_compute_cap", ""),
+            "gpu_pcie_ok": gpu_check.get("gpu_pcie_ok", True),
+            "gpu_burn_ok": gpu_check.get("gpu_burn_ok", True),
+            "reverse_tunnel": True,
+        },
+    }
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -39,31 +305,24 @@ class Runtime(Protocol):
     """Interfaz para runtimes de VMs (KVM, Hyper-V, Lima, Fake)."""
 
     def create(self, vmid: int, spec: dict) -> dict:
-        """Crea una VM según spec. Devuelve {vmid, status}."""
         ...
 
     def start(self, vmid: int) -> dict:
-        """Arranca una VM."""
         ...
 
     def stop(self, vmid: int) -> dict:
-        """Detiene una VM."""
         ...
 
     def delete(self, vmid: int) -> dict:
-        """Elimina una VM."""
         ...
 
     def status(self, vmid: int) -> str:
-        """Estado de una VM: running|stopped|absent."""
         ...
 
     def inventory(self) -> Dict[str, str]:
-        """Inventario de VMs: {vmid: status}."""
         ...
 
     def free_capacity(self) -> dict:
-        """Capacidad libre: {cpu_free, ram_free_mb, disk_free_gb, gpus}."""
         ...
 
 
@@ -72,6 +331,7 @@ class FakeRuntime:
 
     def __init__(self):
         self._vms: Dict[int, str] = {}  # vmid -> status
+        self._specs: Dict[int, dict] = {}
         self._capacity = {
             "cpu_total": 8,
             "ram_total_mb": 16384,
@@ -84,12 +344,16 @@ class FakeRuntime:
             "disk_gb": 0
         }
 
+    def ssh_port_for_vm(self, vmid: int) -> int:
+        return VM_SSH_BASE_PORT + (int(vmid) - VM_ID_BASE)
+
     def create(self, vmid: int, spec: dict) -> dict:
         cpu = spec.get("cpu", 1)
         ram_mb = spec.get("ram_mb", 1024)
         disk_gb = spec.get("disk_gb", 10)
 
         self._vms[vmid] = "running"
+        self._specs[vmid] = dict(spec)
         self._allocated["cpu"] += cpu
         self._allocated["ram_mb"] += ram_mb
         self._allocated["disk_gb"] += disk_gb
@@ -107,6 +371,12 @@ class FakeRuntime:
             return {"vmid": vmid, "error": "not found"}
         self._vms[vmid] = "stopped"
         return {"vmid": vmid, "status": "stopped"}
+
+    def restart(self, vmid: int) -> dict:
+        if vmid not in self._vms:
+            return {"vmid": vmid, "error": "not found"}
+        self._vms[vmid] = "running"
+        return {"vmid": vmid, "status": "running"}
 
     def suspend(self, vmid: int) -> dict:
         """W6: Suspende (pausa) una VM running."""
@@ -126,8 +396,40 @@ class FakeRuntime:
         self._vms[vmid] = "running"
         return {"vmid": vmid, "status": "running"}
 
+    def export_vm(self, vmid: int, dest_path: str = "") -> dict:
+        if vmid not in self._vms:
+            return {"vmid": vmid, "error": "not found"}
+        out = dest_path or os.path.join(tempfile.gettempdir(), f"nubecita-agent-vm-{vmid}.qcow2")
+        with open(out, "wb") as f:
+            f.write(b"QFI\xfb" + (3).to_bytes(4, "big") + b"\x00" * 64)
+        return {"vmid": vmid, "format": "qcow2", "path": out, "size_bytes": os.path.getsize(out)}
+
+    def update_ssh_keys(self, vmid: int, keys: list[str]) -> dict:
+        if vmid not in self._vms:
+            return {"vmid": vmid, "error": "not found"}
+        self._specs.setdefault(vmid, {})["ssh_keys"] = list(keys)
+        return {"vmid": vmid, "ok": True}
+
+    def claim_gpu(self, prefer_model: str = "") -> dict:
+        for g in self._capacity.get("gpus", []):
+            if g.get("in_use_by") is None:
+                if not prefer_model or prefer_model.lower() in (g.get("model", "").lower()):
+                    g["in_use_by"] = "claimed"
+                    return {"mapping_id": g.get("addr") or g.get("uuid") or "gpu-0", "gpu": dict(g)}
+        return {"error": "no free gpu"}
+
+    def release_gpu(self, mapping_id: str) -> dict:
+        for g in self._capacity.get("gpus", []):
+            if mapping_id in (g.get("addr"), g.get("uuid"), "gpu-0"):
+                g["in_use_by"] = None
+        return {"ok": True}
+
     def delete(self, vmid: int) -> dict:
         if vmid in self._vms:
+            spec = self._specs.pop(vmid, {})
+            self._allocated["cpu"] = max(0, self._allocated["cpu"] - spec.get("cpu", 0))
+            self._allocated["ram_mb"] = max(0, self._allocated["ram_mb"] - spec.get("ram_mb", 0))
+            self._allocated["disk_gb"] = max(0, self._allocated["disk_gb"] - spec.get("disk_gb", 0))
             del self._vms[vmid]
         return {"vmid": vmid, "status": "deleted"}
 
@@ -139,9 +441,9 @@ class FakeRuntime:
 
     def free_capacity(self) -> dict:
         return {
-            "cpu_free": self._capacity["cpu_total"] - self._allocated["cpu"],
-            "ram_free_mb": self._capacity["ram_total_mb"] - self._allocated["ram_mb"],
-            "disk_free_gb": self._capacity["disk_total_gb"] - self._allocated["disk_gb"],
+            "cpu_free": max(0, self._capacity["cpu_total"] - self._allocated["cpu"]),
+            "ram_free_mb": max(0, self._capacity["ram_total_mb"] - self._allocated["ram_mb"]),
+            "disk_free_gb": max(0, self._capacity["disk_total_gb"] - self._allocated["disk_gb"]),
             "gpus": self._capacity["gpus"]
         }
 
@@ -150,7 +452,8 @@ class QemuRuntime:
     """Runtime para Linux con KVM/QEMU.
 
     Crea VMs con qemu-system-x86_64 usando discos qcow2 overlay sobre
-    una imagen base cloud-init.
+    una imagen base cloud-init, persiste spec.json para reinicios y recupera
+    PIDs si el agente se reinicia.
     """
 
     def __init__(self, base_image: str = None, vm_dir: str = None):
@@ -161,8 +464,12 @@ class QemuRuntime:
             "NUBECITA_VM_DIR", "/var/lib/nubecita/vms"
         ))
         self._vm_dir.mkdir(parents=True, exist_ok=True)
-        self._pids: Dict[int, int] = {}  # vmid -> pid
-        self._paused: Dict[int, bool] = {}  # vmid -> paused state
+        self._pids: Dict[int, int] = {}
+        self._paused: Dict[int, bool] = {}
+        self._gpu_claims: Dict[str, str] = {}  # mapping_id -> "claimed" or vmid
+
+    def ssh_port_for_vm(self, vmid: int) -> int:
+        return VM_SSH_BASE_PORT + (int(vmid) - VM_ID_BASE)
 
     def _vm_path(self, vmid: int) -> Path:
         return self._vm_dir / f"vm-{vmid}"
@@ -176,9 +483,38 @@ class QemuRuntime:
     def _pid_file(self, vmid: int) -> Path:
         return self._vm_path(vmid) / "qemu.pid"
 
+    def _spec_file(self, vmid: int) -> Path:
+        return self._vm_path(vmid) / "spec.json"
+
     def _qmp_socket(self, vmid: int) -> Path:
         """Path del socket QMP de una VM."""
         return self._vm_path(vmid) / "qmp.sock"
+
+    def _load_spec(self, vmid: int) -> dict:
+        sf = self._spec_file(vmid)
+        if sf.exists():
+            try:
+                return json.loads(sf.read_text())
+            except Exception:
+                pass
+        return {}
+
+    def _save_spec(self, vmid: int, spec: dict) -> None:
+        self._spec_file(vmid).write_text(json.dumps(spec, indent=2))
+
+    def _load_pid(self, vmid: int) -> Optional[int]:
+        pid = self._pids.get(vmid)
+        if pid:
+            return pid
+        pf = self._pid_file(vmid)
+        if pf.exists():
+            try:
+                pid = int(pf.read_text().strip())
+                self._pids[vmid] = pid
+                return pid
+            except Exception:
+                pass
+        return None
 
     def _qemu_argv(self, vmid: int, spec: dict) -> list:
         """Genera el argv de qemu-system-x86_64."""
@@ -188,11 +524,9 @@ class QemuRuntime:
         cloudinit_path = str(self._cloudinit_path(vmid))
         pid_file = str(self._pid_file(vmid))
         qmp_sock = str(self._qmp_socket(vmid))
+        ssh_port = self.ssh_port_for_vm(vmid)
 
-        # SSH port forwarding: 2200 + vmid - 6100
-        ssh_port = 2200 + (vmid - 6100)
-
-        return [
+        argv = [
             "qemu-system-x86_64",
             "-enable-kvm",
             "-cpu", "host",
@@ -200,17 +534,21 @@ class QemuRuntime:
             "-m", str(ram_mb),
             "-drive", f"file={disk_path},format=qcow2,if=virtio",
             "-cdrom", cloudinit_path,
-            "-netdev", f"user,id=net0,hostfwd=tcp::{ssh_port}-:22",
+            "-netdev", f"user,id=net0,hostfwd=tcp:127.0.0.1:{ssh_port}-:22",
             "-device", "virtio-net-pci,netdev=net0",
             "-nographic",
             "-pidfile", pid_file,
             "-daemonize",
             "-qmp", f"unix:{qmp_sock},server,nowait",
         ]
+        # VFIO PCI passthrough si se pasó mapping_id PCI válido (0000:xx:yy.z)
+        mapping_id = spec.get("mapping_id")
+        if mapping_id and ":" in str(mapping_id) and "." in str(mapping_id):
+            argv.extend(["-device", f"vfio-pci,host={mapping_id}"])
+        return argv
 
     def _create_overlay_disk(self, vmid: int, size_gb: int):
         """Crea un disco qcow2 overlay sobre la imagen base."""
-        import subprocess
         disk_path = self._disk_path(vmid)
         subprocess.run([
             "qemu-img", "create", "-f", "qcow2",
@@ -220,18 +558,15 @@ class QemuRuntime:
 
     def _create_cloudinit_iso(self, vmid: int, spec: dict):
         """Crea el ISO de cloud-init con las SSH keys."""
-        import subprocess
         vm_path = self._vm_path(vmid)
         meta_data = vm_path / "meta-data"
         user_data = vm_path / "user-data"
 
-        # meta-data
         meta_data.write_text(f"instance-id: vm-{vmid}\nlocal-hostname: vm-{vmid}\n")
 
-        # user-data con SSH keys
         ssh_keys = spec.get("ssh_keys", [])
         if isinstance(ssh_keys, str):
-            ssh_keys = [ssh_keys]
+            ssh_keys = [k for k in ssh_keys.splitlines() if k.strip()]
 
         user_data_content = "#cloud-config\n"
         if ssh_keys:
@@ -240,58 +575,129 @@ class QemuRuntime:
                 user_data_content += f"  - {key}\n"
         user_data.write_text(user_data_content)
 
-        # Crear ISO
         iso_path = self._cloudinit_path(vmid)
-        subprocess.run([
-            "genisoimage", "-output", str(iso_path),
-            "-volid", "cidata", "-joliet", "-rock",
-            str(meta_data), str(user_data)
-        ], check=True, capture_output=True)
+        tool = _find_iso_tool() or "genisoimage"
+        if tool == "cloud-localds":
+            subprocess.run([tool, str(iso_path), str(user_data), str(meta_data)],
+                           check=True, capture_output=True)
+        elif tool == "xorriso":
+            subprocess.run([
+                tool, "-as", "mkisofs", "-output", str(iso_path),
+                "-volid", "cidata", "-joliet", "-rock",
+                str(meta_data), str(user_data)
+            ], check=True, capture_output=True)
+        else:
+            subprocess.run([
+                tool, "-output", str(iso_path),
+                "-volid", "cidata", "-joliet", "-rock",
+                str(meta_data), str(user_data)
+            ], check=True, capture_output=True)
 
     def create(self, vmid: int, spec: dict) -> dict:
         """Crea y arranca una VM QEMU."""
-        import subprocess
-
         vm_path = self._vm_path(vmid)
         vm_path.mkdir(parents=True, exist_ok=True)
+        self._save_spec(vmid, spec)
 
-        # Crear disco overlay
         self._create_overlay_disk(vmid, spec.get("disk_gb", 10))
-
-        # Crear cloud-init ISO
         self._create_cloudinit_iso(vmid, spec)
 
-        # Arrancar QEMU
         argv = self._qemu_argv(vmid, spec)
         subprocess.run(argv, check=True, capture_output=True)
 
-        # Leer PID
         pid_file = self._pid_file(vmid)
         if pid_file.exists():
             self._pids[vmid] = int(pid_file.read_text().strip())
+        self._paused[vmid] = False
+        if spec.get("mapping_id"):
+            self._gpu_claims[str(spec["mapping_id"])] = str(vmid)
 
-        return {"vmid": vmid, "status": "running", "argv": argv}
+        return {"vmid": vmid, "status": "running", "ssh_port": self.ssh_port_for_vm(vmid)}
 
     def start(self, vmid: int) -> dict:
-        """Arranca una VM detenida."""
-        # TODO: implementar start de VM detenida
-        return {"vmid": vmid, "status": "running"}
+        """Arranca una VM detenida desde su disco + cloud-init existentes."""
+        st = self.status(vmid)
+        if st == "absent":
+            return {"vmid": vmid, "error": "not found"}
+        if st == "running":
+            return {"vmid": vmid, "status": "running"}
+        if st == "paused":
+            return self.resume(vmid)
+
+        spec = self._load_spec(vmid)
+        if not self._disk_path(vmid).exists():
+            return {"vmid": vmid, "error": "disk missing"}
+        argv = self._qemu_argv(vmid, spec)
+        subprocess.run(argv, check=True, capture_output=True)
+        pid_file = self._pid_file(vmid)
+        if pid_file.exists():
+            self._pids[vmid] = int(pid_file.read_text().strip())
+        self._paused[vmid] = False
+        return {"vmid": vmid, "status": "running", "ssh_port": self.ssh_port_for_vm(vmid)}
 
     def stop(self, vmid: int) -> dict:
-        """Detiene una VM (SIGTERM al proceso QEMU)."""
-        import signal
-        pid = self._pids.get(vmid)
+        """Detiene una VM (SIGTERM al proceso QEMU y limpia QMP)."""
+        pid = self._load_pid(vmid)
         if pid:
             try:
                 os.kill(pid, signal.SIGTERM)
+                for _ in range(25):
+                    try:
+                        os.kill(pid, 0)
+                        time.sleep(0.2)
+                    except ProcessLookupError:
+                        break
             except ProcessLookupError:
                 pass
-            del self._pids[vmid]
+            self._pids.pop(vmid, None)
+        self._paused.pop(vmid, None)
         return {"vmid": vmid, "status": "stopped"}
+
+    def restart(self, vmid: int) -> dict:
+        """Reinicia una VM (stop + start)."""
+        if self.status(vmid) == "absent":
+            return {"vmid": vmid, "error": "not found"}
+        self.stop(vmid)
+        return self.start(vmid)
+
+    def export_vm(self, vmid: int, dest_path: str = "") -> dict:
+        """Exporta el disco qcow2 de la VM (tested exit capability)."""
+        disk = self._vm_path(vmid) / "disk.qcow2"
+        if not disk.exists():
+            return {"vmid": vmid, "error": "disk not found"}
+        out = dest_path or os.path.join(tempfile.gettempdir(), f"nubecita-agent-vm-{vmid}.qcow2")
+        shutil.copy2(str(disk), out)
+        return {"vmid": vmid, "format": "qcow2", "path": out, "size_bytes": os.path.getsize(out)}
+
+    def update_ssh_keys(self, vmid: int, keys: list[str]) -> dict:
+        """Actualiza el ISO cloud-init con las nuevas SSH keys."""
+        if not self._vm_path(vmid).exists():
+            return {"vmid": vmid, "error": "not found"}
+        spec = self._load_spec(vmid)
+        spec["ssh_keys"] = list(keys)
+        self._save_spec(vmid, spec)
+        self._create_cloudinit_iso(vmid, spec)
+        return {"vmid": vmid, "ok": True}
+
+    def claim_gpu(self, prefer_model: str = "") -> dict:
+        gpus = self.free_capacity().get("gpus", [])
+        for g in gpus:
+            if g.get("in_use_by") is None:
+                if not prefer_model or prefer_model.lower() in (g.get("model", "").lower()):
+                    mid = g.get("addr") or g.get("uuid")
+                    self._gpu_claims[str(mid)] = "claimed"
+                    return {"mapping_id": mid, "gpu": g}
+        return {"error": "no free gpu"}
+
+    def release_gpu(self, mapping_id: str) -> dict:
+        self._gpu_claims.pop(str(mapping_id), None)
+        return {"ok": True}
 
     def delete(self, vmid: int) -> dict:
         """Elimina una VM y sus archivos."""
-        import shutil
+        spec = self._load_spec(vmid)
+        if spec.get("mapping_id"):
+            self._gpu_claims.pop(str(spec["mapping_id"]), None)
         self.stop(vmid)
         vm_path = self._vm_path(vmid)
         if vm_path.exists():
@@ -299,10 +705,7 @@ class QemuRuntime:
         return {"vmid": vmid, "status": "deleted"}
 
     def _qmp(self, vmid: int, cmd: str) -> dict:
-        """Envía un comando QMP a una VM y devuelve la respuesta.
-
-        W6.1: Implementación del protocolo QMP sobre socket Unix.
-        """
+        """Envía un comando QMP a una VM y devuelve la respuesta."""
         qmp_sock = self._qmp_socket(vmid)
         if not qmp_sock.exists():
             return {"error": f"QMP socket not found: {qmp_sock}"}
@@ -311,15 +714,10 @@ class QemuRuntime:
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             sock.settimeout(5)
             sock.connect(str(qmp_sock))
-
-            # QMP greeting: leer el banner inicial
-            greeting = sock.recv(4096)
-
-            # Negociar capacidades
+            sock.recv(4096)
             sock.sendall(b'{"execute": "qmp_capabilities"}\n')
             sock.recv(4096)
 
-            # Enviar el comando
             if cmd == "stop":
                 sock.sendall(b'{"execute": "stop"}\n')
             elif cmd == "cont":
@@ -327,9 +725,9 @@ class QemuRuntime:
             elif cmd == "query-status":
                 sock.sendall(b'{"execute": "query-status"}\n')
             else:
+                sock.close()
                 return {"error": f"unknown QMP command: {cmd}"}
 
-            # Leer respuesta
             resp = sock.recv(4096)
             sock.close()
             return json.loads(resp.decode())
@@ -355,68 +753,62 @@ class QemuRuntime:
         return result
 
     def status(self, vmid: int) -> str:
-        """Estado de una VM."""
-        pid = self._pids.get(vmid)
+        """Estado de una VM (recuperando PID desde disco si hace falta)."""
+        pid = self._load_pid(vmid)
         if pid:
             try:
-                os.kill(pid, 0)  # Check if process exists
-                # W6.1: Check if paused via QMP or state cache
-                if self._paused.get(vmid):
+                os.kill(pid, 0)
+                if getattr(self, "_paused", {}).get(vmid):
                     return "paused"
                 return "running"
             except ProcessLookupError:
-                del self._pids[vmid]
-                self._paused.pop(vmid, None)
+                self._pids.pop(vmid, None)
+                if hasattr(self, "_paused"):
+                    self._paused.pop(vmid, None)
                 return "stopped"
-        vm_path = self._vm_path(vmid)
-        if vm_path.exists():
+        if self._vm_path(vmid).exists():
             return "stopped"
         return "absent"
 
     def inventory(self) -> Dict[str, str]:
         """Inventario de VMs."""
         result = {}
+        if not self._vm_dir.exists():
+            return result
         for vm_dir in self._vm_dir.iterdir():
-            if vm_dir.name.startswith("vm-"):
-                vmid = int(vm_dir.name[3:])
+            if vm_dir.is_dir() and vm_dir.name.startswith("vm-"):
+                try:
+                    vmid = int(vm_dir.name[3:])
+                except ValueError:
+                    continue
                 result[str(vmid)] = self.status(vmid)
         return result
 
     def free_capacity(self) -> dict:
-        """Capacidad libre (simplificado: lee /proc/meminfo, etc.)."""
-        import shutil
+        """Capacidad libre descontando VMs activas y detectando GPUs reales."""
+        cpu_total = _detect_cpu_count()
+        ram_avail_mb = _detect_ram_free_mb()
+        disk_free_gb = _detect_disk_free_gb(self._vm_dir)
 
-        # CPU: número de cores
-        try:
-            with open("/proc/cpuinfo") as f:
-                cpu_total = sum(1 for line in f if line.startswith("processor"))
-        except Exception:
-            cpu_total = 1
+        used_cpu = 0
+        used_ram_mb = 0
+        for vid_str, st in self.inventory().items():
+            if st in ("running", "paused"):
+                spec = self._load_spec(int(vid_str))
+                used_cpu += int(spec.get("cpu", 1))
+                used_ram_mb += int(spec.get("ram_mb", 0))
 
-        # RAM: libre
-        try:
-            with open("/proc/meminfo") as f:
-                for line in f:
-                    if line.startswith("MemAvailable:"):
-                        ram_free_kb = int(line.split()[1])
-                        break
-                else:
-                    ram_free_kb = 1024 * 1024
-        except Exception:
-            ram_free_kb = 1024 * 1024
-
-        # Disco: espacio libre en vm_dir
-        try:
-            disk_stat = shutil.disk_usage(self._vm_dir)
-            disk_free_gb = disk_stat.free // (1024 ** 3)
-        except Exception:
-            disk_free_gb = 10
+        gpus = detect_gpus()
+        for g in gpus:
+            mid = str(g.get("addr") or g.get("uuid") or "")
+            if mid in self._gpu_claims:
+                g["in_use_by"] = self._gpu_claims[mid]
 
         return {
-            "cpu_free": cpu_total,  # Simplificado: reporta total
-            "ram_free_mb": ram_free_kb // 1024,
+            "cpu_free": max(0, cpu_total - used_cpu),
+            "ram_free_mb": max(0, ram_avail_mb),
             "disk_free_gb": disk_free_gb,
-            "gpus": []
+            "gpus": gpus,
         }
 
 
@@ -427,11 +819,6 @@ class QemuRuntime:
 class OwnerPolicy(Protocol):
     """Protocolo para detectar si el dueño de la máquina está activo."""
     def state(self) -> Tuple[bool, str]:
-        """Devuelve (owner_active, reason).
-
-        owner_active: True si el dueño está usando la máquina
-        reason: "idle_off" | "schedule" | "manual" | descripción
-        """
         ...
 
 
@@ -442,10 +829,7 @@ class IdleOwnerPolicy:
 
 
 class ManualFlag:
-    """Policy basada en un archivo flag: pause-now lo crea, resume-now lo borra.
-
-    El archivo flag vive en CONFIG_DIR/owner_active.flag.
-    """
+    """Policy basada en un archivo flag: pause-now lo crea, resume-now lo borra."""
     def __init__(self, flag_path: Path = None):
         self._flag = flag_path or (CONFIG_DIR / "owner_active.flag")
 
@@ -453,12 +837,10 @@ class ManualFlag:
         return (self._flag.exists(), "manual")
 
     def pause(self) -> None:
-        """Crea el flag (dueño activo)."""
         self._flag.parent.mkdir(parents=True, exist_ok=True)
         self._flag.write_text("1")
 
     def resume(self) -> None:
-        """Borra el flag (dueño inactivo)."""
         try:
             self._flag.unlink()
         except FileNotFoundError:
@@ -466,11 +848,7 @@ class ManualFlag:
 
 
 class Schedule:
-    """Policy basada en ventanas horarias configurables.
-
-    windows: lista de (hora_inicio, hora_fin) en formato 24h local.
-    Ej: [(9, 18), (20, 22)] = activo de 9-18h y 20-22h.
-    """
+    """Policy basada en ventanas horarias configurables [(hora_inicio, hora_fin)]."""
     def __init__(self, windows: list = None):
         self._windows = windows or []
 
@@ -478,37 +856,34 @@ class Schedule:
         if not self._windows:
             return (False, "schedule_empty")
         import datetime
-        now = datetime.datetime.now()
-        hour = now.hour
+        hour = datetime.datetime.now().hour
         for start, end in self._windows:
-            if start <= hour < end:
-                return (True, "schedule")
+            if start <= end:
+                if start <= hour < end:
+                    return (True, "schedule")
+            else:
+                if hour >= start or hour < end:
+                    return (True, "schedule")
         return (False, "schedule_off")
 
 
 class LinuxIdle:
-    """Policy que detecta actividad via loginctl o /proc.
-
-    Best-effort: si no puede medir, devuelve inactivo y loggea.
-    """
+    """Policy que detecta actividad via loginctl / X11 / /proc."""
     def __init__(self, idle_seconds: int = 300):
         self._idle_seconds = idle_seconds
 
     def state(self) -> Tuple[bool, str]:
         try:
-            # Intentar con loginctl
             result = subprocess.run(
                 ["loginctl", "list-sessions", "--no-legend"],
                 capture_output=True, text=True, timeout=5
             )
             if result.returncode == 0 and result.stdout.strip():
-                # Hay sesiones activas
                 return (True, "linux_session")
         except Exception:
             pass
 
         try:
-            # Fallback: check /proc/loadavg
             with open("/proc/loadavg") as f:
                 load = float(f.read().split()[0])
             if load > 0.5:
@@ -520,10 +895,7 @@ class LinuxIdle:
 
 
 class Combined:
-    """Combina múltiples policies: cualquiera activo => activo.
-
-    La reason es la del primero activo encontrado.
-    """
+    """Combina múltiples policies: cualquiera activo => activo."""
     def __init__(self, policies: list):
         self._policies = policies
 
@@ -533,6 +905,154 @@ class Combined:
             if active:
                 return (True, reason)
         return (False, "idle_off")
+
+
+def parse_schedule_windows(spec: str) -> list[tuple[int, int]]:
+    """Convierte '9-18,20-22' en [(9, 18), (20, 22)]."""
+    windows = []
+    for part in (spec or "").split(","):
+        part = part.strip()
+        if not part or "-" not in part:
+            continue
+        a, b = part.split("-", 1)
+        try:
+            windows.append((int(a), int(b)))
+        except ValueError:
+            continue
+    return windows
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Stdlib RFC 6455 WebSocket Client (for Reverse SSH Tunnel)
+# ═══════════════════════════════════════════════════════════════════════════
+
+class _WsClient:
+    """Cliente WebSocket RFC 6455 mínimo en stdlib (soporta ws:// y wss://)."""
+
+    def __init__(self, sock: socket.socket):
+        self.sock = sock
+        self._send_lock = threading.Lock()
+        self._buf = bytearray()
+
+    @classmethod
+    def connect(cls, url: str, headers: dict, timeout: float = 15.0) -> "_WsClient":
+        parsed = urllib.parse.urlparse(url)
+        use_ssl = parsed.scheme in ("wss", "https")
+        host = parsed.hostname
+        port = parsed.port or (443 if use_ssl else 80)
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+
+        raw = socket.create_connection((host, port), timeout=timeout)
+        if use_ssl:
+            ctx = ssl.create_default_context()
+            raw = ctx.wrap_socket(raw, server_hostname=host)
+        raw.settimeout(60.0)
+
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        req_lines = [
+            f"GET {path} HTTP/1.1",
+            f"Host: {host}:{port}",
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            f"Sec-WebSocket-Key: {key}",
+            "Sec-WebSocket-Version: 13",
+        ]
+        for k, v in (headers or {}).items():
+            req_lines.append(f"{k}: {v}")
+        req_lines.append("")
+        req_lines.append("")
+        raw.sendall("\r\n".join(req_lines).encode("ascii"))
+
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = raw.recv(4096)
+            if not chunk:
+                raw.close()
+                raise ConnectionError("WebSocket handshake closed unexpectedly")
+            buf += chunk
+        head, rest = buf.split(b"\r\n\r\n", 1)
+        status_line = head.split(b"\r\n", 1)[0].decode("latin1")
+        if "101" not in status_line:
+            raw.close()
+            raise ConnectionError(f"WebSocket handshake failed: {status_line}")
+
+        client = cls(raw)
+        if rest:
+            client._buf.extend(rest)
+        return client
+
+    def _read_exact(self, n: int) -> bytes:
+        while len(self._buf) < n:
+            chunk = self.sock.recv(max(4096, n - len(self._buf)))
+            if not chunk:
+                raise EOFError("WebSocket EOF")
+            self._buf.extend(chunk)
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
+
+    def _send_frame(self, opcode: int, payload: bytes) -> None:
+        mask_key = os.urandom(4)
+        length = len(payload)
+        header = bytearray([0x80 | (opcode & 0x0F)])
+        if length < 126:
+            header.append(0x80 | length)
+        elif length < 65536:
+            header.append(0x80 | 126)
+            header.extend(struct.pack("!H", length))
+        else:
+            header.append(0x80 | 127)
+            header.extend(struct.pack("!Q", length))
+        header.extend(mask_key)
+        masked = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
+        with self._send_lock:
+            self.sock.sendall(bytes(header) + masked)
+
+    def send_text(self, text: str) -> None:
+        self._send_frame(0x1, text.encode("utf-8"))
+
+    def send_pong(self, data: bytes = b"") -> None:
+        self._send_frame(0xA, data)
+
+    def recv_text(self) -> Optional[str]:
+        chunks = []
+        while True:
+            b1, b2 = self._read_exact(2)
+            fin = bool(b1 & 0x80)
+            opcode = b1 & 0x0F
+            masked = bool(b2 & 0x80)
+            length = b2 & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", self._read_exact(2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", self._read_exact(8))[0]
+            mask_key = self._read_exact(4) if masked else None
+            payload = self._read_exact(length)
+            if mask_key:
+                payload = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
+
+            if opcode == 0x8:  # close
+                return None
+            if opcode == 0x9:  # ping
+                self.send_pong(payload)
+                continue
+            if opcode == 0xA:  # pong
+                continue
+            chunks.append(payload)
+            if fin:
+                return b"".join(chunks).decode("utf-8", errors="replace")
+
+    def close(self) -> None:
+        try:
+            self._send_frame(0x8, b"")
+        except Exception:
+            pass
+        try:
+            self.sock.close()
+        except Exception:
+            pass
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -545,10 +1065,10 @@ def _http_request(method: str, url: str, headers: dict = None, body: dict = None
     import urllib.request
     import urllib.error
 
-    headers = headers or {}
+    headers = dict(headers or {})
     headers["Content-Type"] = "application/json"
 
-    data = json.dumps(body).encode() if body else None
+    data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
 
     try:
@@ -567,15 +1087,16 @@ class Agent:
     """Agente nubecita que se comunica con el servidor."""
 
     def __init__(self, server: str, node_id: str, credential: str, runtime: Runtime,
-                 advertise_host: str = None, owner_policy=None):
+                 advertise_host: str = None, owner_policy=None, tunnel_enabled: bool = False):
         self.server = server.rstrip("/")
         self.node_id = node_id
         self.credential = credential
         self.runtime = runtime
         self._running = False
-        self._advertise_host = advertise_host  # W5.1: IP de salida advertida
-        # W6.1: policy para detectar si el dueño está usando la máquina
+        self._advertise_host = advertise_host
         self._owner_policy = owner_policy if owner_policy is not None else IdleOwnerPolicy()
+        self._tunnel_enabled = tunnel_enabled
+        self._tunnel_thread: Optional[threading.Thread] = None
 
     def _headers(self) -> dict:
         return {"Authorization": f"Bearer {self.credential}"}
@@ -583,22 +1104,17 @@ class Agent:
     def _url(self, path: str) -> str:
         return f"{self.server}{path}"
 
-    def _detect_outbound_ip(self) -> str:
-        """W5.1: Detecta la IP de salida real usando el truco del socket UDP.
+    def _ws_tunnel_url(self) -> str:
+        parsed = urllib.parse.urlparse(self.server)
+        scheme = "wss" if parsed.scheme == "https" else "ws"
+        return f"{scheme}://{parsed.netloc}{parsed.path.rstrip('/')}/agent/tunnel"
 
-        Conecta un socket UDP al server_host (sin enviar nada); getsockname()
-        devuelve la IP local que el kernel eligió para esa ruta. No requiere
-        que el destino esté reachable.
-        """
-        import socket
-        import urllib.parse
+    def _detect_outbound_ip(self) -> str:
         try:
-            # Parsear el host del servidor
             parsed = urllib.parse.urlparse(self.server)
             server_host = parsed.hostname or "8.8.8.8"
             server_port = parsed.port or (443 if parsed.scheme == "https" else 80)
 
-            # Crear socket UDP (no envía nada, solo determina la ruta)
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             try:
                 s.connect((server_host, server_port))
@@ -607,30 +1123,159 @@ class Agent:
                 s.close()
             return ip
         except Exception:
-            return "0.0.0.0"  # Fallback si falla
+            return "0.0.0.0"
 
-    def _get_ssh_reach(self) -> dict:
-        """W5.1: Genera ssh_reach con la IP de salida real.
+    def _allowed_tunnel_ports(self) -> set[int]:
+        """Solo permite abrir túneles hacia puertos SSH de VMs vivas de ESTE runtime."""
+        ports = set()
+        port_fn = getattr(self.runtime, "ssh_port_for_vm", None)
+        for vmid_str, st in self.runtime.inventory().items():
+            if st == "absent":
+                continue
+            try:
+                vid = int(vmid_str)
+            except ValueError:
+                continue
+            if callable(port_fn):
+                ports.add(int(port_fn(vid)))
+            else:
+                ports.add(VM_SSH_BASE_PORT + (vid - VM_ID_BASE))
+        return ports
 
-        El host es la IP de salida (detectada o --advertise-host).
-        El puerto por VM viene del runtime (ssh_port_for_vm).
-        """
-        # Determinar host
-        if self._advertise_host:
-            host = self._advertise_host
-        else:
-            host = self._detect_outbound_ip()
+    def _get_ssh_reach(self, inv: Optional[Dict[str, str]] = None) -> dict:
+        """W5.1/F2: Genera ssh_reach con la IP de salida real + puerto por VM."""
+        host = self._advertise_host or self._detect_outbound_ip()
+        reach: dict[str, dict] = {"default": {"host": host, "port": 22}}
+        inv = inv if inv is not None else self.runtime.inventory()
+        port_fn = getattr(self.runtime, "ssh_port_for_vm", None)
+        if callable(port_fn):
+            for vmid_str, st in inv.items():
+                if st in ("running", "paused", "stopped"):
+                    try:
+                        vid = int(vmid_str)
+                    except ValueError:
+                        continue
+                    reach[vmid_str] = {"host": host, "port": int(port_fn(vid))}
+        return reach
 
-        # El default es puerto 22 del nodo; los puertos por VM los calcula el runtime
-        # El runtime puede tener un método ssh_port_for_vm(vmid) -> port
-        return {"default": {"host": host, "port": 22}}
+    def _run_tunnel_once(self) -> None:
+        """Conecta /agent/tunnel y atiende flujos TCP salientes hacia VMs locales."""
+        ws = _WsClient.connect(self._ws_tunnel_url(), headers=self._headers(), timeout=15.0)
+        streams: Dict[int, socket.socket] = {}
+        streams_lock = threading.Lock()
+
+        def _pump_local(sid: int, sock: socket.socket):
+            try:
+                while self._running:
+                    data = sock.recv(16384)
+                    if not data:
+                        ws.send_text(json.dumps({"t": "eof", "s": sid}))
+                        break
+                    ws.send_text(json.dumps({
+                        "t": "data",
+                        "s": sid,
+                        "b": base64.b64encode(data).decode("ascii"),
+                    }))
+            except Exception:
+                pass
+            finally:
+                with streams_lock:
+                    streams.pop(sid, None)
+                try:
+                    ws.send_text(json.dumps({"t": "close", "s": sid}))
+                except Exception:
+                    pass
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+
+        try:
+            while self._running:
+                raw = ws.recv_text()
+                if raw is None:
+                    break
+                msg = json.loads(raw)
+                kind = msg.get("t")
+                sid = msg.get("s")
+
+                if kind == "ping":
+                    ws.send_text('{"t":"pong"}')
+                    continue
+                if kind == "open" and sid is not None:
+                    port = int(msg.get("port", 0))
+                    if port not in self._allowed_tunnel_ports():
+                        ws.send_text(json.dumps({"t": "err", "s": int(sid), "msg": "port not allowed"}))
+                        continue
+                    try:
+                        local_sock = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+                        local_sock.settimeout(None)
+                        with streams_lock:
+                            streams[int(sid)] = local_sock
+                        ws.send_text(json.dumps({"t": "ok", "s": int(sid)}))
+                        t = threading.Thread(target=_pump_local, args=(int(sid), local_sock), daemon=True)
+                        t.start()
+                    except Exception as e:
+                        ws.send_text(json.dumps({"t": "err", "s": int(sid), "msg": str(e)}))
+                    continue
+                if kind == "data" and sid is not None:
+                    with streams_lock:
+                        ls = streams.get(int(sid))
+                    if ls is not None:
+                        ls.sendall(base64.b64decode(msg.get("b", "")))
+                    continue
+                if kind == "eof" and sid is not None:
+                    with streams_lock:
+                        ls = streams.get(int(sid))
+                    if ls is not None:
+                        try:
+                            ls.shutdown(socket.SHUT_WR)
+                        except Exception:
+                            pass
+                    continue
+                if kind == "close" and sid is not None:
+                    with streams_lock:
+                        ls = streams.pop(int(sid), None)
+                    if ls is not None:
+                        try:
+                            ls.close()
+                        except Exception:
+                            pass
+        finally:
+            with streams_lock:
+                for ls in list(streams.values()):
+                    try:
+                        ls.close()
+                    except Exception:
+                        pass
+                streams.clear()
+            ws.close()
+
+    def _tunnel_loop(self) -> None:
+        backoff = 1.0
+        while self._running:
+            try:
+                self._run_tunnel_once()
+                backoff = 1.0
+            except Exception as e:
+                if self._running:
+                    print(f"[tunnel] reconnect in {backoff:.0f}s ({e})", file=sys.stderr)
+            if not self._running:
+                break
+            time.sleep(backoff)
+            backoff = min(30.0, backoff * 2)
+
+    def start_tunnel_background(self) -> None:
+        if self._tunnel_thread and self._tunnel_thread.is_alive():
+            return
+        self._running = True
+        self._tunnel_thread = threading.Thread(target=self._tunnel_loop, daemon=True)
+        self._tunnel_thread.start()
 
     def heartbeat(self) -> dict:
         """Envía heartbeat al servidor."""
         inv = self.runtime.inventory()
         cap = self.runtime.free_capacity()
-
-        # W6.1: consultar el owner_policy
         owner_active, owner_reason = self._owner_policy.state()
 
         body = {
@@ -638,8 +1283,9 @@ class Agent:
             "ram_free_mb": cap.get("ram_free_mb", 0),
             "disk_free_gb": cap.get("disk_free_gb", 0),
             "gpus": cap.get("gpus", []),
+            "gpu_metrics": collect_gpu_metrics(),
             "vm_states": inv,
-            "ssh_reach": self._get_ssh_reach(),
+            "ssh_reach": self._get_ssh_reach(inv),
             "owner_active": owner_active,
             "owner_reason": owner_reason,
         }
@@ -677,45 +1323,73 @@ class Agent:
         try:
             if op == "create_vm":
                 result = self.runtime.create(args.get("vmid"), args)
-                return True, result
+                return ("error" not in result), result
             elif op == "start":
                 result = self.runtime.start(args.get("vmid"))
-                return True, result
+                return ("error" not in result), result
             elif op == "stop":
                 result = self.runtime.stop(args.get("vmid"))
-                return True, result
+                return ("error" not in result), result
+            elif op == "restart":
+                fn = getattr(self.runtime, "restart", None)
+                if not callable(fn):
+                    return False, {"error": "restart not supported"}
+                result = fn(args.get("vmid"))
+                return ("error" not in result), result
             elif op == "suspend":
-                # W6: suspend (pausa) una VM running
                 result = self.runtime.suspend(args.get("vmid"))
-                ok = "error" not in result
-                return ok, result
+                return ("error" not in result), result
             elif op == "resume":
-                # W6: resume una VM pausada
                 result = self.runtime.resume(args.get("vmid"))
-                ok = "error" not in result
-                return ok, result
+                return ("error" not in result), result
             elif op == "delete":
                 result = self.runtime.delete(args.get("vmid"))
                 return True, result
             elif op == "status":
                 status = self.runtime.status(args.get("vmid"))
                 return True, {"status": status}
+            elif op == "update_ssh_keys":
+                fn = getattr(self.runtime, "update_ssh_keys", None)
+                if not callable(fn):
+                    return False, {"error": "update_ssh_keys not supported"}
+                result = fn(args.get("vmid"), args.get("ssh_keys", []))
+                return ("error" not in result), result
+            elif op == "claim_gpu":
+                fn = getattr(self.runtime, "claim_gpu", None)
+                if not callable(fn):
+                    return False, {"error": "claim_gpu not supported"}
+                result = fn(args.get("prefer_model", ""))
+                return ("error" not in result), result
+            elif op == "release_gpu":
+                fn = getattr(self.runtime, "release_gpu", None)
+                if not callable(fn):
+                    return False, {"error": "release_gpu not supported"}
+                result = fn(args.get("mapping_id", ""))
+                return ("error" not in result), result
+            elif op == "export_vm":
+                fn = getattr(self.runtime, "export_vm", None)
+                if not callable(fn):
+                    return False, {"error": "export_vm not supported"}
+                result = fn(args.get("vmid"), args.get("dest_path", ""))
+                return ("error" not in result), result
             else:
                 return False, {"error": f"unknown op: {op}"}
         except Exception as e:
             return False, {"error": str(e)}
 
     def run(self):
-        """Loop principal: heartbeat + poll + exec + ack."""
+        """Loop principal: túnel saliente + heartbeat + poll + exec + ack."""
         self._running = True
         last_heartbeat = 0
 
-        print(f"[agent] starting loop for node {self.node_id}")
+        if self._tunnel_enabled:
+            self.start_tunnel_background()
+
+        print(f"[agent] starting loop for node {self.node_id} (tunnel={self._tunnel_enabled})")
 
         while self._running:
             now = time.time()
 
-            # Heartbeat periódico
             if now - last_heartbeat >= HEARTBEAT_INTERVAL:
                 try:
                     self.heartbeat()
@@ -723,7 +1397,6 @@ class Agent:
                 except Exception as e:
                     print(f"[heartbeat] error: {e}", file=sys.stderr)
 
-            # Poll para comandos
             cmd = self.poll()
             if cmd:
                 command_id = cmd["command_id"]
@@ -746,69 +1419,81 @@ class Agent:
 # CLI
 # ═══════════════════════════════════════════════════════════════════════════
 
+def cmd_preflight(args):
+    """Muestra diagnóstico de hardware y prerequisitos del nodo."""
+    report = run_preflight()
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2))
+        return
+    print(f"OS/Arch: {report['os']} ({report['arch']})")
+    print(f"CPU: {report['cpu']} cores · RAM: {report['ram_mb']} MB · Disco libre: {report['disk_gb']} GB")
+    print(f"GPUs: {len(report['gpus'])}")
+    for g in report["gpus"]:
+        print(f"  - [{g['index']}] {g['model']} ({g['vram_mb']} MB, {g['addr']})")
+    print("Checks:")
+    for c in report["checks"]:
+        mark = "OK" if c["ok"] else "WARN"
+        print(f"  [{mark}] {c['name']}: {c['detail']}")
+    print(f"Runtime detectado: {report['runtime']} · listo={report['ok']}")
+
+
 def cmd_enroll(args):
     """Enrola el agente con un token de un solo uso."""
-    import platform
-    import socket
-
     server = args.server
     token = args.token
-
     hostname = socket.gethostname()
-    system = platform.system().lower()
-    arch = platform.machine()
+    pre = run_preflight()
 
-    # Detectar runtime disponible
-    runtime = "fake"
-    if os.path.exists("/dev/kvm"):
-        runtime = "kvm"
-    elif system == "darwin":
-        runtime = "lima"
-    elif system == "windows":
-        runtime = "hyperv"
-
-    # Detectar capacidad
-    cpu = os.cpu_count() or 1
-    try:
-        with open("/proc/meminfo") as f:
-            for line in f:
-                if line.startswith("MemTotal:"):
-                    ram_mb = int(line.split()[1]) // 1024
-                    break
-            else:
-                ram_mb = 1024
-    except Exception:
-        ram_mb = 1024
+    print(f"Preflight: {pre['cpu']} CPU · {pre['ram_mb']} MB RAM · {pre['disk_gb']} GB libre · {len(pre['gpus'])} GPU(s)")
+    for c in pre["checks"]:
+        if not c["ok"]:
+            print(f"  [aviso] {c['name']}: {c['detail']}")
 
     body = {
         "token": token,
         "hostname": hostname,
-        "os": system,
-        "arch": arch,
-        "cpu": cpu,
-        "ram_mb": ram_mb,
-        "disk_gb": 100,  # TODO: detectar
-        "gpus": [],
-        "runtime": runtime,
-        "agent_version": "1.0"
+        "os": pre["os"],
+        "arch": pre["arch"],
+        "cpu": pre["cpu"],
+        "ram_mb": pre["ram_mb"],
+        "disk_gb": pre["disk_gb"],
+        "gpus": pre["gpus"],
+        "runtime": pre["runtime"],
+        "node_class": args.node_class,
+        "capabilities": pre["capabilities"],
+        "agent_version": "1.1",
     }
 
-    print(f"Enrolling {hostname} to {server}...")
+    print(f"Enrolling {hostname} ({args.node_class}) to {server}...")
     result = _http_request("POST", f"{server.rstrip('/')}/agent/enroll", body=body)
 
-    # Guardar credencial
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     config = {
         "server": server,
         "node_id": result["node_id"],
-        "credential": result["credential"]
+        "credential": result["credential"],
+        "node_class": args.node_class,
+        "schedule": args.schedule or "",
+        "idle_seconds": args.idle_seconds,
+        "tunnel": not args.no_tunnel,
     }
     CONFIG_FILE.write_text(json.dumps(config, indent=2))
     CONFIG_FILE.chmod(0o600)
 
-    print(f"Enrolled successfully!")
+    print("Enrolled successfully!")
     print(f"  node_id: {result['node_id']}")
-    print(f"  config saved to: {CONFIG_FILE}")
+    print(f"  class:   {args.node_class}")
+    print(f"  config:  {CONFIG_FILE}")
+
+
+def _build_owner_policy(node_class: str, schedule_spec: str, idle_seconds: int) -> OwnerPolicy:
+    policies: list = [ManualFlag()]
+    windows = parse_schedule_windows(schedule_spec)
+    if windows:
+        policies.append(Schedule(windows))
+    if node_class == "shared" and idle_seconds > 0:
+        policies.append(LinuxIdle(idle_seconds=idle_seconds))
+    return Combined(policies)
 
 
 def cmd_run(args):
@@ -823,8 +1508,18 @@ def cmd_run(args):
     node_id = config["node_id"]
     credential = config["credential"]
 
-    # Elegir runtime
-    runtime_name = args.runtime or os.environ.get("NUBECITA_RUNTIME", "fake")
+    runtime_name = args.runtime or os.environ.get("NUBECITA_RUNTIME") or config.get("runtime", "auto")
+    if runtime_name == "auto":
+        pre = run_preflight()
+        if pre["capabilities"].get("kvm") and pre["capabilities"].get("qemu"):
+            runtime_name = "qemu"
+        else:
+            print("Error: no se detectó KVM/QEMU listo para runtime automático.", file=sys.stderr)
+            for c in pre["checks"]:
+                print(f"  - {c['name']}: {'OK' if c['ok'] else 'FALTA'} ({c['detail']})", file=sys.stderr)
+            print("Para desarrollo sin KVM usá --runtime fake explícitamente.", file=sys.stderr)
+            sys.exit(1)
+
     if runtime_name == "fake":
         runtime = FakeRuntime()
     elif runtime_name == "qemu":
@@ -833,10 +1528,23 @@ def cmd_run(args):
         print(f"Unknown runtime: {runtime_name}", file=sys.stderr)
         sys.exit(1)
 
-    # W5.1: --advertise-host o variable de entorno
-    advertise_host = getattr(args, "advertise_host", None) or os.environ.get("NUBECITA_ADVERTISE_HOST")
+    node_class = args.node_class or config.get("node_class", "dedicated")
+    schedule_spec = args.schedule if args.schedule is not None else config.get("schedule", "")
+    idle_seconds = args.idle_seconds if args.idle_seconds is not None else int(config.get("idle_seconds", 300))
+    owner_policy = _build_owner_policy(node_class, schedule_spec, idle_seconds)
 
-    agent = Agent(server, node_id, credential, runtime, advertise_host=advertise_host)
+    advertise_host = getattr(args, "advertise_host", None) or os.environ.get("NUBECITA_ADVERTISE_HOST")
+    tunnel_enabled = config.get("tunnel", True) if not args.no_tunnel else False
+
+    agent = Agent(
+        server,
+        node_id,
+        credential,
+        runtime,
+        advertise_host=advertise_host,
+        owner_policy=owner_policy,
+        tunnel_enabled=tunnel_enabled,
+    )
 
     try:
         agent.run()
@@ -864,17 +1572,33 @@ def main():
                                      description="Agente para nubecita")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
+    # preflight
+    p_pre = subparsers.add_parser("preflight", help="Verificar capacidades del host")
+    p_pre.add_argument("--json", action="store_true", help="Salida JSON")
+
     # enroll
     p_enroll = subparsers.add_parser("enroll", help="Enrolar el agente")
     p_enroll.add_argument("--server", required=True, help="URL del servidor nubecita")
     p_enroll.add_argument("--token", required=True, help="Token de enrolamiento")
+    p_enroll.add_argument("--class", dest="node_class", choices=["dedicated", "shared"],
+                          default="dedicated", help="dedicated (24/7) o shared (dueño primero)")
+    p_enroll.add_argument("--schedule", default="", help="Horarios de dueño activo (ej: 9-18,20-22)")
+    p_enroll.add_argument("--idle-seconds", dest="idle_seconds", type=int, default=300,
+                          help="Segundos de inactividad antes de habilitar VMs en modo shared")
+    p_enroll.add_argument("--no-tunnel", action="store_true", help="Desactivar túnel SSH saliente")
 
     # run
     p_run = subparsers.add_parser("run", help="Ejecutar el agente")
     p_run.add_argument("--server", help="URL del servidor (override de config)")
-    p_run.add_argument("--runtime", choices=["fake", "qemu"], help="Runtime a usar")
+    p_run.add_argument("--runtime", choices=["auto", "fake", "qemu"], help="Runtime a usar")
     p_run.add_argument("--advertise-host", dest="advertise_host",
                        help="IP de salida a advertir para SSH (default: autodetectar)")
+    p_run.add_argument("--class", dest="node_class", choices=["dedicated", "shared"],
+                       help="Override clase de nodo")
+    p_run.add_argument("--schedule", default=None, help="Override ventanas horarias (ej: 9-18)")
+    p_run.add_argument("--idle-seconds", dest="idle_seconds", type=int, default=None,
+                       help="Override idle seconds")
+    p_run.add_argument("--no-tunnel", action="store_true", help="Desactivar túnel SSH saliente")
 
     # W6.1: pause-now / resume-now
     subparsers.add_parser("pause-now", help="Indicar que el dueño está usando la máquina")
@@ -882,7 +1606,9 @@ def main():
 
     args = parser.parse_args()
 
-    if args.command == "enroll":
+    if args.command == "preflight":
+        cmd_preflight(args)
+    elif args.command == "enroll":
         cmd_enroll(args)
     elif args.command == "run":
         cmd_run(args)

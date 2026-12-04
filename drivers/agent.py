@@ -287,11 +287,18 @@ class AgentDriver:
     # ─── Operaciones opcionales (no-op o via comando) ─────────────────────
 
     async def inject_ssh(self, vmid: int, keys: str) -> dict:
-        """Inyectar SSH se hace via cloud-init al crear la VM."""
-        return {"ok": True, "note": "ssh keys injected via cloud-init at create time"}
+        """Actualiza las claves SSH autorizadas vía el agente."""
+        key_list = [k.strip() for k in (keys or "").splitlines() if k.strip()]
+        cmd_id = self._enqueue_command("update_ssh_keys", {"vmid": vmid, "ssh_keys": key_list})
+        return await self._wait_ack(cmd_id)
 
     async def exec_command(self, vmid: int, cmd: str) -> dict:
         """Ejecutar comando en la VM (si el agente lo soporta)."""
         cmd_id = self._enqueue_command("exec", {"vmid": vmid, "cmd": cmd})
         result = await self._wait_ack(cmd_id)
         return result
+
+    async def export_vm(self, vmid: int, kind: str = "", dest_path: Optional[str] = None) -> dict:
+        """Solicita al agente exportar el disco qcow2 de la VM (tested exit capability)."""
+        cmd_id = self._enqueue_command("export_vm", {"vmid": vmid, "dest_path": dest_path or ""})
+        return await self._wait_ack(cmd_id, timeout=180)

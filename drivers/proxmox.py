@@ -671,6 +671,23 @@ class ProxmoxDriver:
         """Configura una VM/LXC existente."""
         return await self._post(f"/nodes/{self._node_name}/{kind}/{vmid}/config", data)
 
+    async def export_vm(self, vmid: int, kind: str = "", dest_path: Optional[str] = None) -> dict:
+        """Genera backup vzdump exportable de una VM/LXC Proxmox (tested exit capability)."""
+        k = kind or await self.detect_kind(vmid, "qemu")
+        if k == "ninguno":
+            raise DriverError(404, f"VM {vmid} no existe en PVE")
+        storage = os.environ.get("PVE_BACKUP_STORAGE", "local")
+        res = await self._post(f"/nodes/{self._node_name}/vzdump", {
+            "vmid": str(vmid),
+            "storage": storage,
+            "mode": "snapshot",
+            "compress": "zstd",
+        })
+        upid = res.get("data")
+        if upid:
+            await self.wait_task(upid, timeout=300)
+        return {"vmid": vmid, "format": "vzdump-zst", "storage": storage, "upid": upid or ""}
+
 
 # ─── Funciones de compatibilidad (para app.py durante la migración) ───────
 # Estas funciones mantienen la API anterior mientras se migra app.py

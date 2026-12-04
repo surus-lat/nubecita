@@ -893,7 +893,7 @@ function drawVms(vms){
   }
   host.innerHTML=`<div class="tblwrap"><table><tr><th>Nombre</th><th>SSH</th><th>CPU</th><th>RAM</th><th>Disco</th><th>IP</th><th>Estado</th><th></th></tr>
     ${vis.map(r=>`<tr class="${r.status==="deleted"?"rowdead":""}">
-      <td><b style="cursor:pointer" onclick="openVmDetail('${esc(r.ref_id)}')">${esc(r.name)}</b>${(r.gpu_model||r.gpu_mapping)?` <span style="font-size:10px;background:var(--acc-dim);color:var(--warm);padding:1px 6px;border-radius:8px;vertical-align:middle">GPU${r.gpu_model?" "+esc(r.gpu_model):""}</span>`:""}</td>
+      <td><b style="cursor:pointer" onclick="openVmDetail('${esc(r.ref_id)}')">${esc(r.name)}</b>${(r.gpu_model||r.gpu_mapping)?` <span style="font-size:10px;background:var(--acc-dim);color:var(--warm);padding:1px 6px;border-radius:8px;vertical-align:middle">GPU${r.gpu_model?" "+esc(r.gpu_model):""}</span>`:""}${r.federated?` <span style="font-size:10px;background:rgba(42,163,154,.16);color:var(--acc);padding:1px 6px;border-radius:8px;vertical-align:middle">Federada</span>`:""}${(r.interruptible||r.node_class==="shared")?` <span style="font-size:10px;background:rgba(226,167,58,.18);color:var(--warm);padding:1px 6px;border-radius:8px;vertical-align:middle" title="Corre en equipo compartido; puede pausarse cuando vuelve su dueño">Compartida</span>`:""}${r.ssh_via==="tunnel"?` <span style="font-size:10px;border:1px solid var(--bd);color:var(--mut);padding:1px 5px;border-radius:8px;vertical-align:middle" title="SSH vía túnel saliente sin puertos abiertos">Túnel</span>`:""}</td>
       <td class="mono" style="font-size:12px">${r.host_id?esc(r.host_id+"@"+sshDom()):"—"}</td>
       <td>${r.cpu??"—"}</td><td>${r.ram_mb?Math.round(r.ram_mb/1024)+" GB":"—"}</td><td>${r.disk_gb?r.disk_gb+" GB":"—"}</td>
       <td class="mono" style="font-size:12px">${r.status==="deleted"?"—":vmIp(r.ref_id, r.subnet ?? r.client_subnet)}</td>
@@ -918,10 +918,10 @@ function drawSvcs(svs){
       :(clientFilter==="all"?"Sin servicios todavía.":"Sin servicios en ese estado.")}</div>`;
     return;
   }
-  host.innerHTML=`<div class="tblwrap"><table><tr><th>Job</th><th>CPU</th><th>RAM</th><th>Estado</th><th></th></tr>
+  host.innerHTML=`<div class="tblwrap"><table><tr><th>Job</th><th>CPU</th><th>RAM</th><th>Puertos</th><th>Estado</th><th></th></tr>
     ${vis.map(r=>`<tr class="${r.status==="deleted"?"rowdead":""}">
       <td class="mono" style="font-size:12px">${esc(r.name)}</td><td>${r.cpu??"—"}</td>
-      <td>${r.ram_mb?r.ram_mb+" MB":"—"}</td><td>${pill(r.status)}</td>
+      <td>${r.ram_mb?r.ram_mb+" MB":"—"}</td><td class="mono" style="font-size:12px">${Array.isArray(r.ports)&&r.ports.length?esc(r.ports.join(", ")):"—"}</td><td>${pill(r.status)}</td>
       <td style="text-align:right;white-space:nowrap">${r.status!=="deleted"
         ?`${r.status==="stopped"?`<button class="ghost sm" onclick="svPower('${esc(r.ref_id)}','start',this)" title="Arrancar servicio">▶</button>`
           :r.status==="running"?`<button class="ghost sm" onclick="svPower('${esc(r.ref_id)}','stop',this)" title="Detener servicio">⏸</button>`
@@ -1364,7 +1364,7 @@ function renderApi(){
       ${apiRow("POST","/vm/{id}/stop","Apagar VM (deja de facturar)")}
       ${apiRow("DELETE","/vm/{id}","Destruir VM en el cluster y liberar recursos/créditos")}
       ${apiRow("PUT","/vm/{id}/ssh-keys","Reinyectar tus claves SSH en una VM existente")}
-      ${apiRow("POST","/service","Crear servicio contenedor (Nomad): name, image, cpu, ram_mb, replicas, port")}
+      ${apiRow("POST","/service","Crear servicio contenedor: name, image, cpu, ram_mb, replicas, port")}
       ${apiRow("GET","/service","Listar tus servicios")}
       ${apiRow("DELETE","/service/{job_id}","Destruir servicio")}
       ${apiRow("POST","/service/job/start · /stop · /scale","Prender / apagar / escalar un servicio")}

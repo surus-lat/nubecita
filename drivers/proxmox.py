@@ -540,12 +540,14 @@ class ProxmoxDriver:
         st = self._get_sync(f"/nodes/{self._node_name}/status")
         d = st.get("data") or {}
         mem = d.get("memory") or {}
-        cpu = d.get("cpu") or {}
+        # PVE devuelve cpu como FLOAT (uso actual) y loadavg como string; no es un dict
+        cpu = d.get("cpu")
         return {
             "node": d.get("node"),
             "mem_used": mem.get("used"),
             "mem_total": mem.get("total"),
-            "cpu_load_1min": cpu.get("load_1min")
+            "cpu_used": cpu if isinstance(cpu, (int, float)) else None,
+            "load_avg": d.get("loadavg"),
         }
     
     # ─── Task waiting ─────────────────────────────────────────────────────

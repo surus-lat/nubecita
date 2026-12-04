@@ -3971,6 +3971,35 @@ async def reconcile_deleted_vms() -> dict:
                 done.append(f"swept-deleting:{vmid}")
         except HTTPException:
             done.append(f"swept-deleting:{vmid} (FALLO)")
+    # FIX caos 04/12: filas 'failed' huérfanas. Casos:
+    #  a) su entidad ya NO existe en el backend (rollback la destruyó) -> cerrar a deleted;
+    #  b) el vmid fue RECICLADO por una fila viva posterior de la MISMA fila failed
+    #     hacia adelante (failed(rowid) < viva(rowid)): la entidad del backend
+    #     pertenece a la VM nueva, no a la failed -> cerrar la failed sin tocar PVE.
+    with db() as c:
+        failed_rows = c.execute(
+            "SELECT rowid AS rid, ref_id FROM resources WHERE kind='vm' AND status='failed'").fetchall()
+    for fr in failed_rows:
+        try:
+            with db() as c:
+                newer_live = c.execute(
+                    "SELECT 1 FROM resources WHERE kind='vm' AND ref_id=? AND rowid>?"
+                    " AND status NOT IN ('deleted','failed') LIMIT 1",
+                    (fr["ref_id"], fr["rid"])).fetchone()
+            if newer_live:
+                with db() as c:
+                    if lifecycle.transition_any_client(
+                            c, kind="vm", ref_id=fr["ref_id"],
+                            event="force_delete", expected="failed", rowid=fr["rid"]):
+                        done.append(f"closed-failed-shadowed:{fr['ref_id']}")
+            elif not await _pve_vm_exists(int(fr["ref_id"])):
+                with db() as c:
+                    if lifecycle.transition_any_client(
+                            c, kind="vm", ref_id=fr["ref_id"],
+                            event="force_delete", expected="failed", rowid=fr["rid"]):
+                        done.append(f"closed-failed:{fr['ref_id']}")
+        except (HTTPException, ValueError):
+            done.append(f"closed-failed:{fr['ref_id']} (FALLO)")
     if not flagged:
         return {"borradas": done}
     existing = await _pve_existing_in_range()
@@ -5200,7 +5229,10 @@ async def client_vm_stop(vmid: int, client: dict = Depends(current_client)):
 @app.delete("/vm/{vmid}")
 async def delete_vm(vmid: int, client: dict = Depends(current_client)):
     with db() as c:
-        r = c.execute("SELECT * FROM resources WHERE client_id=? AND kind='vm' AND ref_id=? AND status NOT IN ('deleted','failed') LIMIT 1",
+        # FIX red team 04/12: aceptar filas 'failed' (la entidad ya fue destruida
+        # por el rollback; ensure_gone es idempotente con ausencia). Orden: la fila
+        # VIVA del vmid manda sobre una 'failed' vieja del mismo vmid reciclado.
+        r = c.execute("SELECT * FROM resources WHERE client_id=? AND kind='vm' AND ref_id=? AND status IN ('provisioning','running','stopped','paused','deleting','failed') ORDER BY (status='failed') ASC, rowid DESC LIMIT 1",
                       (client["id"], str(vmid))).fetchone()
     if not r:
         raise HTTPException(404, "VM no pertenece a este cliente")

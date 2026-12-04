@@ -542,12 +542,16 @@ class ProxmoxDriver:
         mem = d.get("memory") or {}
         # PVE devuelve cpu como FLOAT (uso actual) y loadavg como string; no es un dict
         cpu = d.get("cpu")
+        try:
+            load_1min = float(str(d.get("loadavg", "")).split()[0])
+        except (ValueError, IndexError):
+            load_1min = None
         return {
             "node": d.get("node"),
             "mem_used": mem.get("used"),
             "mem_total": mem.get("total"),
             "cpu_used": cpu if isinstance(cpu, (int, float)) else None,
-            "load_avg": d.get("loadavg"),
+            "cpu_load_1min": load_1min,
         }
     
     # ─── Task waiting ─────────────────────────────────────────────────────

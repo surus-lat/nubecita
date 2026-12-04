@@ -547,7 +547,7 @@ class ProxmoxDriver:
         except (ValueError, IndexError):
             load_1min = None
         return {
-            "node": d.get("node"),
+            "node": d.get("node") or d.get("nodename"),
             "mem_used": mem.get("used"),
             "mem_total": mem.get("total"),
             "cpu_used": cpu if isinstance(cpu, (int, float)) else None,

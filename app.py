@@ -5232,7 +5232,7 @@ async def delete_vm(vmid: int, client: dict = Depends(current_client)):
         # FIX red team 04/12: aceptar filas 'failed' (la entidad ya fue destruida
         # por el rollback; ensure_gone es idempotente con ausencia). Orden: la fila
         # VIVA del vmid manda sobre una 'failed' vieja del mismo vmid reciclado.
-        r = c.execute("SELECT * FROM resources WHERE client_id=? AND kind='vm' AND ref_id=? AND status!='deleted' ORDER BY (status='failed') ASC, rowid DESC LIMIT 1",
+        r = c.execute("SELECT * FROM resources WHERE client_id=? AND kind='vm' AND ref_id=? AND status IN ('provisioning','running','stopped','paused','deleting','failed') ORDER BY (status='failed') ASC, rowid DESC LIMIT 1",
                       (client["id"], str(vmid))).fetchone()
     if not r:
         raise HTTPException(404, "VM no pertenece a este cliente")

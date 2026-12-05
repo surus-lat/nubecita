@@ -107,7 +107,7 @@ const fmtCr = (n: number) => n.toFixed(2).replace(/\.?0+$/, "");
 // ─── Skeletons (percepción de velocidad) ───────────────────────────────────
 const Skel = ({ w = "100%", h = 14 }: { w?: string | number; h?: number }) => (
   <span className="skel" style={{ display: "inline-block", width: w, height: h,
-    borderRadius: 6, background: "linear-gradient(90deg,#222 25%,#333 50%,#222 75%)",
+    borderRadius: 6, background: "linear-gradient(90deg,#e7dcc8 25%,#f2ebdd 50%,#e7dcc8 75%)",
     backgroundSize: "200% 100%", animation: "skel 1.2s infinite" }} aria-hidden />
 );
 

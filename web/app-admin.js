@@ -637,7 +637,7 @@ async function openAdminTicket(tid){
   body.innerHTML=`
     <div class="qrow" style="margin-top:0;align-items:center;gap:8px"><b style="flex:1">${esc(t.title)}</b>${ticketPill(t.status)}</div>
     <div class="hint" style="margin-top:6px">Usuario: <b>${esc(t.username)}</b> · ${catLabel(t.category)} · ${fdate(t.created_at)}${t.updated_at!==t.created_at?` · actualizado ${fdate(t.updated_at)}`:""}</div>
-    <pre style="white-space:pre-wrap;font:13px var(--mono);background:#0d1420;padding:10px;border-radius:8px;margin:10px 0">${esc(t.description)}</pre>
+    <pre style="white-space:pre-wrap;font:13px var(--mono);color:#d6eef0;background:#0d1420;padding:10px;border-radius:8px;margin:10px 0">${esc(t.description)}</pre>
     <div class="row" style="margin-top:10px;flex-wrap:wrap">
       ${btn("open",t.status)}${btn("in_progress",t.status)}${btn("resolved",t.status)}${btn("closed",t.status)}
     </div>
@@ -648,7 +648,7 @@ async function openAdminTicket(tid){
       <h3 style="font-size:12px;color:var(--mut);text-transform:uppercase;letter-spacing:.05em;margin:0 0 8px">Hilo</h3>
       <div id="tkReplies">${t.replies.map(r=>`
         <div style="margin-bottom:10px"><div class="hint" style="margin:0 0 2px">${r.username==="admin"?"<b>Admin</b>":esc(r.username)} · ${fdate(r.created_at)}</div>
-        <pre style="white-space:pre-wrap;font:13px var(--mono);background:#0d1420;padding:8px;border-radius:8px;margin:0">${esc(r.body)}</pre></div>`).join("")
+        <pre style="white-space:pre-wrap;font:13px var(--mono);color:#d6eef0;background:#0d1420;padding:8px;border-radius:8px;margin:0">${esc(r.body)}</pre></div>`).join("")
         ||`<div class="empty" style="padding:6px">Sin mensajes.</div>`}</div>
       ${t.status!=="closed"
         ?`<div class="fld mt"><label>Escribir al usuario</label><textarea id="tkReply" rows="3"></textarea></div>

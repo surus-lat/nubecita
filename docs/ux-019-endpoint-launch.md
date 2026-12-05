@@ -2,59 +2,45 @@
 
 ## 1. Objetivo de Experiencia
 
-Hoy `ResourceLaunchWizard.tsx` expone primitivas de infraestructura (`Tiny / Small / Medium / GPU`, `cpu`, `ram_gb`, `disk_gb`, `ssh_key`). Cuando un usuario quiere **levantar un LLM desde Hugging Face o ModelScope**, no quiere calcular discos ni llaves SSH: quiere pegar el ID del modelo, ver cuánto cuesta/si entra en GPU, apretar un botón y recibir una URL compatible con OpenAI en segundos.
+`ResourceLaunchWizard.tsx` hoy expone primitivas de infraestructura (`Tiny / Small / Medium / GPU`, `cpu`, `ram_gb`, `disk_gb`, `ssh_key`). Para levantar un modelo desde **Hugging Face** o **ModelScope**, el usuario pega el `model_id`, ve si hay acelerador compatible y recibe una URL OpenAI-compatible sin configurar discos ni llaves SSH.
 
-La UI se integra como una **pestaña hermana de primer nivel** en el wizard (`VM / Servidor` · `Contenedor` · **`Endpoint LLM`**), reutilizando `CostEstimator.tsx`, `StatusPill.tsx` y el sistema visual existente.
+La UI se suma como **pestaña hermana de primer nivel** (`VM / Servidor` · `Contenedor` · **`Endpoint LLM`**) reutilizando `CostEstimator.tsx` y `StatusPill.tsx`.
 
 ---
 
-## 2. Flujo en 3 Pantallas (Revelación Progresiva)
+## 2. Flujo en 3 Pantallas (con Transparencia de Tier `T0` / `T1`)
 
-### Pantalla 1 — Input único de modelo + Pre-flight en vivo
-1. **Input principal:**
-   - Selector rápido de fuente (`Auto` / `Hugging Face` / `ModelScope`) + campo único con placeholder: `Pegá un model ID o URL (ej. Qwen/Qwen3.5-35B-A3B-GGUF)`.
-   - 3–4 **chips sugeridos** verificados en cache del cluster (arranque <2s): `Qwen3.5-35B-A3B (Q4_K_M)` · `Qwen3-0.6B (Q8_0)` · `Llama-3.1-8B-Instruct`.
-2. **Card de Pre-flight en vivo (`GET /models/resolve?id=...`, debounce 400ms):**
-   - Muestra arquitectura detectada, selector de cuantización disponible (`Q4_K_M`, `Q8_0`, `FP16`) y VRAM requerida (`20.5 GiB`).
-   - **Badge automático de runtime elegido:**
-     - ⚡ **Bare-Metal GPU (`Zero-Linux`)**: *"Corre directo en GPU sin sistema operativo. Ahorra 100% disco OS y ~90% RAM host. Listo en ~2s (si está en cache)."*
-     - 🐧 **Container GPU (`vLLM`)**: *"Fallback automático: la arquitectura del modelo o la GPU disponible requiere runtime Linux estándar. Listo en ~45s."* (Nunca un error críptico).
-     - 🔴 **Sin capacidad compatible**: explica el cuello exacto (ej. *"Requiere 22 GiB VRAM; máximo libre actual: 16 GiB"*) y ofrece botón `Reservar ventana` (`/reservations`).
-3. **Bloque `CostEstimator.tsx` adaptado:**
-   - Muestra tarifa por hora de GPU + desglose visual del ahorro (`$0/hr disco OS · $0.01/hr staging` vs VM completa).
-4. **Acordeón `<details>` "Opciones avanzadas" (colapsado por defecto):**
-   - Override manual de runtime (`Auto` | `Bare-Metal UEFI` | `Container vLLM`).
-   - Contexto máximo (`4K` | `16K` | `64K`).
-   - Nombre del endpoint y política de acceso (`Privado con API Key` vs `Link público con rate-limit`).
-5. **CTA único:** `Levantar endpoint` (sin pedir `ssh_key`, `disk_gb` ni `cpu`).
+### Pantalla 1 — Input único + Pre-flight empírico
+1. **Input único:** selector (`Auto` / `Hugging Face` / `ModelScope`) + campo `model_id` (ej. `Qwen/Qwen3-0.6B-GGUF`) + chips de modelos cacheados.
+2. **Card de Pre-flight en vivo (`GET /models/resolve?id=...`):**
+   - Muestra arquitectura, selector de cuantización (`Q4_K_M`, `Q8_0`), tamaño real y VRAM requerida.
+   - **Badge transparente según tier verificado (`T0` vs `T1`):**
+     - ⚡ **Bare-Metal GPU (`T1` verificado)**: *"Corre directo en GPU sin Linux. 0 GB disco OS. Listo en ~2s."* (solo cuando el par `(GPU, firmware GSP)` tiene `verified_tier="T1"`).
+     - 🐧 **Container GPU (`vLLM` — Fallback empírico)**: *"El perfil bare-metal actual para esta GPU (ej. GA10x GSP 610.43.02) está en tier T0 (consola/red; M1 pendiente); se despliega automáticamente en vLLM verificado en el mismo nodo."*
+     - 🛠️ **Modo Bring-up / Lab (`T0`)** *(solo bajo `<details>` "Opciones avanzadas")*: permite lanzar explícitamente `llm-asm-uefi` en tier `T0` para pruebas de hardware/VBIOS, abriendo consola serial (`serial0=socket`) y VGA GOP (`noVNC :8006`) en vez de API `:8080`.
+3. **Bloque `CostEstimator.tsx`:** tarifa GPU/hora + comparación transparente del overhead de host.
+4. **CTA único:** `Levantar endpoint`.
 
-### Pantalla 2 — Progreso Real por Fases (SSE / WS)
-Reemplaza al spinner genérico por 4 pasos observables (`GET /endpoints/{id}/events`):
-1. `✓ Asignando acelerador compatible (GPU Ampere SM86 · node-lab-03)`
-2. `⏳ Preparando pesos GGUF` — si hay cache hit: `Cache hit local (0s)`; si descarga: barra con `MB/s` y porcentaje (`42% · 8.6 / 20.5 GiB · 210 MB/s`).
-3. `⏳ Booteando runtime bare-metal (528 KB EFI)` — o `Iniciando contenedor vLLM` si hubo fallback.
-4. `⏳ Verificando /v1/models (:8080)` -> pasa a `Running`.
+### Pantalla 2 — Progreso Real por Fases (`GET /endpoints/{id}/events`)
+1. `✓ Asignando acelerador compatible (modelo GPU · firmware GSP)`
+2. `⏳ Preparando pesos` (`Cache hit local` o progreso `MB/s + %`; en PVE sube ISO a `<storage>/template/iso/`)
+3. `⏳ Configurando VM/Contenedor` (en PVE: segunda pasada `q35 + ovmf + rombar=0 + serial0=socket`)
+4. `⏳ Verificando health` (`/v1/models` para `T1`; probe serial `m0>` para `T0`)
 
-### Pantalla 3 — Vista de Endpoint Activo + Playground
-En la tabla/card de recursos, un `kind='endpoint'` muestra una vista orientada a API:
-- **Header:** `StatusPill` (`Running · Bare-Metal GPU`), modelo (`Qwen3.5-35B-A3B · Q4_K_M`), chip de hardware (`RTX 3090 · 0 MB Linux`) y telemetría en vivo (`64 °C · VRAM 21.4/24 GB · 204 tok/s`).
-- **Credenciales listas para copiar:**
-  - `Base URL`: `https://api.nubecita.surus.lat/endpoints/{id}/v1` + botón `Copiar`.
-  - `API Key`: `nb_ep_••••••` + botones `Revelar / Copiar / Rotar`.
-- **Snippets en tabs (`curl` / `Python OpenAI` / `TypeScript`):** listos para copiar con `base_url` y `model` pre-rellenados.
-- **Mini Playground embebido:** caja de prompt + stream SSE en vivo contra `/endpoints/{id}/v1/chat/completions` para validar el modelo en 1 click sin salir del browser.
-- **Acciones:** `Pausar / Reanudar`, `Cambiar cuantización`, `Ver métricas` y aviso discreto cuando corre en nodo compartido (*"Si el dueño vuelve a usar la PC, migramos tu endpoint en ~2s sin perder la URL"*).
+### Pantalla 3 — Endpoint Activo + Playground (o Consola `T0`)
+- **En endpoints `T1`:** `StatusPill`, telemetría VRAM/°C, `Base URL` (`https://api.nubecita.surus.lat/endpoints/{id}/v1`), API Key rotativa, snippets (`curl` / Python / TS) y **Playground SSE embebido**.
+- **En instancias `T0` (bring-up):** acceso directo a terminal serial `COM1` (`serial0=socket` / `qm terminal`) + enlace a pantalla GOP `1280x800` (`noVNC`) y salida del último `selftest` / error `M1` si ocurrió.
 
 ---
 
 ## 3. Contratos API para Frontend (`web-react/src/api.ts`)
 
 | Método | Ruta | Uso en UI |
-|--------|------|-----------|
-| `GET` | `/models/resolve?id=...&quant=...` | Pre-flight en Pantalla 1 (arch, GGUFs, VRAM, runtime elegido, costo/hr) |
-| `GET` | `/runtimes` | Lista capacidades declaradas de motores disponibles en el cluster |
-| `POST` | `/endpoints` | Crea endpoint; devuelve `{id, job_id, runtime_plan, status: "provisioning"}` |
-| `GET` | `/endpoints` | Lista endpoints del usuario con estado, URL base y telemetría |
-| `GET` | `/endpoints/{id}/events` | Stream SSE de progreso por fase (descarga GGUF, boot, healthcheck) |
-| `POST` | `/endpoints/{id}/rotate-key` | Rota la API Key del endpoint sin reiniciar la VM |
-| `POST` | `/endpoints/{id}/v1/chat/completions` | Proxy OpenAI SSE usado tanto por clientes externos como por el Playground |
+|---|---|---|
+| `GET` | `/models/resolve?id=...&quant=...` | Pre-flight: arquitectura, GGUFs, VRAM, `achieved_tier`, `fallback_used` y razón |
+| `GET` | `/runtimes` | Lista motores declarados en `EngineRegistry` con sus reglas de firmware y tiers `T0/T1` |
+| `POST` | `/endpoints` | Crea endpoint (`required_tier="T1"` por defecto; `"T0"` opcional en avanzadas) |
+| `GET` | `/endpoints` | Lista endpoints del usuario con estado, URL base, tier y telemetría |
+| `GET` | `/endpoints/{id}/events` | Stream SSE de progreso (descarga/ISO, boot, health) |
+| `GET` | `/endpoints/{id}/console` | Acceso serial (`serial0=socket`) / noVNC para diagnóstico `T0` |
+| `POST` | `/endpoints/{id}/v1/chat/completions` | Proxy OpenAI SSE para clientes y Playground |

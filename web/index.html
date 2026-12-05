@@ -13,8 +13,8 @@
 :root{
   --bg:#f6efe4; --panel:#fbf6ec; --panel2:#efe6d6; --panel3:#e7dcc8;
   --line:#d9cdb8; --line2:#e6dcc9;
-  --txt:#241a3a; --mut:#6b5f7e; --acc:#a62868; --acc-dim:#f3dbe7;
-  --warm:#e2a73a; --ok:#1d7a73; --warn:#b07d1e; --bad:#c2452e;
+  --txt:#241a3a; --mut:#675b79; --acc:#a62868; --acc-dim:#f3dbe7;
+  --warm:#7f5d20; --ok:#1a6b65; --warn:#7e5a16; --bad:#ad3e29;
   --disp:"Archivo",system-ui,sans-serif;
   --body:"IBM Plex Sans",system-ui,sans-serif;
   --mono:"IBM Plex Mono",ui-monospace,Menlo,monospace;
@@ -30,7 +30,7 @@ code{background:var(--panel2);padding:1px 5px;border-radius:4px}
 
 /* ── header ── */
 header{position:sticky;top:0;z-index:20;display:flex;align-items:center;gap:14px;
-  padding:10px 20px;background:rgba(0,21,25,.92);backdrop-filter:blur(6px);
+  padding:10px 20px;background:rgba(251,246,236,.94);backdrop-filter:blur(6px);
   border-bottom:1px solid var(--line)}
 .logo{display:flex;align-items:center;gap:9px;text-decoration:none;color:var(--txt)}
 .logo svg{display:block}
@@ -63,14 +63,14 @@ input[type=number]{-moz-appearance:textfield}
 .fld{margin-bottom:2px}
 .fld .ferr{color:var(--bad);font-size:12px;min-height:15px;margin-top:3px}
 
-button{background:var(--acc);border:0;color:#00282F;padding:8px 14px;border-radius:8px;
+button{background:var(--acc);border:0;color:#fff;padding:8px 14px;border-radius:8px;
   font:600 13px var(--body);cursor:pointer;transition:filter .15s,background .15s,border-color .15s,opacity .15s}
 button:hover:not(:disabled){filter:brightness(1.1)}
 button:disabled{opacity:.5;cursor:wait}
 button.ghost{background:transparent;border:1px solid var(--line);color:var(--mut);font-weight:500}
 button.ghost:hover:not(:disabled){color:var(--txt);border-color:var(--mut)}
 button.danger{background:transparent;border:1px solid #5a2a2a;color:var(--bad);font-weight:500}
-button.danger:hover:not(:disabled){background:#2a1515}
+button.danger:hover:not(:disabled){background:#f3ddd5}
 button.sm{padding:4px 10px;font-size:12px}
 .row{display:flex;gap:10px;flex-wrap:wrap}.row>*{flex:1;min-width:0}
 .btnwrap{display:inline-flex;align-items:center;gap:7px}
@@ -85,23 +85,23 @@ td{padding:9px 8px;border-bottom:1px solid var(--line2);vertical-align:middle}
 tr:last-child td{border-bottom:0}
 tbody tr{transition:background .12s}
 tbody tr:hover{background:rgba(0,162,176,.08)}
-tr.rowdead td{opacity:.45}
+tr.rowdead td{color:var(--mut)}
 tr.rowdead td:first-child b{font-weight:400;text-decoration:line-through}
 
 .pill{display:inline-block;padding:2px 9px;border-radius:99px;font-size:11px;font-weight:600;white-space:nowrap}
 .pill::before{content:"";display:inline-block;width:6px;height:6px;border-radius:50%;margin-right:6px;background:currentColor;vertical-align:1px}
-.pill.running{background:#12301f;color:var(--ok)}
-.pill.stopped{background:#3a2c14;color:var(--warn)}
-.pill.deleted,.pill.absent{background:#33181c;color:var(--bad)}
-.pill.paused{background:#3a2c14;color:var(--warn);animation:blink 1.2s ease-in-out infinite}
-.pill.pending,.pill.other,.pill.unknown{background:#232c40;color:var(--mut)}
-.pill.drift{background:#42320f;color:var(--warn);margin-left:6px}
-.pill.provisioning{background:#12301f;color:var(--acc);animation:blink 1.2s ease-in-out infinite}
-.pill.deleting{background:#42320f;color:var(--warn);animation:blink 1.2s ease-in-out infinite}
-.pill.t_open,.pill.t_in_progress{background:#232c40;color:var(--mut)}
-.pill.t_resolved{background:#12301f;color:var(--ok)}
-.pill.t_closed{background:#33181c;color:var(--bad)}
-@keyframes blink{50%{opacity:.45}}
+.pill.running{background:#d9ebe6;color:var(--ok)}
+.pill.stopped{background:#f4e6c6;color:var(--warn)}
+.pill.deleted,.pill.absent{background:#f3ddd5;color:var(--bad)}
+.pill.paused{background:#f4e6c6;color:var(--warn);animation:blink 1.2s ease-in-out infinite}
+.pill.pending,.pill.other,.pill.unknown{background:var(--panel3);color:var(--mut)}
+.pill.drift{background:#f4e6c6;color:var(--warn);margin-left:6px}
+.pill.provisioning{background:var(--acc-dim);color:var(--acc);animation:blink 1.2s ease-in-out infinite}
+.pill.deleting{background:#f4e6c6;color:var(--warn);animation:blink 1.2s ease-in-out infinite}
+.pill.t_open,.pill.t_in_progress{background:var(--panel3);color:var(--mut)}
+.pill.t_resolved{background:#d9ebe6;color:var(--ok)}
+.pill.t_closed{background:#f3ddd5;color:var(--bad)}
+@keyframes blink{50%{background-color:transparent}}
 
 .bar{height:8px;background:var(--panel2);border-radius:4px;overflow:hidden;margin:5px 0 2px}
 .bar>i{display:block;height:100%;background:var(--acc);border-radius:4px;transition:width .4s}
@@ -117,7 +117,7 @@ tr.rowdead td:first-child b{font-weight:400;text-decoration:line-through}
 .stat .v small{font:500 13px var(--body);color:var(--mut)}
 .stat .pct{font-size:11px;color:var(--mut)}
 .statrow{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px}
-.lowbal{margin-top:10px;padding:10px 14px;border-radius:12px;font-size:13px;background:#3d3312;
+.lowbal{margin-top:10px;padding:10px 14px;border-radius:12px;font-size:13px;background:#f4e6c6;
   border:1px solid var(--warn);color:var(--warn)}
 
 .msg{font-size:13px;margin-top:10px;min-height:0}
@@ -162,7 +162,7 @@ footer.colab{padding:26px 20px 30px;text-align:center}
 .colab .cw,.colab .sw{font:600 13px var(--disp);letter-spacing:.14em;color:var(--mut);text-transform:uppercase}
 .colab .sw{font-family:'Orbit',var(--disp)}
 .colab svg.mklogo{height:26px;width:auto;display:block}
-.buildline{display:block;margin-top:10px;font:400 11px/1.4 var(--disp);letter-spacing:.02em;color:var(--mut);opacity:.75}
+.buildline{display:block;margin-top:10px;font:400 11px/1.4 var(--disp);letter-spacing:.02em;color:var(--mut);}
 
 /* ── modal ── */
 .modal{position:fixed;inset:0;background:rgba(0,12,14,.72);z-index:50;display:none;animation:fadein .15s ease-out}
@@ -206,8 +206,8 @@ pre.codebox{background:var(--panel2);padding:10px 12px;border-radius:8px;overflo
 .incband{display:flex;align-items:center;gap:7px;flex-wrap:wrap;padding:10px 14px;border-radius:10px;
   border:1px solid var(--line);border-left:4px solid var(--acc);background:var(--panel);
   font-size:13px;margin-bottom:14px}
-.incband.ok{border-left-color:var(--ok);background:#0d2417}
-.incband.warn{border-left-color:var(--warn);background:#231b0b}
+.incband.ok{border-left-color:var(--ok);background:#d9ebe6}
+.incband.warn{border-left-color:var(--warn);background:#f4e6c6}
 .incband .sep{color:var(--mut)}
 .incband .driftwarn{color:var(--warn);font-weight:600}
 .incband .provwarn{color:var(--warn)}
@@ -1052,7 +1052,7 @@ function drawVms(vms){
       <td style="white-space:nowrap;text-align:right">${r.status!=="deleted"
         ?`${r.status==="stopped"?`<button class="ghost sm" onclick="vmPower('${esc(r.ref_id)}','start',this)" title="Arrancar VM">▶</button>`
           :r.status==="running"?`<button class="ghost sm" onclick="vmPower('${esc(r.ref_id)}','stop',this)" title="Detener VM">⏸</button>`
-          :`<span style="opacity:.45;font-size:12px" title="En preparación — aún no se puede arrancar/detener">—</span>`}
+          :`<span style="color:var(--mut);font-size:12px" title="En preparación — aún no se puede arrancar/detener">—</span>`}
           <button class="ghost sm" onclick="openSsh('${esc(r.ref_id)}','${esc(r.name)}')" title="Terminal SSH en el navegador">🖥</button>
           <button class="ghost sm" onclick="copyText('ssh ${esc(r.host_id)}@${esc(sshDom())}',this)" title="Copiar comando SSH">📋</button>
           <button class="ghost sm" onclick="refreshKeys('${esc(r.ref_id)}','${esc(r.name)}')" title="Reinyectar mis claves SSH en esta VM">🔑</button>
@@ -1076,7 +1076,7 @@ function drawSvcs(svs){
       <td style="text-align:right;white-space:nowrap">${r.status!=="deleted"
         ?`${r.status==="stopped"?`<button class="ghost sm" onclick="svPower('${esc(r.ref_id)}','start',this)" title="Arrancar servicio">▶</button>`
           :r.status==="running"?`<button class="ghost sm" onclick="svPower('${esc(r.ref_id)}','stop',this)" title="Detener servicio">⏸</button>`
-          :`<span style="opacity:.45;font-size:12px" title="En preparación">—</span>`}
+          :`<span style="color:var(--mut);font-size:12px" title="En preparación">—</span>`}
           <button class="ghost sm" onclick="openSvLogs('${esc(r.ref_id)}','${esc(r.name)}')" title="Logs del servicio">📄</button>
           <button class="ghost sm" onclick="svScale('${esc(r.ref_id)}','${esc(r.name)}',this)" title="Escalar replicas">⚖</button>
           <button class="danger sm" onclick="delSv('${esc(r.ref_id)}','${esc(r.name)}',this)">✕</button>`:""}</td></tr>`).join("")}
@@ -1670,12 +1670,12 @@ async function openBugDetail(tid){
   m.innerHTML=`<div class="cbox" style="width:min(640px,94vw);max-height:86vh;overflow:auto">
     <h3>#${t.id} · ${esc(t.title)} ${ticketPill(t.status)}</h3>
     <p class="hint" style="margin-top:0">${catLabel(t.category)} · enviado ${fdate(t.created_at)}${t.updated_at&&t.updated_at!==t.created_at?` · actualizado ${fdate(t.updated_at)}`:""}</p>
-    <pre style="white-space:pre-wrap;font:13px var(--mono);background:#0d1420;padding:10px;border-radius:8px;margin:0 0 12px">${esc(t.description)}</pre>
+    <pre style="white-space:pre-wrap;font:13px var(--mono);color:#d6eef0;background:#0d1420;padding:10px;border-radius:8px;margin:0 0 12px">${esc(t.description)}</pre>
     ${t.admin_note?`<div class="hint">Nota del admin: ${esc(t.admin_note)}</div>`:""}
     <h3 style="font-size:12px;color:var(--mut);text-transform:uppercase;letter-spacing:.05em;margin:14px 0 8px">Hilo</h3>
     <div id="bugReplies">${t.replies.map(r=>`
       <div style="margin-bottom:10px"><div class="hint" style="margin:0 0 2px">${r.username==="admin"?"<b>Admin</b>":esc(r.username)} · ${fdate(r.created_at)}</div>
-      <pre style="white-space:pre-wrap;font:13px var(--mono);background:#0d1420;padding:8px;border-radius:8px;margin:0">${esc(r.body)}</pre></div>`).join("")
+      <pre style="white-space:pre-wrap;font:13px var(--mono);color:#d6eef0;background:#0d1420;padding:8px;border-radius:8px;margin:0">${esc(r.body)}</pre></div>`).join("")
       ||`<div class="empty" style="padding:6px">Sin mensajes todavía.</div>`}</div>
     ${t.status!=="closed"
       ?`<div class="fld mt"><label>Agregar un mensaje</label><textarea id="bugReply" rows="3" maxlength="8000"></textarea></div>

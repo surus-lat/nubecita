@@ -1,0 +1,113 @@
+# RFC-019: Arquitectura Hardware-Agnóstica para Endpoints LLM Bare-Metal y Contenerizados (`Refs #19`)
+
+**Estado:** Propuesta / Plan de Implementación (Branch `feat/issue-19-baremetal-llm-plan`, recalibrado con field test A5000 2026-12-05)  
+**Issue:** `surus-lat/nubecita#19`  
+**Objetivo:** Permitir que un usuario levante un endpoint OpenAI-compatible en `nubecita` a partir de un ID de **Hugging Face** o **ModelScope**, usando runtimes bare-metal Zero-Linux (`llm.asm` u otros) únicamente cuando el hardware, firmware exacto y tamaño de artefacto alcanzan tier verificado de inferencia (`T1`), y degradando empíricamente a runtimes estándar (`vLLM`, `llama.cpp`) en el mismo nodo cuando solo existe tier `T0` (consola/red).
+
+---
+
+## 0. Calibración Empírica de Campo (Proxmox VE + NVIDIA RTX A5000 GA102, 2026-12-05)
+
+Antes de implementar código de producción, se ejecutó un field test en hardware real (VM 9102 sobre PVE con `RTX A5000` en VFIO passthrough, `Qwen3-0.6B-Q8_0`, ISO El Torito de 714 MB, GSP `610.43.02`):
+
+| Capa | Resultado en A5000 real | Impacto en arquitectura |
+|---|---|---|
+| `M0` UEFI boot -> shell `m0>` en `COM1` (`serial0=socket`) | **PASS** | `serial0=socket` + comandos `selftest/gpu/net` pasan a ser superficie oficial de probe |
+| TUI GOP `1280x800` + HUD | **PASS** | Disponible vía noVNC (`:8006`) para diagnóstico visual `T0` |
+| Stack de red `e1000` (ARP/IPv4/ICMP/DHCP/TCP) | **PASS** (HTTP `:8080` sin listener porque no arranca el engine) | Confirmado `nic_model="e1000"` + DHCP/LAN |
+| `VBIOS FWSEC-FRTS`, selftests `R610/GMMUv2/Radix3`, `GSP.DAT` (`CRC32=0DEF2D78`) | **PASS** | El motor valida hash/CRC32 estricto contra la versión GSP pineada |
+| `M1` (`SEC2 BooterLoad -> GSP-RM`) | **FAIL** (`SEC2_MB0=000000008028E000`, `SEC2_CPUCTL=0000000000000020`) | GA10x bare-metal queda clasificado en **`T0` (no `T1`)**; inferencia degrada a `vllm-container` / `llamacpp-microvm` |
+| Toolchain de build (`nasm`) | `2.16.03` falla en `loader.asm`; compila solo con **`nasm <= 2.15.05`** | Builder reproducible debe pinear `nasm <= 2.15.x` + `--extract-only` del `.run` NVIDIA |
+
+---
+
+## 1. Principios de Arquitectura
+
+1. **Agnóstico al acelerador y al firmware (`AcceleratorSpec` + `FirmwareSpec`)**: Ningún módulo de control plane (`app.py`, `scheduler.py`) puede asumir NVIDIA/CUDA ni solo `compute_cap`. Todo nodo declara `(vendor, arch_family, model, compute_cap, vram_mb, pcie_addr)` y su `FirmwareSpec` (`gsp_version`, `vbios_era`, `blob_tag`, `blob_crc32`, `toolchain_pin`). En un mismo cluster conviven versiones GSP distintas (ej. `550.54.10`, `595.112.07`, `610.43.02`).
+2. **Tiers de capacidad empíricos (`T0` vs `T1`)**:
+   - **`T0`**: UEFI/consola serial + red `e1000` + selftests hardware (`M0`). Útil para bring-up y diagnóstico, **no** elegible para servir tráfico de inferencia.
+   - **`T1`**: Inferencia completa + API OpenAI `:8080` verificada (`M1 + M2` o runtime Linux/contenedor).
+   - Todo pedido de endpoint productivo exige `required_tier="T1"`. Si un motor bare-metal solo alcanza `T0` en esa tarjeta/firmware, `RuntimePlanner` hace fallback automático y auditable a `vllm-container` o `llamacpp-microvm`.
+3. **Agnóstico al origen y entrega de pesos (`ModelSourceAdapter` + `WeightDeliveryStrategy`)**:
+   - Modelos pequeños (`<= ~1 GB`): **`embedded-iso-block`** (ISO El Torito con `.asmbin` + GSP) o arranque `-kernel elf -initrd asmbin` (~85 ms) — ambos validados para VM de 0 GB de disco.
+   - Modelos grandes (`>4 GiB`) vía `EFI_BLOCK_IO_PROTOCOL` o `nbd-http-stream`: quedan explícitamente marcados como **hito no verificado en hardware real (`milestone_unverified`)** y requieren spike dedicado antes de habilitarse en producción.
+4. **Agnóstico al hipervisor (`ComputeLaunchSpec` + `ProbeSpec`)**: El planner emite un contrato neutro; `ProxmoxDriver`, `AgentDriver` e `IncusDriver` lo traducen manejando sus pitfalls nativos.
+5. **Stateless + Dueño-primero**: Al no existir disco writable del tenant, ante `owner_active=true` en nodos compartidos se re-instancia en otro nodo elegible y se actualiza el target del túnel.
+
+---
+
+## 2. Arquitectura en 5 Capas
+
+```
+Usuario (UI / CLI / API)
+   │  POST /endpoints { model_id: "hf:Qwen/Qwen3-0.6B-GGUF", quant: "Q8_0", runtime: "auto" }
+   ▼
+[Capa 1] ModelSourceAdapter + ModelArtifactResolver
+   │  Resuelve HF / ModelScope / OCI -> ModelManifest (family, format, size_bytes, sha256, min_vram_mb)
+   ▼
+[Capa 2] RuntimePlanner + EngineRegistry (T0 vs T1) + Scheduler
+   │  Cruza ModelManifest x EngineCapability (FirmwareRule + max_verified_model_mb) x NodeRuntimeView
+   │  required_tier="T1" -> en GA10x actual degrada a vllm-container / llamacpp-microvm con razón explícita
+   ▼
+[Capa 3] JobQueue + WeightDeliveryStrategy
+   │  <=1 GB bare-metal: embedded-iso-block (subida obligatoria a <storage>/template/iso/ en PVE)
+   │  T1 Linux/Container: host-cache-block / oci-volume  |  >4 GiB BlockIO/NBD: [MILESTONE UNVERIFIED]
+   ▼
+[Capa 4] ComputeLaunchSpec -> NodeDriver (Proxmox / Agent QemuRuntime / Incus)
+   │  PVE: 2-pass config (qm create + pvesh set), q35+ovmf, rombar=0, serial0=socket, e1000, ide2 boot
+   │  Probe: serial0=socket (T0/baremetal) o HTTP /v1/models (T1)
+   ▼
+[Capa 5] EndpointGateway + TunnelManager (tunnel.py -> /endpoints/{id}/v1/*)
+      Reenvía SSE streaming + expone acceso diagnóstico (noVNC / terminal serial) para T0
+```
+
+---
+
+## 3. Contratos y Abstracciones (`runtimes/contracts.py`)
+
+- `FirmwareSpec`: `gsp_version`, `vbios_era`, `blob_tag`, `blob_crc32`, `blob_sha256`, `toolchain_pin`.
+- `AcceleratorSpec`: incluye `firmware: FirmwareSpec` junto a `vendor`, `arch_family`, `model`, `compute_cap`, `vram_mb`, `pcie_addr`.
+- `AcceleratorRule`: permite filtrar por `gpu_models`, `gsp_versions`, `blob_crc32s` y declara `verified_tier: Literal["T0", "T1"]`.
+- `EngineCapability`: agrega `max_verified_model_mb` (ej. `1024` MB para `embedded-iso-block`), `machine_type`, `pci_rombar`, `toolchain_pin` y `probe: ProbeSpec`.
+- `ProbeSpec`: `kind="serial_socket" | "http" | "qmp"`, `target`, `serial_commands=("selftest", "gpu", "net")`.
+
+---
+
+## 4. Flujo Técnico y Pitfalls Reales de `NodeDriver` (Proxmox VE + QEMU)
+
+### Pitfalls verificados en producción que `ProxmoxDriver` debe encapsular
+1. **Directorio de ISOs en PVE:** Proxmox solo indexa imágenes en **`<storage>/template/iso/`** (no `<storage>/iso/`); subir a la ruta incorrecta provoca `qm set --ide2` con `exit 255`. `WeightDeliverySpec.pve_storage_subdir` codifica `"template/iso"`.
+2. **Creación en dos pasadas:** El endpoint de creación de VM no expone `bios`, `hostpci0` ni `efidisk0` en una sola llamada -> `ProxmoxDriver` debe aplicar una segunda pasada vía `PUT /nodes/{node}/qemu/{vmid}/config` (`pvesh set`).
+3. **Configuración VFIO bare-metal exacta:**
+   - `machine: q35`, `bios: ovmf`, sin disco OS (`0 GB`).
+   - `hostpci0: <bdf>,rombar=0,pcie=1` (`rombar=0` obligatorio porque `llm.asm` lee el VBIOS desde `BAR0`; es esperable ver `vfio-pci ... Enabling HDA controller` en el journal del host).
+   - `serial0: socket` para probe sin guest agent (`qm terminal <vmid>`).
+   - `net0: e1000` (con MAC determinista si DHCP estático, o user-mode `restrict=on` cuando no requiera LAN).
+   - `ide2: <storage>:iso/<nombre>.iso,media=cdrom` + `boot: order=ide2`.
+4. **Builder reproducible (si el nodo o worker genera ISOs):**
+   - Pinear **`nasm <= 2.15.05`** (en Debian 13 `2.16.03` falla `loader.asm` con `-Werror`).
+   - Extraer `gsp_ga10x.bin` con `nvidia.run --extract-only` sin instalar driver en el host de build.
+
+### Superficie de Probe (`serial0=socket`)
+Para runtimes bare-metal sin Linux ni HTTP listener (`T0` o arranque temprano), el `NodeDriver` implementa `probe_serial()` enviando `selftest`, `gpu` y `net` al socket `serial0` y parseando el prompt `m0>` antes de declarar el recurso listo o diagnosticar fallas como `M1 ERR: BooterLoad failed`.
+
+---
+
+## 5. Matriz de Hardware y Estado Real
+
+| Acelerador / Firmware | Tier verificado hoy | Motor elegido (`required_tier="T1"`) | Bring-up disponible (`required_tier="T0"`) |
+|---|---|---|---|
+| NVIDIA GA10x (`RTX A5000`, `GSP 610.43.02`) | **`T0`** (M0+TUI+e1000 OK; M1 falla) | Fallback automático a `vllm-container` / `llamacpp-microvm` | `llm-asm-uefi` (`<=1 GB` ISO, `rombar=0`, `serial0=socket`) |
+| NVIDIA Ada (`RTX 4090 / L40S`, `SM89`) | **`T1` solo bajo Linux** | `vllm-container` / `llamacpp-microvm` | Pendiente driver `nvidia_ad10x/` |
+| AMD RDNA3 / CDNA3 (`gfx1100`/`gfx942`) | **`T1` bajo Linux/ROCm** | `vllm-container` | — |
+| Intel / CPU AVX2 | **`T1` bajo Linux/MicroVM** | `llamacpp-microvm` | — |
+
+---
+
+## 6. Roadmap de Implementación (PRs Incrementales)
+
+- **PR-19A (Este PR — Plan + Contratos calibrados)**: RFC-019, UX spec, `runtimes/contracts.py` (`T0/T1`, `FirmwareSpec`, `ProbeSpec`) + `test_issue_19_contracts.py` en CI.
+- **PR-19B (Resolver HF/ModelScope + Builder Reproducible)**: `runtimes/resolver.py`, `GET /models/resolve`, cache SHA-256 + builder `nasm 2.15.05` en contenedor aislado.
+- **PR-19C (`ProxmoxDriver` / `QemuRuntime` Bare-Metal `T0` + Probe Serial)**: subida a `template/iso/`, configuración PVE en 2 pasadas (`q35`, `ovmf`, `rombar=0`, `serial0=socket`), y gateway diagnóstico.
+- **PR-19D (Spike >4 GiB BlockIO/NBD + Activación `T1` por Firmware)**: validar streaming >4 GiB y activar regla `verified_tier="T1"` apenas upstream resuelva `M1/M2` en GA10x o AD10x.
+- **PR-19E (UI/UX en `web-react`)**: pestaña `"Endpoint LLM"` en `ResourceLaunchWizard.tsx`, badge transparente `T0 -> Fallback` vs `T1`, progreso por fases y playground SSE.

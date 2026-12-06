@@ -5315,7 +5315,7 @@ job "{n}" {{
       config {{
         image = "{body.image}"
         ports = ["http"]
-        labels = {{ client = "{client_id}" }}
+        labels = [{{ client = "{client_id}" }}]
       }}
 
       resources {{
@@ -5388,7 +5388,7 @@ async def create_service(body: ServiceCreate, client: dict = Depends(current_cli
                         "Config": {
                             "image": body.image,
                             "ports": ["http"],
-                            "labels": {"client": client["id"]}
+                            "labels": [{"client": client["id"]}]
                         },
                         "Resources": {"CPU": body.cpu * 100, "Memory": body.ram_mb}
                     }]

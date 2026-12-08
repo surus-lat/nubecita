@@ -366,6 +366,7 @@ def main():
         ("test_vision_e2e.py", "test_vision_e2e"),  # paridad de visión: enroll/GPU/SSH/leads/installers
         ("test_ecosystem_15.py", "test_ecosystem_15"),
         ("test_issue_19_contracts.py", "test_issue_19_contracts"),  # issue #15: Incus/export/reservas/OIDC/metrics/SBOM
+        ("test_issue_19_runtimes.py", "test_issue_19_runtimes"),
     ]
     for test_file, name in tests:
         try:

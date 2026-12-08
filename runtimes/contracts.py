@@ -15,7 +15,7 @@ from typing import Iterable, Literal, Optional, Protocol, runtime_checkable
 
 
 Vendor = Literal["nvidia", "amd", "intel", "apple", "cpu"]
-BootMode = Literal["uefi-baremetal", "linux-vm", "oci-container"]
+BootMode = Literal["uefi-baremetal", "multiboot-baremetal", "linux-vm", "oci-container"]
 ArtifactFormat = Literal["gguf", "asmbin", "safetensors", "onnx"]
 DeliveryStrategy = Literal["embedded-iso-block", "host-cache-block", "nbd-http-stream", "oci-volume"]
 CapabilityTier = Literal["T0", "T1"]   # T0=UEFI/red/selftests (M0), T1=inferencia + API (M1+M2)
@@ -41,6 +41,7 @@ class FirmwareSpec:
     blob_crc32: str = ""       # ej. "0DEF2D78"
     blob_sha256: str = ""
     toolchain_pin: str = ""    # ej. "nasm<=2.15.05"
+    nvrm_abi: str = ""         # ej. "590.48.01" para ioctls /dev/nvidia*
 
 
 @dataclass(frozen=True)
@@ -81,6 +82,8 @@ class AcceleratorSpec:
             c.upper() for c in rule.blob_crc32s
         }:
             return False
+        if rule.nvrm_abis and self.firmware.nvrm_abi not in rule.nvrm_abis:
+            return False
         return True
 
 
@@ -95,6 +98,7 @@ class AcceleratorRule:
     max_cc: str = ""
     gsp_versions: tuple[str, ...] = ()
     blob_crc32s: tuple[str, ...] = ()
+    nvrm_abis: tuple[str, ...] = ()
     verified_tier: CapabilityTier = "T1"
     note: str = ""
 
@@ -336,6 +340,65 @@ def default_engine_registry() -> EngineRegistry:
                 ),
                 preferred_delivery="embedded-iso-block",
                 priority=100,
+            ),
+            EngineCapability(
+                engine_id="llm-asm-linux-nvrm",
+                boot_mode="linux-vm",
+                accelerator_rules=(
+                    AcceleratorRule(
+                        vendor="nvidia",
+                        arch_families=("ampere",),
+                        min_cc="8.6",
+                        max_cc="8.6",
+                        nvrm_abis=("570.124.06",),
+                        verified_tier="T0",
+                        note="Field-test cluster.surus.lat (2026-12-08): 00-engine/bin/asm-llm-gpu usa ioctls /dev/nvidia* con ABI fija; 590.48.01 incompatible",
+                    ),
+                ),
+                supported_formats=("asmbin",),
+                supported_families=("qwen3", "qwen3_5_moe", "qwen3_6_moe"),
+                supported_quants=("Q8_0", "Q4_0", "Q4_K"),
+                overhead_cpu=2,
+                overhead_ram_mb=2048,
+                overhead_os_disk_gb=2,
+                nic_model="virtio-net",
+                firmware="bios",
+                machine_type="q35",
+                api_port=8080,
+                probe=ProbeSpec(kind="http", target="/v1/models"),
+                preferred_delivery="host-cache-block",
+                priority=90,
+            ),
+            EngineCapability(
+                engine_id="llm-asm-cpu-os",
+                boot_mode="multiboot-baremetal",
+                accelerator_rules=(
+                    AcceleratorRule(
+                        vendor="cpu",
+                        verified_tier="T1",
+                        note="Field-test proxmox.surus.lat EPYC 7352 KVM (2026-12-08): 02-baremetal-os 62KB ELF, 0 GB disco, Qwen3-0.6B Q8_0 boot 149.5ms, prefill 338.5 tok/s, decode 42.2 tok/s (16 vCPU)",
+                    ),
+                ),
+                supported_formats=("asmbin",),
+                supported_families=("qwen3",),
+                supported_quants=("Q8_0", "Q4_0", "Q4_K"),
+                max_verified_model_mb=2048,
+                overhead_cpu=8,
+                overhead_ram_mb=2048,
+                overhead_os_disk_gb=0,
+                nic_model="virtio-net",
+                firmware="bios",
+                machine_type="q35",
+                efi_image_ref="llm-asm/02-baremetal-os/asm-llm-os.elf",
+                toolchain_pin="nasm==2.15.05",
+                api_port=8080,
+                probe=ProbeSpec(
+                    kind="serial_socket",
+                    target="serial0=socket",
+                    serial_commands=("help", "stats"),
+                ),
+                preferred_delivery="host-cache-block",
+                priority=80,
             ),
             EngineCapability(
                 engine_id="vllm-container",

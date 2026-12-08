@@ -111,3 +111,13 @@ Para runtimes bare-metal sin Linux ni HTTP listener (`T0` o arranque temprano), 
 - **PR-19C (`ProxmoxDriver` / `QemuRuntime` Bare-Metal `T0` + Probe Serial)**: subida a `template/iso/`, configuración PVE en 2 pasadas (`q35`, `ovmf`, `rombar=0`, `serial0=socket`), y gateway diagnóstico.
 - **PR-19D (Spike >4 GiB BlockIO/NBD + Activación `T1` por Firmware)**: validar streaming >4 GiB y activar regla `verified_tier="T1"` apenas upstream resuelva `M1/M2` en GA10x o AD10x.
 - **PR-19E (UI/UX en `web-react`)**: pestaña `"Endpoint LLM"` en `ResourceLaunchWizard.tsx`, badge transparente `T0 -> Fallback` vs `T1`, progreso por fases y playground SSE.
+
+---
+
+## 7. Actualización Empírica 2026-12-08 (Cluster SURUS: KVM Bare-Metal CPU + NVRM ABI)
+
+Ver detalle completo en `docs/cluster-field-tests-2026-12-08.md`.
+
+- **`llm-asm-cpu-os` (`multiboot-baremetal`, `T1`)**: validado end-to-end en `proxmox.surus.lat` (EPYC 7352, KVM, **0 GB disco**, `Qwen3-0.6B Q8_0` `.asmbin`): boot en **149.52 ms**, prefill **338.53 tok/s**, decode **42.18 tok/s** (16 vCPU).
+- **`llm-asm-linux-nvrm` (`linux-vm`, `T0`)**: separado y gateado por `FirmwareSpec.nvrm_abi` tras verificar en `cluster.surus.lat` (Driver `590.48.01`) que `00-engine/bin/llm-asm inspect/vram-plan` funciona sin deps dinámicas pero `asm-llm-gpu` (ioctls `/dev/nvidia*`) requiere ABI exacta.
+- **Implementación agregada en este branch**: `runtimes/resolver.py`, `runtimes/launch_builder.py`, `runtimes/probe.py`, `ProxmoxDriver.provision_two_pass_qemu()` y `test_issue_19_runtimes.py`.

@@ -416,6 +416,10 @@ let adminTab="overview";
 let clientFilter="active";
 const $=s=>document.querySelector(s);
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+// F-021 (08/12): escape para valores DENTRO de strings JS de atributos
+// onclick (JSON.stringify escapa comillas/backslashes; esc() protege el
+// atributo HTML). Usar SIEMPRE en vez de esc() para args de usuario.
+const jsq=s=>esc(JSON.stringify(String(s??"")));
 const fdate=s=>s?String(s).slice(0,10):"—";
 const fmtCr=x=>(Math.round((+x||0)*100)/100).toLocaleString("es-AR",{maximumFractionDigits:2});
 function vmIp(ref,subnet){const v=parseInt(ref);return isNaN(v)||!subnet?"—":`10.20.${subnet}.${v-6100+2}`;}
@@ -957,7 +961,7 @@ async function loadTokens(){
         <td class="muted" style="font-size:12px">${t.last_used_at?String(t.last_used_at).slice(0,16).replace("T"," ")+" UTC":"nunca"}</td>
         <td style="white-space:nowrap;text-align:right">
           <button class="ghost sm" onclick="renameToken('${esc(t.id)}',this)" title="Renombrar">✏️</button>
-          ${t.is_current?"":`<button class="danger sm" onclick="revokeToken('${esc(t.id)}','${esc(t.label||"sin etiqueta")}',this)" title="Revocar">✕</button>`}
+          ${t.is_current?"":`<button class="danger sm" onclick="revokeToken(${jsq(t.id)},${jsq(t.label||"sin etiqueta")},this)" title="Revocar">✕</button>`}
         </td></tr>`).join("")}
       </table></div>`
     :`<div class="empty">Sin tokens. Creá uno abajo para usar la API.</div>`;

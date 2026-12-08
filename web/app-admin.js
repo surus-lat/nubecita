@@ -263,7 +263,7 @@ function drawResList(rows){
            ?`<button class="ghost sm" onclick="vmAction('${r.ref_id}','start',this)" title="Iniciar">▶</button>
              <button class="ghost sm" onclick="vmAction('${r.ref_id}','stop',this)" title="Detener">⏸</button>
              <button class="ghost sm" onclick="vmAction('${r.ref_id}','restart',this)" title="Reiniciar">↻</button>`:"")
-           +`<button class="danger sm" onclick="forceDel('${r.kind}','${esc(r.ref_id)}','${esc(r.name||r.ref_id)}',this)" title="Borrar forzoso">✕</button>`
+           +`<button class="danger sm" onclick="forceDel(${jsq(r.kind)},${jsq(r.ref_id)},${jsq(r.name||r.ref_id)},this)" title="Borrar forzoso">✕</button>`
          :""}</td></tr>`).join("")}
      </table></div>`
     :`<div class="empty">Sin recursos en el ledger.</div>`;
@@ -378,7 +378,7 @@ async function loadAdmTokens(username){
         <td class="mono" style="font-size:12px">${esc(t.label||"sin etiqueta")}</td>
         <td class="muted" style="font-size:12px">${fdate(t.created_at)}</td>
         <td class="muted" style="font-size:12px">${t.last_used_at?String(t.last_used_at).slice(0,16).replace("T"," ")+" UTC":"nunca"}</td>
-        <td style="text-align:right"><button class="danger sm" onclick="admRevokeToken('${esc(username)}','${esc(t.id)}','${esc(t.label||"sin etiqueta")}',this)" title="Revocar este token">✕</button></td>
+        <td style="text-align:right"><button class="danger sm" onclick="admRevokeToken(${jsq(username)},${jsq(t.id)},${jsq(t.label||"sin etiqueta")},this)" title="Revocar este token">✕</button></td>
       </tr>`).join("")}
       </table></div>`
     :`<div class="empty" style="padding:6px">Sin tokens.</div>`;

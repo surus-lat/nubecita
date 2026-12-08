@@ -38,6 +38,10 @@ def default_http_get_json(url: str, timeout: float = 15.0) -> Any:
 
 def infer_family(model_id: str, architecture: str = "") -> str:
     text = f"{model_id} {architecture}".lower()
+    if "qwen4" in text or "qwen_4" in text:
+        return "qwen4_moe" if "moe" in text or "a3b" in text or "35b" in text else "qwen4"
+    if "qwen3.8" in text or "qwen3_8" in text:
+        return "qwen3"
     if "qwen3.6" in text or "qwen3_6" in text:
         return "qwen3_6_moe" if "moe" in text or "a3b" in text or "35b" in text else "qwen3"
     if "qwen3.5" in text or "qwen3_5" in text:
@@ -46,6 +50,30 @@ def infer_family(model_id: str, architecture: str = "") -> str:
         return "qwen3"
     if "qwen2" in text:
         return "qwen2"
+    if "deepseek" in text:
+        return "deepseek"
+    if "kimi" in text:
+        return "kimi"
+    if "minicpm" in text:
+        return "minicpm"
+    if "nemotron" in text:
+        return "nemotron_h"
+    if "ergo" in text:
+        return "ergo"
+    if "flux" in text:
+        return "flux"
+    if "hunyuan" in text:
+        return "hunyuan"
+    if "cohere" in text or "transcribe" in text:
+        return "cohere_asr"
+    if "voxtral" in text:
+        return "voxtral"
+    if "granite" in text:
+        return "granite"
+    if "ocria" in text:
+        return "ocria"
+    if "libra-tts" in text or "higgs-tts" in text or "drama" in text:
+        return "tts"
     if "llama" in text:
         return "llama"
     if "gemma" in text:
@@ -151,6 +179,12 @@ class HFModelAdapter:
         cfg = meta.get("config") or {}
         archs = cfg.get("architectures") or []
         arch = str(archs[0]) if archs else ""
+        tags = [str(t) for t in (meta.get("tags") or [])]
+        pipeline = infer_pipeline_tag(repo, str(meta.get("pipeline_tag") or ""), tags)
+        has_mmproj = any("mmproj" in str(f.get("name") or "").lower() for f in files)
+        requires_mmproj = pipeline == "image-text-to-text" and (fmt == "gguf" or has_mmproj)
+        est_vram = estimate_vram_mb(size_bytes, fmt, kv_overhead_mb=2048 if pipeline == "image-text-to-text" else 1024)
+        min_gpus, shm_mb = infer_gpu_and_shm(est_vram)
         return ModelManifest(
             source="hf",
             model_id=repo,
@@ -161,7 +195,13 @@ class HFModelAdapter:
             artifact_url=f"https://huggingface.co/{repo}/resolve/main/{fname}",
             sha256=str(picked.get("sha256") or ""),
             size_bytes=size_bytes,
-            estimated_vram_mb=estimate_vram_mb(size_bytes, fmt),
+            estimated_vram_mb=est_vram,
+            pipeline_tag=pipeline,
+            requires_mmproj=requires_mmproj,
+            gated=bool(meta.get("gated")),
+            min_gpus=min_gpus,
+            shm_mb=shm_mb,
+            api_endpoint=_PIPELINE_ENDPOINTS.get(pipeline, "/v1/chat/completions"),
         )
 
 
@@ -248,3 +288,114 @@ class ModelArtifactResolver:
                 f"hf:{ref}", preferred_quant=preferred_quant, preferred_formats=preferred_formats
             )
         raise ValueError(f"referencia de modelo inválida: {model_ref}")
+
+
+_PIPELINE_ENDPOINTS = {
+    "text-generation": "/v1/chat/completions",
+    "image-text-to-text": "/v1/chat/completions",
+    "image-to-text": "/v1/chat/completions",
+    "feature-extraction": "/v1/embeddings",
+    "automatic-speech-recognition": "/v1/audio/transcriptions",
+    "text-to-speech": "/v1/audio/speech",
+    "text-to-image": "/v1/images/generations",
+}
+
+
+def infer_pipeline_tag(model_id: str, meta_pipeline: str = "", tags: list[str] | None = None) -> str:
+    if meta_pipeline in _PIPELINE_ENDPOINTS:
+        return meta_pipeline
+    text = f"{model_id} {' '.join(tags or [])}".lower()
+    if any(k in text for k in ("text-to-image", "flux", "hunyuanimage", "krea-2", "image-generation")):
+        return "text-to-image"
+    if any(k in text for k in ("automatic-speech-recognition", "transcribe", "voxtral", "asr")):
+        return "automatic-speech-recognition"
+    if any(k in text for k in ("text-to-speech", "tts", "drama-3")):
+        return "text-to-speech"
+    if any(k in text for k in ("feature-extraction", "embed", "contrastive", "retrieval")):
+        return "feature-extraction"
+    if any(k in text for k in ("image-to-text", "ocria", "ocr")):
+        return "image-to-text"
+    if any(k in text for k in ("image-text-to-text", "docling", "-vl", "vision", "multimodal")):
+        return "image-text-to-text"
+    return "text-generation"
+
+
+def infer_gpu_and_shm(estimated_vram_mb: int, single_gpu_vram_mb: int = 24576) -> tuple[int, int]:
+    if estimated_vram_mb <= single_gpu_vram_mb:
+        return 1, 0
+    min_gpus = max(2, (estimated_vram_mb + single_gpu_vram_mb - 1) // single_gpu_vram_mb)
+    # Potencia de 2 para tensor parallelism (2, 4, 8)
+    tp = 2
+    while tp < min_gpus and tp < 8:
+        tp *= 2
+    shm_mb = 8192 if tp == 2 else 16384
+    return tp, shm_mb
+
+
+def catalog_requirements_matrix() -> list[dict[str, Any]]:
+    """Matriz de requerimientos por tipo de modelo del catálogo DL (2026-12-08)."""
+    return [
+        {
+            "pipeline": "text-generation",
+            "label": "LLM Chat / Code / Reasoning (0-3B .. 70B+)",
+            "examples": ["Qwen/Qwen3-0.6B", "openbmb/MiniCPM5-15B-A2.5B", "Amazon-FMR/Ergo"],
+            "formats": ["asmbin", "gguf", "safetensors"],
+            "endpoint": "/v1/chat/completions",
+            "engines": ["llm-asm-cpu-os (T1 0GB <=2B)", "vllm-container", "llamacpp-microvm"],
+            "requirements": "0-3B: 2 GB RAM (0 GB disco en llm-asm-cpu-os); 12-32B: 1x24 GB VRAM; 32-70B+: 2-4x GPU TP + 8-16 GB /dev/shm + 20-60 GB disco.",
+        },
+        {
+            "pipeline": "image-text-to-text",
+            "label": "VLM / Multimodal (Visión + Texto)",
+            "examples": ["ibm-granite/granite-docling-v2-2b", "Qwen/Qwen4-35B-A3B", "deepseek-ai/DeepSeek-V4.1-Flash-1017"],
+            "formats": ["safetensors", "gguf (+mmproj)"],
+            "endpoint": "/v1/chat/completions",
+            "engines": ["vllm-container", "llamacpp-microvm"],
+            "requirements": "Requiere tower visual (mmproj/CLIP/SigLIP) + +1.5-4 GB VRAM extra para tokens de imagen; no elegible para llm.asm.",
+        },
+        {
+            "pipeline": "image-to-text",
+            "label": "OCR / Document Parsing",
+            "examples": ["llamaindex/OCRia-nano-1", "ibm-granite/granite-docling-v2-2b"],
+            "formats": ["onnx", "safetensors"],
+            "endpoint": "/v1/chat/completions",
+            "engines": ["audio-onnx-container", "vllm-container"],
+            "requirements": "ONNX Runtime (CPU o CUDA EP) con 2-4 GB RAM y 10 GB disco; VLM OCR requiere GPU >= 8 GB VRAM.",
+        },
+        {
+            "pipeline": "feature-extraction",
+            "label": "Embeddings & Retrieval Multimodal",
+            "examples": ["mistralai/Mistral-Multimodal-Embed-1B", "elix3r/gemma4-12b-with-proj-ltx-2.5-GGUF"],
+            "formats": ["safetensors", "gguf", "onnx"],
+            "endpoint": "/v1/embeddings",
+            "engines": ["vllm-container", "llamacpp-microvm", "audio-onnx-container"],
+            "requirements": "Modo --task embed / --embedding; 1B-3B corre en 4 GB VRAM; variantes multimodales requieren mmproj.",
+        },
+        {
+            "pipeline": "automatic-speech-recognition",
+            "label": "ASR / Transcripción en Tiempo Real",
+            "examples": ["CohereLabs/cohere-transcribe-2.0", "mistralai/Voxtral-Mini-4B-Realtime-Arabic"],
+            "formats": ["safetensors", "onnx"],
+            "endpoint": "/v1/audio/transcriptions",
+            "engines": ["audio-onnx-container"],
+            "requirements": "Frontend de audio (mel/conformer) + ffmpeg; 0-3B en 4 GB VRAM o CPU; realtime 4B requiere GPU >= 8 GB VRAM.",
+        },
+        {
+            "pipeline": "text-to-image",
+            "label": "Generación de Imágenes / Diffusion",
+            "examples": ["black-forest-labs/FLUX.1-dev", "nvidia/Nemotron-Labs-Image-30B-A3B", "tencent/HunyuanImage-3.0"],
+            "formats": ["safetensors"],
+            "endpoint": "/v1/images/generations",
+            "engines": ["diffusers-container"],
+            "requirements": "GPU CUDA/ROCm >= 16-24 GB VRAM (BF16/FP8), 16 GB RAM host, 35+ GB disco; modelos gated (FLUX.1-dev) requieren HF_TOKEN.",
+        },
+        {
+            "pipeline": "text-to-speech",
+            "label": "TTS / Síntesis de Voz",
+            "examples": ["Ekam/Libra-TTS", "bosonai/higgs-tts-3-4b", "fishaudio/drama-3"],
+            "formats": ["safetensors", "onnx"],
+            "endpoint": "/v1/audio/speech",
+            "engines": ["audio-onnx-container"],
+            "requirements": "Vocoder + codec en GPU >= 8 GB VRAM (o ONNX CPU para 0-3B); artefactos MLX solo Apple Silicon (rechazados en Linux/PVE).",
+        },
+    ]

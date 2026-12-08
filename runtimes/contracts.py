@@ -118,6 +118,12 @@ class ModelManifest:
     size_bytes: int = 0
     estimated_vram_mb: int = 0
     context_length: int = 8192
+    pipeline_tag: str = "text-generation"  # text-generation, image-text-to-text, image-to-text, feature-extraction, automatic-speech-recognition, text-to-image, text-to-speech
+    requires_mmproj: bool = False
+    gated: bool = False
+    min_gpus: int = 1
+    shm_mb: int = 0
+    api_endpoint: str = "/v1/chat/completions"
 
 
 @dataclass(frozen=True)
@@ -153,8 +159,17 @@ class EngineCapability:
     probe: ProbeSpec = ProbeSpec()
     preferred_delivery: DeliveryStrategy = "host-cache-block"
     priority: int = 50
+    supported_pipelines: tuple[str, ...] = ("text-generation",)
+    supports_mmproj: bool = False
+    max_gpus: int = 1
 
     def supports_model(self, model: ModelManifest) -> tuple[bool, str]:
+        if model.pipeline_tag and "*" not in self.supported_pipelines and model.pipeline_tag not in self.supported_pipelines:
+            return False, f"pipeline {model.pipeline_tag} no soportado por {self.engine_id}"
+        if model.requires_mmproj and not self.supports_mmproj:
+            return False, f"modelo multimodal (mmproj) no soportado por {self.engine_id}"
+        if model.min_gpus > self.max_gpus:
+            return False, f"requiere {model.min_gpus} GPUs; {self.engine_id} soporta max {self.max_gpus}"
         if model.artifact_format not in self.supported_formats:
             return False, f"formato {model.artifact_format} no soportado por {self.engine_id}"
         if "*" not in self.supported_families and model.family.lower() not in {
@@ -180,16 +195,36 @@ class EngineCapability:
         accelerators: Iterable[AcceleratorSpec],
         required_vram_mb: int,
         required_tier: CapabilityTier = "T1",
+        min_gpus: int = 1,
     ) -> Optional[tuple[AcceleratorSpec, CapabilityTier, str]]:
         tier_rank = {"T0": 0, "T1": 1}
-        for acc in accelerators:
-            if acc.vram_mb < required_vram_mb:
+        acc_list = list(accelerators)
+        if min_gpus <= 1:
+            for acc in acc_list:
+                if acc.vram_mb < required_vram_mb:
+                    continue
+                for rule in self.accelerator_rules:
+                    if acc.matches(rule):
+                        if tier_rank[rule.verified_tier] >= tier_rank[required_tier]:
+                            return acc, rule.verified_tier, rule.note
+            return None
+
+        # Multi-GPU: agrupa aceleradores compatibles del mismo vendor en el nodo
+        matched: list[tuple[AcceleratorSpec, CapabilityTier, str]] = []
+        for acc in acc_list:
+            if acc.vendor == "cpu":
                 continue
             for rule in self.accelerator_rules:
-                if acc.matches(rule):
-                    if tier_rank[rule.verified_tier] >= tier_rank[required_tier]:
-                        return acc, rule.verified_tier, rule.note
-        return None
+                if acc.matches(rule) and tier_rank[rule.verified_tier] >= tier_rank[required_tier]:
+                    matched.append((acc, rule.verified_tier, rule.note))
+                    break
+        if len(matched) < min_gpus or min_gpus > self.max_gpus:
+            return None
+        total_vram = sum(m[0].vram_mb for m in matched)
+        if total_vram < required_vram_mb:
+            return None
+        lead_acc, lead_tier, lead_note = matched[0]
+        return lead_acc, lead_tier, lead_note or f"multi-gpu x{len(matched)} ({total_vram} MiB VRAM total)" 
 
 
 @dataclass(frozen=True)
@@ -420,6 +455,9 @@ def default_engine_registry() -> EngineRegistry:
                 probe=ProbeSpec(kind="http", target="/v1/models"),
                 preferred_delivery="oci-volume",
                 priority=60,
+                supported_pipelines=("text-generation", "image-text-to-text", "feature-extraction"),
+                supports_mmproj=True,
+                max_gpus=8,
             ),
             EngineCapability(
                 engine_id="llamacpp-microvm",
@@ -443,6 +481,57 @@ def default_engine_registry() -> EngineRegistry:
                 probe=ProbeSpec(kind="http", target="/v1/models"),
                 preferred_delivery="host-cache-block",
                 priority=40,
+                supported_pipelines=("text-generation", "image-text-to-text", "feature-extraction"),
+                supports_mmproj=True,
+                max_gpus=4,
+            ),
+            EngineCapability(
+                engine_id="diffusers-container",
+                boot_mode="oci-container",
+                accelerator_rules=(
+                    AcceleratorRule(vendor="nvidia", min_cc="7.5", verified_tier="T1"),
+                    AcceleratorRule(vendor="amd", arch_families=("rdna3", "cdna3"), verified_tier="T1"),
+                ),
+                supported_formats=("safetensors",),
+                supported_families=("*",),
+                supported_quants=("*",),
+                overhead_cpu=4,
+                overhead_ram_mb=16384,
+                overhead_os_disk_gb=35,
+                nic_model="virtio-net",
+                firmware="none",
+                machine_type="q35",
+                api_port=8000,
+                probe=ProbeSpec(kind="http", target="/v1/models"),
+                preferred_delivery="oci-volume",
+                priority=50,
+                supported_pipelines=("text-to-image",),
+                supports_mmproj=False,
+                max_gpus=4,
+            ),
+            EngineCapability(
+                engine_id="audio-onnx-container",
+                boot_mode="oci-container",
+                accelerator_rules=(
+                    AcceleratorRule(vendor="nvidia", min_cc="7.0", verified_tier="T1"),
+                    AcceleratorRule(vendor="cpu", verified_tier="T1"),
+                ),
+                supported_formats=("safetensors", "onnx"),
+                supported_families=("*",),
+                supported_quants=("*",),
+                overhead_cpu=2,
+                overhead_ram_mb=4096,
+                overhead_os_disk_gb=10,
+                nic_model="virtio-net",
+                firmware="none",
+                machine_type="q35",
+                api_port=8000,
+                probe=ProbeSpec(kind="http", target="/health"),
+                preferred_delivery="oci-volume",
+                priority=45,
+                supported_pipelines=("automatic-speech-recognition", "text-to-speech", "image-to-text", "feature-extraction"),
+                supports_mmproj=True,
+                max_gpus=2,
             ),
         ]
     )
@@ -490,10 +579,11 @@ class RuntimePlanner:
                     n.accelerators,
                     model.estimated_vram_mb,
                     required_tier=required_tier,
+                    min_gpus=model.min_gpus,
                 )
                 if match is None:
                     if required_tier == "T1" and eng.compatible_accelerator(
-                        n.accelerators, model.estimated_vram_mb, required_tier="T0"
+                        n.accelerators, model.estimated_vram_mb, required_tier="T0", min_gpus=model.min_gpus
                     ) is not None:
                         saw_lower_tier = True
                     continue

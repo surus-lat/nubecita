@@ -44,3 +44,20 @@ La UI se suma como **pestaña hermana de primer nivel** (`VM / Servidor` · `Con
 | `GET` | `/endpoints/{id}/events` | Stream SSE de progreso (descarga/ISO, boot, health) |
 | `GET` | `/endpoints/{id}/console` | Acceso serial (`serial0=socket`) / noVNC para diagnóstico `T0` |
 | `POST` | `/endpoints/{id}/v1/chat/completions` | Proxy OpenAI SSE para clientes y Playground |
+
+
+---
+
+## 4. Requerimientos por Tipo de Modelo (Catálogo DL `2026-12-08`)
+
+La pestaña **`Endpoint LLM`** (tanto en `ResourceLaunchWizard.tsx` como en `web/index.html` `#clLlmPane`) expone presets directos y valida los requerimientos del catálogo DL actualizado:
+
+| Tipo / Pipeline | Ejemplos del catálogo | Endpoint | Motores | Requerimientos mínimos |
+|---|---|---|---|---|
+| `text-generation` (Chat / Code / Reasoning) | `Qwen/Qwen3-0.6B`, `openbmb/MiniCPM5-15B-A2.5B`, `Amazon-FMR/Ergo` | `/v1/chat/completions` | `llm-asm-cpu-os` (`T1`, 0 GB), `vllm-container`, `llamacpp-microvm` | `0-3B`: 2 GB RAM (0 GB disco `.asmbin`); `12-32B`: 1x 24 GB VRAM; `32-70B+`: 2-4x GPU TP + 8-16 GB `/dev/shm` + 20-60 GB disco |
+| `image-text-to-text` (VLM) | `Qwen/Qwen4-35B-A3B`, `ibm-granite/granite-docling-v2-2b`, `deepseek-ai/DeepSeek-V4.1-Flash-1017` | `/v1/chat/completions` | `vllm-container`, `llamacpp-microvm` | `requires_mmproj=True` (tower visual / CLIP / SigLIP) + +1.5-4 GB VRAM; no elegible para `llm.asm` |
+| `image-to-text` (OCR) | `llamaindex/OCRia-nano-1` | `/v1/chat/completions` | `audio-onnx-container`, `vllm-container` | ONNX Runtime CPU/CUDA EP, 2-4 GB RAM, 10 GB disco |
+| `feature-extraction` (Embeddings) | `mistralai/Mistral-Multimodal-Embed-1B` | `/v1/embeddings` | `vllm-container`, `llamacpp-microvm`, `audio-onnx-container` | Modo `--task embed`; 1B-3B en 4 GB VRAM; multimodal requiere `mmproj` |
+| `automatic-speech-recognition` (ASR) | `CohereLabs/cohere-transcribe-2.0`, `mistralai/Voxtral-Mini-4B-Realtime-Arabic` | `/v1/audio/transcriptions` | `audio-onnx-container` | Frontend mel/conformer + `ffmpeg`; 0-3B en 4 GB VRAM/CPU; realtime 4B en >= 8 GB VRAM |
+| `text-to-image` (Diffusion) | `black-forest-labs/FLUX.1-dev`, `tencent/HunyuanImage-3.0` | `/v1/images/generations` | `diffusers-container` | GPU CUDA/ROCm >= 16-24 GB VRAM, 16 GB RAM, 35+ GB disco; modelos `gated` requieren `HF_TOKEN` |
+| `text-to-speech` (TTS) | `Ekam/Libra-TTS`, `bosonai/higgs-tts-3-4b`, `fishaudio/drama-3` | `/v1/audio/speech` | `audio-onnx-container` | Vocoder/codec en GPU >= 8 GB VRAM o ONNX CPU (0-3B); artefactos MLX rechazados en Linux/PVE |

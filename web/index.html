@@ -630,14 +630,15 @@ async function renderClient(){
 let clientTab="res";
 function renderClTabs(){
   const nav=$("#clTabs"); if(!nav)return;
-  const tabs=[["res","Recursos"],["cfg","Configuración"],["api","API"],["bugs","Soporte"]];
+  const tabs=[["res","Recursos"],["llm","Endpoints LLM"],["cfg","Configuración"],["api","API"],["bugs","Soporte"]];
   nav.innerHTML=tabs.map(([k,l])=>
     `<button data-ctab="${k}" class="${k===clientTab?"on":""}" onclick="setClientTab('${k}')">${l}</button>`).join("");
 }
 function setClientTab(t){
   clientTab=t;
-  const rp=$("#clResPane"),cp=$("#clCfgPane"),bp=$("#clBugsPane"),ap=$("#clApiPane");
+  const rp=$("#clResPane"),lp=$("#clLlmPane"),cp=$("#clCfgPane"),bp=$("#clBugsPane"),ap=$("#clApiPane");
   if(rp)rp.style.display=t==="res"?"":"none";
+  if(lp){lp.style.display=t==="llm"?"":"none"; if(t==="llm")renderLlmPane();}
   if(cp){cp.style.display=t==="cfg"?"":"none"; if(t==="cfg")renderCfg();}
   if(bp){bp.style.display=t==="bugs"?"":"none"; if(t==="bugs")renderBugs();}
   if(ap){ap.style.display=t==="api"?"":"none"; if(t==="api")renderApi();}
@@ -670,6 +671,7 @@ function clientHtml(){return `
       </div>
     </div>
     </div>
+    <div id="clLlmPane" class="mt" style="display:none"></div>
     <div id="clCfgPane" class="mt" style="display:none"></div>
     <div id="clApiPane" class="mt" style="display:none"></div>
     <div id="clBugsPane" class="mt" style="display:none"></div>
@@ -704,6 +706,125 @@ async function clientData(){
     :"";
   drawVms(vms);drawSvcs(svs);
   refreshFilt();
+}
+
+
+/* ── pestaña Endpoints LLM (deployment rápido bare-metal + catálogo DL) ── */
+const LLM_PRESETS=[
+  {id:"qwen3-bm",label:"Qwen3 0.6B (Bare-Metal)",model:"Qwen/Qwen3-0.6B",pipeline:"text-generation",fmt:"asmbin",quant:"Q8_0",bytes:643469504,vram:1650,mmproj:false,gated:false,desc:"llm-asm-cpu-os T1 · 0 GB disco"},
+  {id:"minicpm5",label:"MiniCPM5 15B (Chat)",model:"openbmb/MiniCPM5-15B-A2.5B",pipeline:"text-generation",fmt:"safetensors",quant:"BF16",bytes:16000000000,vram:18000,mmproj:false,gated:false,desc:"vLLM · 1x 24 GB VRAM"},
+  {id:"qwen4-vlm",label:"Qwen4 35B-A3B (VLM)",model:"Qwen/Qwen4-35B-A3B",pipeline:"image-text-to-text",fmt:"safetensors",quant:"BF16",bytes:36000000000,vram:40000,mmproj:true,gated:false,desc:"vLLM · 2x GPU TP + 8 GB SHM"},
+  {id:"ocria-ocr",label:"OCRia Nano (OCR)",model:"llamaindex/OCRia-nano-1",pipeline:"image-to-text",fmt:"onnx",quant:"FP16",bytes:1200000000,vram:2500,mmproj:false,gated:false,desc:"ONNX · 10 GB disco"},
+  {id:"mistral-emb",label:"Mistral Embed 1B",model:"mistralai/Mistral-Multimodal-Embed-1B",pipeline:"feature-extraction",fmt:"safetensors",quant:"BF16",bytes:2100000000,vram:4096,mmproj:false,gated:false,desc:"/v1/embeddings · 4 GB VRAM"},
+  {id:"cohere-asr",label:"Cohere ASR 2.0",model:"CohereLabs/cohere-transcribe-2.0",pipeline:"automatic-speech-recognition",fmt:"safetensors",quant:"FP16",bytes:4000000000,vram:6000,mmproj:false,gated:false,desc:"/v1/audio/transcriptions"},
+  {id:"flux-img",label:"FLUX.1-dev (Imagen)",model:"black-forest-labs/FLUX.1-dev",pipeline:"text-to-image",fmt:"safetensors",quant:"BF16",bytes:24000000000,vram:22000,mmproj:false,gated:true,desc:"diffusers · 24 GB VRAM · HF_TOKEN"},
+  {id:"libra-tts",label:"Libra-TTS (Voz)",model:"Ekam/Libra-TTS",pipeline:"text-to-speech",fmt:"safetensors",quant:"FP16",bytes:3200000000,vram:6000,mmproj:false,gated:false,desc:"/v1/audio/speech"}
+];
+let llmSelPreset=LLM_PRESETS[0];
+async function renderLlmPane(){
+  const lp=$("#clLlmPane"); if(!lp)return;
+  lp.innerHTML=`
+    <div class="grid">
+      <div class="card">
+        <h2>Despliegue rápido de Endpoint LLM</h2>
+        <p class="muted small">Pegá un <code>model_id</code> de Hugging Face / ModelScope o elegí un campeón del catálogo DL. Usa <code>llm-asm-cpu-os</code> (0 GB disco, T1) cuando el artefacto es <code>.asmbin</code> y degrada a <code>vLLM</code> / <code>diffusers</code> / <code>audio-onnx</code> según tipo de modelo.</p>
+        <div class="presetrow" id="llmPresets" style="flex-wrap:wrap">
+          ${LLM_PRESETS.map(x=>`<button class="${x.id===llmSelPreset.id?"on":""}" onclick="pickLlmPreset('${x.id}',this)" title="${esc(x.desc)}">${esc(x.label)}</button>`).join("")}
+        </div>
+        <div class="row mt">
+          <div class="fld" style="flex:2"><label>Model ID (HF / ms:...)</label><input id="llmModelId" value="${esc(llmSelPreset.model)}"></div>
+          <div class="fld"><label>Cuantización</label>
+            <select id="llmQuant"><option>Q8_0</option><option>Q4_K_M</option><option>BF16</option><option>FP16</option></select>
+          </div>
+          <div class="fld"><label>Nombre (opcional)</label><input id="llmName" placeholder="mi-endpoint"></div>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;margin-top:8px">
+          <button class="ghost" onclick="preflightLlm(this)">Pre-flight T0/T1</button>
+          <button onclick="launchLlmEndpoint(this)">Levantar endpoint</button>
+        </div>
+        <div id="llmPreflightBox" class="mt"></div>
+        <div id="llmMsg" class="msg"></div>
+      </div>
+      <div class="card">
+        <h2>Mis Endpoints LLM</h2>
+        <div id="llmList"><span class="muted small">Cargando…</span></div>
+      </div>
+    </div>
+    <div class="card mt">
+      <h2>Requerimientos por tipo de modelo (Catálogo DL)</h2>
+      <div id="llmReqMatrix"><span class="muted small">Cargando matriz…</span></div>
+    </div>`;
+  const qEl=$("#llmQuant"); if(qEl)qEl.value=llmSelPreset.quant;
+  await Promise.all([loadLlmEndpoints(),loadLlmMatrix()]);
+}
+function pickLlmPreset(id,btn){
+  const f=LLM_PRESETS.find(x=>x.id===id); if(!f)return;
+  llmSelPreset=f;
+  const m=$("#llmModelId"),q=$("#llmQuant");
+  if(m)m.value=f.model;
+  if(q)q.value=f.quant;
+  $$("#llmPresets button").forEach(b=>b.classList.remove("on"));
+  if(btn)btn.classList.add("on");
+  const pb=$("#llmPreflightBox"); if(pb)pb.innerHTML="";
+}
+async function preflightLlm(btn){
+  const mid=($("#llmModelId")?.value||"").trim(), q=$("#llmQuant")?.value||"Q8_0";
+  const pb=$("#llmPreflightBox"); if(!mid||!pb)return;
+  busy(btn,"Resolviendo…");
+  try{
+    const r=await api(`/models/resolve?id=${encodeURIComponent(mid)}&quant=${encodeURIComponent(q)}`);
+    const p=r.plan, m=r.manifest;
+    pb.innerHTML=p
+      ?`<div class="costbox"><strong>${esc(p.engine_id)}</strong> · Tier <strong>${esc(p.achieved_tier)}</strong>${p.fallback_used?" (fallback empírico)":""}<br>
+         <span class="small">Pipeline: <code>${esc(m.pipeline_tag)}</code> → <code>${esc(m.api_endpoint)}</code> · Disco OS: ${p.launch_spec.os_disk_gb} GB · VRAM est: ${m.estimated_vram_mb} MiB · GPUs: ${m.min_gpus}${m.shm_mb?` · SHM: ${m.shm_mb} MiB`:""}</span>
+         ${p.fallback_reason?`<div class="small muted">${esc(p.fallback_reason)}</div>`:""}</div>`
+      :`<div class="msg err">${esc(r.eligibility_error||"Sin nodo elegible")}</div>`;
+  }catch(e){pb.innerHTML=`<div class="msg err">${esc(e.message)}</div>`;}
+  finally{idle(btn,"Pre-flight T0/T1");}
+}
+async function launchLlmEndpoint(btn){
+  const mid=($("#llmModelId")?.value||"").trim(), q=$("#llmQuant")?.value||"Q8_0", nm=($("#llmName")?.value||"").trim();
+  const msg=$("#llmMsg"); if(!mid)return;
+  busy(btn,"Desplegando…"); if(msg)msg.textContent="";
+  try{
+    const isP=mid===llmSelPreset.model;
+    const r=await api("/endpoints","POST",{
+      model_id:mid, name:nm, quant:q,
+      pipeline_tag:isP?llmSelPreset.pipeline:"",
+      artifact_format:isP?llmSelPreset.fmt:"",
+      size_bytes:isP?llmSelPreset.bytes:0,
+      estimated_vram_mb:isP?llmSelPreset.vram:0,
+      requires_mmproj:isP?llmSelPreset.mmproj:false,
+      gated:isP?llmSelPreset.gated:false
+    });
+    okT(`Endpoint ${r.name} (${r.engine_id} · ${r.achieved_tier}) en preparación`);
+    await loadLlmEndpoints();
+  }catch(e){if(msg){msg.className="msg err";msg.textContent=e.message;}}
+  finally{idle(btn,"Levantar endpoint");}
+}
+async function loadLlmEndpoints(){
+  const el=$("#llmList"); if(!el)return;
+  try{
+    const rows=await api("/endpoints");
+    if(!rows.length){el.innerHTML=`<div class="muted small">Sin endpoints LLM activos todavía.</div>`;return;}
+    el.innerHTML=`<table><thead><tr><th>Nombre</th><th>Modelo</th><th>Motor</th><th>Tier</th><th>Ruta</th><th></th></tr></thead><tbody>`+
+      rows.map(r=>`<tr><td><strong>${esc(r.name)}</strong></td><td><code>${esc(r.model_id)}</code></td><td>${esc(r.engine_id)}</td><td>${esc(r.achieved_tier)}</td><td><code>${esc(r.api_endpoint)}</code></td><td><button class="ghost" onclick="delLlmEndpoint('${esc(r.id)}')">Borrar</button></td></tr>`).join("")+
+      `</tbody></table>`;
+  }catch(e){el.innerHTML=`<div class="muted small">${esc(e.message)}</div>`;}
+}
+async function delLlmEndpoint(id){
+  try{await api(`/endpoints/${encodeURIComponent(id)}`,"DELETE");await loadLlmEndpoints();}
+  catch(e){errT(e.message);}
+}
+async function loadLlmMatrix(){
+  const el=$("#llmReqMatrix"); if(!el)return;
+  try{
+    const rt=await api("/runtimes");
+    const rows=rt.catalog_requirements||[];
+    el.innerHTML=`<table><thead><tr><th>Tipo / Pipeline</th><th>Endpoint</th><th>Formatos</th><th>Motores</th><th>Requerimientos</th></tr></thead><tbody>`+
+      rows.map(r=>`<tr><td><strong>${esc(r.label)}</strong></td><td><code>${esc(r.endpoint)}</code></td><td>${esc((r.formats||[]).join(", "))}</td><td>${esc((r.engines||[]).join(", "))}</td><td class="small">${esc(r.requirements)}</td></tr>`).join("")+
+      `</tbody></table>`;
+  }catch(e){el.innerHTML=`<div class="muted small">${esc(e.message)}</div>`;}
 }
 
 /* ── pestaña Configuración (claves SSH + tokens API) ── */

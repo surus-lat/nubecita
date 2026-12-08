@@ -13,7 +13,7 @@
 import { useMemo } from "react";
 import type { Rates } from "../api";
 
-export type CostKind = "vm" | "service";
+export type CostKind = "vm" | "service" | "llm";
 
 export type CostEstimatorProps = {
   kind: CostKind;
@@ -47,7 +47,7 @@ export function computeCostPerHour(
   },
 ): number {
   if (!rates) return 0;
-  if (kind === "vm") {
+  if (kind === "vm" || kind === "llm") {
     const cpu = p.cpu || 0;
     const ram = p.ram_gb || 0;
     const disk = p.disk_gb || 0;

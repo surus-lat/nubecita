@@ -33,8 +33,13 @@ import {
   getGpus,
   createVM,
   createService,
+  createEndpoint,
+  resolveModel,
+  getRuntimes,
   type Rates,
   type Quota,
+  type ResolveModelResponse,
+  type CatalogRequirementDTO,
 } from "../api";
 import { sanitizeName } from "../lib/sanitize";
 import { CostEstimator } from "./CostEstimator";
@@ -97,7 +102,114 @@ type LoadState = {
   errors: string[];
 };
 
-type Kind = "vm" | "service";
+type Kind = "vm" | "service" | "llm";
+
+export type LlmCatalogPreset = {
+  id: string;
+  label: string;
+  model_id: string;
+  pipeline_tag: string;
+  artifact_format: "asmbin" | "gguf" | "safetensors" | "onnx";
+  quant: string;
+  size_bytes: number;
+  estimated_vram_mb: number;
+  requires_mmproj?: boolean;
+  gated?: boolean;
+  desc: string;
+};
+
+export const LLM_CATALOG_PRESETS: LlmCatalogPreset[] = [
+  {
+    id: "qwen3-baremetal",
+    label: "Qwen3 0.6B (Bare-Metal)",
+    model_id: "Qwen/Qwen3-0.6B",
+    pipeline_tag: "text-generation",
+    artifact_format: "asmbin",
+    quant: "Q8_0",
+    size_bytes: 643469504,
+    estimated_vram_mb: 1650,
+    desc: "llm-asm-cpu-os T1 · 0 GB disco · ~42 tok/s KVM",
+  },
+  {
+    id: "minicpm5-chat",
+    label: "MiniCPM5 15B (Chat/Code)",
+    model_id: "openbmb/MiniCPM5-15B-A2.5B",
+    pipeline_tag: "text-generation",
+    artifact_format: "safetensors",
+    quant: "BF16",
+    size_bytes: 16000000000,
+    estimated_vram_mb: 18000,
+    desc: "vLLM · 1x 24 GB VRAM · /v1/chat/completions",
+  },
+  {
+    id: "qwen4-vlm",
+    label: "Qwen4 35B-A3B (VLM)",
+    model_id: "Qwen/Qwen4-35B-A3B",
+    pipeline_tag: "image-text-to-text",
+    artifact_format: "safetensors",
+    quant: "BF16",
+    size_bytes: 36000000000,
+    estimated_vram_mb: 40000,
+    requires_mmproj: true,
+    desc: "vLLM · 2x GPU TP + 8 GB /dev/shm · Visión+Texto",
+  },
+  {
+    id: "ocria-ocr",
+    label: "OCRia Nano (OCR)",
+    model_id: "llamaindex/OCRia-nano-1",
+    pipeline_tag: "image-to-text",
+    artifact_format: "onnx",
+    quant: "FP16",
+    size_bytes: 1200000000,
+    estimated_vram_mb: 2500,
+    desc: "audio-onnx-container · ONNX · 10 GB disco",
+  },
+  {
+    id: "mistral-embed",
+    label: "Mistral Embed 1B",
+    model_id: "mistralai/Mistral-Multimodal-Embed-1B",
+    pipeline_tag: "feature-extraction",
+    artifact_format: "safetensors",
+    quant: "BF16",
+    size_bytes: 2100000000,
+    estimated_vram_mb: 4096,
+    desc: "vLLM / ONNX · /v1/embeddings",
+  },
+  {
+    id: "cohere-asr",
+    label: "Cohere Transcribe 2.0 (ASR)",
+    model_id: "CohereLabs/cohere-transcribe-2.0",
+    pipeline_tag: "automatic-speech-recognition",
+    artifact_format: "safetensors",
+    quant: "FP16",
+    size_bytes: 4000000000,
+    estimated_vram_mb: 6000,
+    desc: "audio-onnx-container · /v1/audio/transcriptions",
+  },
+  {
+    id: "flux-image",
+    label: "FLUX.1-dev (Imagen)",
+    model_id: "black-forest-labs/FLUX.1-dev",
+    pipeline_tag: "text-to-image",
+    artifact_format: "safetensors",
+    quant: "BF16",
+    size_bytes: 24000000000,
+    estimated_vram_mb: 22000,
+    gated: true,
+    desc: "diffusers-container · 24 GB VRAM · HF_TOKEN",
+  },
+  {
+    id: "libra-tts",
+    label: "Libra-TTS (Voz)",
+    model_id: "Ekam/Libra-TTS",
+    pipeline_tag: "text-to-speech",
+    artifact_format: "safetensors",
+    quant: "FP16",
+    size_bytes: 3200000000,
+    estimated_vram_mb: 6000,
+    desc: "audio-onnx-container · /v1/audio/speech",
+  },
+];
 
 export function ResourceLaunchWizard({ onCreated, initialCredits }: ResourceLaunchWizardProps) {
   // ── Estado de carga de datos ──────────────────────────────────────────
@@ -124,6 +236,15 @@ export function ResourceLaunchWizard({ onCreated, initialCredits }: ResourceLaun
   const [ramMb, setRamMb] = useState(256);
   const [replicas, setReplicas] = useState(1);
   const [port, setPort] = useState(80);
+  // llm-only
+  const [llmPresetId, setLlmPresetId] = useState<string>(LLM_CATALOG_PRESETS[0].id);
+  const [modelId, setModelId] = useState<string>(LLM_CATALOG_PRESETS[0].model_id);
+  const [quant, setQuant] = useState<string>(LLM_CATALOG_PRESETS[0].quant);
+  const [requiredTier, setRequiredTier] = useState<"T1" | "T0">("T1");
+  const [preflight, setPreflight] = useState<ResolveModelResponse | null>(null);
+  const [preflightBusy, setPreflightBusy] = useState(false);
+  const [preflightError, setPreflightError] = useState<string | null>(null);
+  const [catalogReqs, setCatalogReqs] = useState<CatalogRequirementDTO[]>([]);
 
   // ── Estado de envío ─────────────────────────────────────────────────────
   const [busy, setBusy] = useState(false);
@@ -173,6 +294,13 @@ export function ResourceLaunchWizard({ onCreated, initialCredits }: ResourceLaun
         errors.push("no pude listar las GPUs disponibles");
       }
       setLoad((s) => ({ ...s, loading: false, errors }));
+      getRuntimes()
+        .then((rt) => {
+          if (!cancelled && rt.catalog_requirements) {
+            setCatalogReqs(rt.catalog_requirements);
+          }
+        })
+        .catch(() => {});
     })();
     return () => {
       cancelled = true;
@@ -199,8 +327,40 @@ export function ResourceLaunchWizard({ onCreated, initialCredits }: ResourceLaun
       setGpu(false);
       setGpuModel("");
       setImage(SVC_IMAGES[0]);
-    } else {
+    } else if (k === "vm") {
       setImage(VM_IMAGES[0]);
+    }
+  };
+
+  const activeLlmPreset = useMemo(
+    () => LLM_CATALOG_PRESETS.find((x) => x.id === llmPresetId) ?? LLM_CATALOG_PRESETS[0],
+    [llmPresetId],
+  );
+
+  const applyLlmPreset = (lp: LlmCatalogPreset) => {
+    setLlmPresetId(lp.id);
+    setModelId(lp.model_id);
+    setQuant(lp.quant);
+    setPreflight(null);
+    setPreflightError(null);
+  };
+
+  const runPreflight = async () => {
+    const cleanId = modelId.trim();
+    if (!cleanId) return;
+    setPreflightBusy(true);
+    setPreflightError(null);
+    try {
+      const res = await resolveModel(cleanId, quant, requiredTier);
+      setPreflight(res);
+      if (res.eligibility_error) {
+        setPreflightError(res.eligibility_error);
+      }
+    } catch (e) {
+      setPreflight(null);
+      setPreflightError(e instanceof Error ? e.message : "no pude resolver el modelo");
+    } finally {
+      setPreflightBusy(false);
     }
   };
 
@@ -215,14 +375,30 @@ export function ResourceLaunchWizard({ onCreated, initialCredits }: ResourceLaun
     const problems: string[] = [];
     const credits = load.credits;
     let cost = 0;
+    const llmUsesGpu =
+      kind === "llm" &&
+      (preflight?.plan
+        ? preflight.plan.engine_id !== "llm-asm-cpu-os"
+        : activeLlmPreset.artifact_format !== "asmbin");
+    const llmCpu = kind === "llm" ? (preflight?.plan?.launch_spec.cpu ?? 8) : cpu;
+    const llmRamGb = kind === "llm" ? Math.ceil((preflight?.plan?.launch_spec.ram_mb ?? 2048) / 1024) : ramGb;
+    const llmDiskGb = kind === "llm" ? (preflight?.plan?.launch_spec.os_disk_gb ?? (activeLlmPreset.artifact_format === "asmbin" ? 0 : 20)) : diskGb;
     if (load.rates) {
-      cost =
-        kind === "vm"
-          ? cpu * load.rates.cpu +
-            ramGb * load.rates.ram_gb +
-            diskGb * load.rates.disk_gb +
-            (gpu ? load.rates.gpu : 0)
-          : (cpu * load.rates.cpu + (ramMb / 1024) * load.rates.ram_gb) * replicas;
+      if (kind === "vm") {
+        cost =
+          cpu * load.rates.cpu +
+          ramGb * load.rates.ram_gb +
+          diskGb * load.rates.disk_gb +
+          (gpu ? load.rates.gpu : 0);
+      } else if (kind === "llm") {
+        cost =
+          llmCpu * load.rates.cpu +
+          llmRamGb * load.rates.ram_gb +
+          llmDiskGb * load.rates.disk_gb +
+          (llmUsesGpu ? load.rates.gpu : 0);
+      } else {
+        cost = (cpu * load.rates.cpu + (ramMb / 1024) * load.rates.ram_gb) * replicas;
+      }
     }
     if (kind === "vm") {
       if (gpu && diskGb < 8) {
@@ -230,12 +406,16 @@ export function ResourceLaunchWizard({ onCreated, initialCredits }: ResourceLaun
           "las VMs con GPU arrancan desde un template de 8GB (trae el driver) y no se puede achicar el disco: elegí 8GB o más",
         );
       }
-    } else {
+      if (cpu < 1) problems.push("los CPU deben ser ≥ 1");
+    } else if (kind === "service") {
       if (replicas < 1) problems.push("los replicas deben ser ≥ 1");
       if (cpu < 1) problems.push("los CPU deben ser ≥ 1");
       if (ramMb < 128) problems.push("la RAM debe ser ≥ 128 MB");
+    } else {
+      if (!modelId.trim() || !modelId.includes("/")) {
+        problems.push("ingresá un model_id válido de HF o ModelScope (ej. Qwen/Qwen3-0.6B)");
+      }
     }
-    if (cpu < 1) problems.push("los CPU deben ser ≥ 1");
     if (kind === "vm" && ramGb < 1) problems.push("la RAM debe ser ≥ 1 GB");
     if (kind === "vm" && diskGb < 1) problems.push("el disco debe ser ≥ 1 GB");
     // saldo insuficiente
@@ -245,7 +425,7 @@ export function ResourceLaunchWizard({ onCreated, initialCredits }: ResourceLaun
       );
     }
     return { problems, cost };
-  }, [kind, cpu, ramGb, diskGb, gpu, gpuModel, ramMb, replicas, load.rates, load.credits]);
+  }, [kind, cpu, ramGb, diskGb, gpu, gpuModel, ramMb, replicas, modelId, preflight, activeLlmPreset, load.rates, load.credits]);
 
   const valid = validation.problems.length === 0;
 
@@ -271,7 +451,7 @@ export function ResourceLaunchWizard({ onCreated, initialCredits }: ResourceLaun
         // scaffold no se conecta al WS, así que la fila se queda
         // "provisioning" hasta que App.tsx la actualice o la descarte.
         onCreated({ ref: String(res.vmid), name: res.name, status: res.status });
-      } else {
+      } else if (kind === "service") {
         const body = {
           name: name.trim(),
           image,
@@ -282,6 +462,21 @@ export function ResourceLaunchWizard({ onCreated, initialCredits }: ResourceLaun
         };
         const res = await createService(body);
         onCreated({ ref: res.job_id, name: res.name, status: res.status });
+      } else {
+        const isPreset = modelId.trim() === activeLlmPreset.model_id;
+        const res = await createEndpoint({
+          model_id: modelId.trim(),
+          name: name.trim() || undefined,
+          quant,
+          required_tier: requiredTier,
+          pipeline_tag: isPreset ? activeLlmPreset.pipeline_tag : undefined,
+          artifact_format: isPreset ? activeLlmPreset.artifact_format : undefined,
+          size_bytes: isPreset ? activeLlmPreset.size_bytes : 0,
+          estimated_vram_mb: isPreset ? activeLlmPreset.estimated_vram_mb : 0,
+          requires_mmproj: isPreset ? Boolean(activeLlmPreset.requires_mmproj) : false,
+          gated: isPreset ? Boolean(activeLlmPreset.gated) : false,
+        });
+        onCreated({ ref: res.id, name: res.name, status: res.status });
       }
       // reset mínimo: nombre + preset de origen
       setName("");
@@ -307,11 +502,14 @@ export function ResourceLaunchWizard({ onCreated, initialCredits }: ResourceLaun
   return (
     <div className="panel">
       <h2>
-        {kind === "vm" ? "Lanzar una VM" : "Lanzar un servicio"}
-        {kind === "vm" ? "" : " (Nomad)"}
+        {kind === "vm"
+          ? "Lanzar una VM"
+          : kind === "service"
+            ? "Lanzar un servicio (Nomad)"
+            : "Lanzar Endpoint LLM (Bare-Metal / Catálogo DL)"}
       </h2>
 
-      {/* Selector de tipo: VM o servicio */}
+      {/* Selector de tipo: VM, Servicio o Endpoint LLM */}
       <div className="cost" style={{ marginBottom: 4 }}>
         <button
           className={kind === "vm" ? "" : "ghost"}
@@ -327,8 +525,130 @@ export function ResourceLaunchWizard({ onCreated, initialCredits }: ResourceLaun
         >
           Servicio
         </button>
+        <button
+          className={kind === "llm" ? "" : "ghost"}
+          onClick={() => switchKind("llm")}
+          type="button"
+        >
+          Endpoint LLM
+        </button>
       </div>
 
+      {kind === "llm" ? (
+        <>
+          <div className="wizard-step active">
+            <h2>
+              <span className="stepnum">1</span> Elegí un modelo del catálogo DL o pegá un model_id
+            </h2>
+            <div className="presets">
+              {LLM_CATALOG_PRESETS.map((lp) => (
+                <button
+                  key={lp.id}
+                  type="button"
+                  className={`preset ${llmPresetId === lp.id && modelId === lp.model_id ? "active" : ""}`}
+                  onClick={() => applyLlmPreset(lp)}
+                >
+                  <div className="name">{lp.label}</div>
+                  <div className="specs">{lp.desc}</div>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="wizard-step active">
+            <h2>
+              <span className="stepnum">2</span> Modelo, cuantización y pre-flight
+            </h2>
+            <label>
+              Model ID (Hugging Face / ModelScope `ms:...`)
+              <div style={{ display: "flex", gap: 8 }}>
+                <input
+                  value={modelId}
+                  onChange={(e) => setModelId(e.target.value)}
+                  placeholder="Qwen/Qwen3-0.6B"
+                />
+                <button
+                  type="button"
+                  className="ghost"
+                  disabled={preflightBusy}
+                  onClick={runPreflight}
+                >
+                  {preflightBusy ? "Resolviendo…" : "Pre-flight"}
+                </button>
+              </div>
+            </label>
+
+            <div style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
+              <div style={{ flex: "1 1 160px" }}>
+                <label>
+                  Nombre del endpoint (opcional)
+                  <input
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    placeholder="qwen3-baremetal"
+                    maxLength={30}
+                  />
+                </label>
+              </div>
+              <div style={{ flex: "1 1 120px" }}>
+                <label>
+                  Cuantización
+                  <select value={quant} onChange={(e) => setQuant(e.target.value)}>
+                    <option value="Q8_0">Q8_0</option>
+                    <option value="Q4_K_M">Q4_K_M</option>
+                    <option value="BF16">BF16</option>
+                    <option value="FP16">FP16</option>
+                  </select>
+                </label>
+              </div>
+            </div>
+
+            {preflight?.plan && (
+              <div className="notice" style={{ marginTop: 8 }}>
+                <strong>
+                  {preflight.plan.engine_id === "llm-asm-cpu-os"
+                    ? "⚡ Bare-Metal CPU/OS (T1 · 0 GB disco)"
+                    : preflight.plan.achieved_tier === "T1"
+                      ? `🐧 ${preflight.plan.engine_id} (T1${preflight.plan.fallback_used ? " · Fallback empírico" : ""})`
+                      : `🛠️ ${preflight.plan.engine_id} (T0 Bring-up)`}
+                </strong>
+                <div className="small muted">
+                  pipeline: {preflight.manifest.pipeline_tag} → {preflight.manifest.api_endpoint} ·
+                  VRAM est: {preflight.manifest.estimated_vram_mb} MiB ·
+                  GPUs: {preflight.manifest.min_gpus}
+                  {preflight.manifest.shm_mb > 0 ? ` · /dev/shm: ${preflight.manifest.shm_mb} MiB` : ""}
+                </div>
+                {preflight.plan.fallback_reason && (
+                  <div className="small">{preflight.plan.fallback_reason}</div>
+                )}
+              </div>
+            )}
+            {preflightError && <div className="notice warn">{preflightError}</div>}
+
+            <details className="advanced" style={{ marginTop: 8 }}>
+              <summary>Requerimientos por tipo de modelo (Catálogo DL)</summary>
+              <div className="small" style={{ display: "grid", gap: 6, marginTop: 6 }}>
+                {catalogReqs.map((r) => (
+                  <div key={r.pipeline}>
+                    <strong>{r.label}</strong> (<code>{r.endpoint}</code>): {r.requirements}
+                  </div>
+                ))}
+              </div>
+              <label style={{ marginTop: 8 }}>
+                Tier requerido
+                <select
+                  value={requiredTier}
+                  onChange={(e) => setRequiredTier(e.target.value as "T1" | "T0")}
+                >
+                  <option value="T1">T1 — Inferencia verificada (producción)</option>
+                  <option value="T0">T0 — Bring-up bare-metal / serial COM1</option>
+                </select>
+              </label>
+            </details>
+          </div>
+        </>
+      ) : (
+        <>
       {/* ── Nivel 1: Presets ─────────────────────────────────────────────── */}
       <div className="wizard-step active">
         <h2>
@@ -496,6 +816,9 @@ export function ResourceLaunchWizard({ onCreated, initialCredits }: ResourceLaun
         )}
       </div>
 
+        </>
+      )}
+
       {/* ── Nivel 3: Configuración avanzada (colapsado) ─────────────────── */}
       <div className="wizard-step">
         <details className="advanced">
@@ -534,11 +857,29 @@ export function ResourceLaunchWizard({ onCreated, initialCredits }: ResourceLaun
         <CostEstimator
           kind={kind}
           rates={load.rates}
-          cpu={cpu}
-          ram_gb={kind === "vm" ? ramGb : undefined}
+          cpu={kind === "llm" ? (preflight?.plan?.launch_spec.cpu ?? 8) : cpu}
+          ram_gb={
+            kind === "vm"
+              ? ramGb
+              : kind === "llm"
+                ? Math.ceil((preflight?.plan?.launch_spec.ram_mb ?? 2048) / 1024)
+                : undefined
+          }
           ram_mb={kind === "service" ? ramMb : undefined}
-          disk_gb={kind === "vm" ? diskGb : undefined}
-          gpu={kind === "vm" ? gpu : undefined}
+          disk_gb={
+            kind === "vm"
+              ? diskGb
+              : kind === "llm"
+                ? (preflight?.plan?.launch_spec.os_disk_gb ?? (activeLlmPreset.artifact_format === "asmbin" ? 0 : 20))
+                : undefined
+          }
+          gpu={
+            kind === "vm"
+              ? gpu
+              : kind === "llm"
+                ? (preflight?.plan ? preflight.plan.engine_id !== "llm-asm-cpu-os" : activeLlmPreset.artifact_format !== "asmbin")
+                : undefined
+          }
           replicas={kind === "service" ? replicas : undefined}
           credits={load.credits}
         />

@@ -18,6 +18,9 @@ from runtimes import (
     RuntimePlanner,
     build_pve_two_pass_spec,
     build_qemu_kvm_cmd,
+    catalog_requirements_matrix,
+    infer_gpu_and_shm,
+    infer_pipeline_tag,
     parse_asm_llm_os_output,
     parse_m0_serial_output,
     validate_pve_iso_upload_dir,
@@ -238,6 +241,173 @@ class TestIssue19RuntimesAndFieldCalibration(unittest.TestCase):
         self.assertAlmostEqual(os_probe.prefill_tps, 338.53)
         self.assertAlmostEqual(os_probe.decode_tps, 42.18)
 
+
+    def test_dl_catalog_all_pipelines_and_multigpu(self):
+        matrix = catalog_requirements_matrix()
+        pipelines = {r["pipeline"] for r in matrix}
+        self.assertEqual(
+            pipelines,
+            {
+                "text-generation",
+                "image-text-to-text",
+                "image-to-text",
+                "feature-extraction",
+                "automatic-speech-recognition",
+                "text-to-image",
+                "text-to-speech",
+            },
+        )
+        self.assertEqual(infer_pipeline_tag("black-forest-labs/FLUX.1-dev"), "text-to-image")
+        self.assertEqual(infer_pipeline_tag("CohereLabs/cohere-transcribe-2.0"), "automatic-speech-recognition")
+        self.assertEqual(infer_pipeline_tag("Ekam/Libra-TTS"), "text-to-speech")
+        self.assertEqual(infer_pipeline_tag("llamaindex/OCRia-nano-1"), "image-to-text")
+        self.assertEqual(infer_pipeline_tag("mistralai/Mistral-Multimodal-Embed-1B"), "feature-extraction")
+
+        tp, shm = infer_gpu_and_shm(40000)
+        self.assertEqual(tp, 2)
+        self.assertEqual(shm, 8192)
+
+        planner = RuntimePlanner()
+        dual_gpu_node = NodeRuntimeView(
+            node_id="pve-dual-3090",
+            online=True,
+            free_cpu=16,
+            free_ram_mb=65536,
+            free_disk_gb=200,
+            accelerators=(
+                AcceleratorSpec(vendor="nvidia", arch_family="ampere", model="RTX 3090", compute_cap="8.6", vram_mb=24576),
+                AcceleratorSpec(vendor="nvidia", arch_family="ampere", model="RTX 3090", compute_cap="8.6", vram_mb=24576),
+                AcceleratorSpec(vendor="cpu", arch_family="x86_64_avx2", model="EPYC", vram_mb=32768),
+            ),
+            supported_boot_modes=frozenset({"oci-container", "linux-microvm", "multiboot-baremetal"}),
+            supported_deliveries=frozenset({"oci-volume", "host-cache-block"}),
+        )
+
+        # VLM 35B multi-GPU con mmproj -> vllm-container (nunca llm.asm)
+        vlm = ModelManifest(
+            source="hf",
+            model_id="Qwen/Qwen4-35B-A3B",
+            family="qwen4_moe",
+            artifact_format="safetensors",
+            quantization="BF16",
+            size_bytes=36000000000,
+            estimated_vram_mb=40000,
+            pipeline_tag="image-text-to-text",
+            requires_mmproj=True,
+            min_gpus=2,
+            shm_mb=8192,
+            api_endpoint="/v1/chat/completions",
+        )
+        vlm_plan = planner.select(vlm, [dual_gpu_node], requested_engine="auto", required_tier="T1")
+        self.assertEqual(vlm_plan.engine_id, "vllm-container")
+        self.assertEqual(vlm_plan.achieved_tier, "T1")
+
+        # Diffusion -> diffusers-container
+        flux = ModelManifest(
+            source="hf",
+            model_id="black-forest-labs/FLUX.1-dev",
+            family="flux",
+            artifact_format="safetensors",
+            quantization="BF16",
+            size_bytes=24000000000,
+            estimated_vram_mb=22000,
+            pipeline_tag="text-to-image",
+            gated=True,
+            api_endpoint="/v1/images/generations",
+        )
+        flux_plan = planner.select(flux, [dual_gpu_node], requested_engine="auto", required_tier="T1")
+        self.assertEqual(flux_plan.engine_id, "diffusers-container")
+
+        # ASR -> audio-onnx-container
+        asr = ModelManifest(
+            source="hf",
+            model_id="CohereLabs/cohere-transcribe-2.0",
+            family="cohere_asr",
+            artifact_format="safetensors",
+            quantization="FP16",
+            size_bytes=4000000000,
+            estimated_vram_mb=6000,
+            pipeline_tag="automatic-speech-recognition",
+            api_endpoint="/v1/audio/transcriptions",
+        )
+        asr_plan = planner.select(asr, [dual_gpu_node], requested_engine="auto", required_tier="T1")
+        self.assertEqual(asr_plan.engine_id, "audio-onnx-container")
+
+    def test_api_runtimes_and_quick_llm_endpoints(self):
+        import os
+        import tempfile
+        from fastapi.testclient import TestClient
+
+        with tempfile.NamedTemporaryFile(suffix=".db") as tmp:
+            os.environ.setdefault("CLOUDAPI_DB", tmp.name)
+            import app as app_mod
+
+            orig_db = app_mod.DB
+            app_mod.DB = tmp.name
+            app_mod._credit_rates_init()
+
+            async def _fake_nodes():
+                return [
+                    NodeRuntimeView(
+                        node_id="pve-test",
+                        online=True,
+                        free_cpu=16,
+                        free_ram_mb=32768,
+                        free_disk_gb=200,
+                        accelerators=(
+                            AcceleratorSpec(vendor="cpu", arch_family="x86_64_avx2", model="EPYC", vram_mb=32768),
+                            AcceleratorSpec(vendor="nvidia", arch_family="ampere", model="RTX 3090", compute_cap="8.6", vram_mb=24576),
+                        ),
+                        supported_boot_modes=frozenset({"multiboot-baremetal", "linux-microvm", "oci-container"}),
+                        supported_deliveries=frozenset({"host-cache-block", "oci-volume", "virtio-blk-raw"}),
+                    )
+                ]
+
+            orig_nodes = app_mod._cluster_runtime_nodes
+            app_mod._cluster_runtime_nodes = _fake_nodes
+            app_mod.app.dependency_overrides[app_mod.current_client] = lambda: {"id": "cli-test", "name": "test"}
+            try:
+                client = TestClient(app_mod.app)
+                rt = client.get("/runtimes")
+                self.assertEqual(rt.status_code, 200)
+                rt_data = rt.json()
+                self.assertEqual(len(rt_data["catalog_requirements"]), 7)
+                engine_ids = {e["engine_id"] for e in rt_data["engines"]}
+                self.assertIn("llm-asm-cpu-os", engine_ids)
+                self.assertIn("diffusers-container", engine_ids)
+                self.assertIn("audio-onnx-container", engine_ids)
+
+                # Crear endpoint bare-metal (0 GB disco, llm-asm-cpu-os T1)
+                ep = client.post(
+                    "/endpoints",
+                    json={
+                        "model_id": "Qwen/Qwen3-0.6B",
+                        "name": "qwen3-bm",
+                        "quant": "Q8_0",
+                        "pipeline_tag": "text-generation",
+                        "artifact_format": "asmbin",
+                        "size_bytes": 643469504,
+                        "estimated_vram_mb": 1650,
+                    },
+                )
+                self.assertEqual(ep.status_code, 200, ep.text)
+                ep_data = ep.json()
+                self.assertEqual(ep_data["engine_id"], "llm-asm-cpu-os")
+                self.assertEqual(ep_data["achieved_tier"], "T1")
+                self.assertEqual(ep_data["os_disk_gb"], 0)
+                self.assertEqual(ep_data["api_endpoint"], "/v1/chat/completions")
+
+                lst = client.get("/endpoints")
+                self.assertEqual(lst.status_code, 200)
+                self.assertEqual(len(lst.json()), 1)
+
+                dlt = client.delete(f"/endpoints/{ep_data['id']}")
+                self.assertEqual(dlt.status_code, 200)
+                self.assertEqual(len(client.get("/endpoints").json()), 0)
+            finally:
+                app_mod.app.dependency_overrides.pop(app_mod.current_client, None)
+                app_mod._cluster_runtime_nodes = orig_nodes
+                app_mod.DB = orig_db
 
 if __name__ == "__main__":
     unittest.main()

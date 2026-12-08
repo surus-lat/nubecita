@@ -121,3 +121,10 @@ Ver detalle completo en `docs/cluster-field-tests-2026-12-08.md`.
 - **`llm-asm-cpu-os` (`multiboot-baremetal`, `T1`)**: validado end-to-end en `proxmox.surus.lat` (EPYC 7352, KVM, **0 GB disco**, `Qwen3-0.6B Q8_0` `.asmbin`): boot en **149.52 ms**, prefill **338.53 tok/s**, decode **42.18 tok/s** (16 vCPU).
 - **`llm-asm-linux-nvrm` (`linux-vm`, `T0`)**: separado y gateado por `FirmwareSpec.nvrm_abi` tras verificar en `cluster.surus.lat` (Driver `590.48.01`) que `00-engine/bin/llm-asm inspect/vram-plan` funciona sin deps dinámicas pero `asm-llm-gpu` (ioctls `/dev/nvidia*`) requiere ABI exacta.
 - **Implementación agregada en este branch**: `runtimes/resolver.py`, `runtimes/launch_builder.py`, `runtimes/probe.py`, `ProxmoxDriver.provision_two_pass_qemu()` y `test_issue_19_runtimes.py`.
+
+
+## 8. Extensión al Catálogo DL Completo y Pestaña de Despliegue Rápido (2026-12-08)
+
+- `ModelManifest` y `EngineCapability` soportan `pipeline_tag`, `requires_mmproj`, `gated`, `min_gpus`, `shm_mb` y `api_endpoint`, junto con dos motores adicionales en `EngineRegistry`: `diffusers-container` (`text-to-image`) y `audio-onnx-container` (`automatic-speech-recognition`, `text-to-speech`, `image-to-text`, `feature-extraction`).
+- `EngineCapability.compatible_accelerator()` agrega VRAM multi-GPU (`min_gpus=2|4|8`) para modelos `32-70B+` del catálogo DL (`Qwen4-35B-A3B`, `Amazon-FMR/Ergo`, `DeepSeek-V4.1-Flash`).
+- `app.py` expone `GET /runtimes`, `GET /models/resolve`, `POST /endpoints`, `GET /endpoints` y `DELETE /endpoints/{ep_id}`, consumidos por la pestaña `Endpoint LLM` en `ResourceLaunchWizard.tsx` y `web/index.html`.

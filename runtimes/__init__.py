@@ -31,6 +31,9 @@ from .resolver import (
     HFModelAdapter,
     ModelArtifactResolver,
     ModelScopeModelAdapter,
+    catalog_requirements_matrix,
+    infer_gpu_and_shm,
+    infer_pipeline_tag,
 )
 
 __all__ = [
@@ -55,7 +58,10 @@ __all__ = [
     "build_pve_iso_relpath",
     "build_pve_two_pass_spec",
     "build_qemu_kvm_cmd",
+    "catalog_requirements_matrix",
     "default_engine_registry",
+    "infer_gpu_and_shm",
+    "infer_pipeline_tag",
     "parse_asm_llm_os_output",
     "parse_m0_serial_output",
     "validate_pve_iso_upload_dir",

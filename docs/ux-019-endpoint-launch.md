@@ -1,10 +1,10 @@
-# UX/UI Spec — Lanzamiento de Endpoints LLM Bare-Metal e Instantáneos (`Refs #19`)
+# UX/UI Spec — Lanzamiento de AI endpoints Bare-Metal e Instantáneos (`Refs #19`)
 
 ## 1. Objetivo de Experiencia
 
 `ResourceLaunchWizard.tsx` hoy expone primitivas de infraestructura (`Tiny / Small / Medium / GPU`, `cpu`, `ram_gb`, `disk_gb`, `ssh_key`). Para levantar un modelo desde **Hugging Face** o **ModelScope**, el usuario pega el `model_id`, ve si hay acelerador compatible y recibe una URL OpenAI-compatible sin configurar discos ni llaves SSH.
 
-La UI se suma como **pestaña hermana de primer nivel** (`VM / Servidor` · `Contenedor` · **`Endpoint LLM`**) reutilizando `CostEstimator.tsx` y `StatusPill.tsx`.
+La UI se suma como **pestaña hermana de primer nivel** (`VM / Servidor` · `Contenedor` · **`AI endpoints`**) reutilizando `CostEstimator.tsx` y `StatusPill.tsx`.
 
 ---
 
@@ -50,7 +50,7 @@ La UI se suma como **pestaña hermana de primer nivel** (`VM / Servidor` · `Con
 
 ## 4. Requerimientos por Tipo de Modelo (Catálogo DL `2026-12-08`)
 
-La pestaña **`Endpoint LLM`** (tanto en `ResourceLaunchWizard.tsx` como en `web/index.html` `#clLlmPane`) expone presets directos y valida los requerimientos del catálogo DL actualizado:
+La pestaña **`AI endpoints`** (tanto en `ResourceLaunchWizard.tsx` como en `web/index.html` `#clLlmPane`) expone presets directos y valida los requerimientos del catálogo DL actualizado:
 
 | Tipo / Pipeline | Ejemplos del catálogo | Endpoint | Motores | Requerimientos mínimos |
 |---|---|---|---|---|
@@ -61,3 +61,13 @@ La pestaña **`Endpoint LLM`** (tanto en `ResourceLaunchWizard.tsx` como en `web
 | `automatic-speech-recognition` (ASR) | `CohereLabs/cohere-transcribe-2.0`, `mistralai/Voxtral-Mini-4B-Realtime-Arabic` | `/v1/audio/transcriptions` | `audio-onnx-container` | Frontend mel/conformer + `ffmpeg`; 0-3B en 4 GB VRAM/CPU; realtime 4B en >= 8 GB VRAM |
 | `text-to-image` (Diffusion) | `black-forest-labs/FLUX.1-dev`, `tencent/HunyuanImage-3.0` | `/v1/images/generations` | `diffusers-container` | GPU CUDA/ROCm >= 16-24 GB VRAM, 16 GB RAM, 35+ GB disco; modelos `gated` requieren `HF_TOKEN` |
 | `text-to-speech` (TTS) | `Ekam/Libra-TTS`, `bosonai/higgs-tts-3-4b`, `fishaudio/drama-3` | `/v1/audio/speech` | `audio-onnx-container` | Vocoder/codec en GPU >= 8 GB VRAM o ONNX CPU (0-3B); artefactos MLX rechazados en Linux/PVE |
+
+## 5. Badges de placement gpu-mux (2026-12-09)
+
+La pestaña **AI endpoints** (`#clLlmPane`) muestra, además de motor/tier, el resultado del planner:
+
+- **Pre-flight** (`/models/resolve`): `placement_action` (`boot_cpu_standalone` | `reuse_lease` | `boot_lease`),
+  `lease_id` + `slot_id` y `vram_quota_mb` alineada a 2 MiB cuando aplica.
+- **Tabla “Mis AI endpoints”**: columna Placement con acción, lease, slot y cuota por endpoint.
+- El borrado de un endpoint reclama su slot; si el lease queda vacío, `GET /leases` lo muestra con
+  `idle_since_epoch` hasta su evicción por TTL (300 s, Stage 3b del planner).

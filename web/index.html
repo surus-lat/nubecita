@@ -594,7 +594,7 @@ const ICO={
 const CLIENT_NAV=[
   {k:"res",lbl:"Resumen",icon:"dash",hint:"Cuota, uso y saldo"},
   {k:"vms",lbl:"VMs y servicios",icon:"vm",hint:"Creá y operá tus máquinas"},
-  {k:"llm",lbl:"Endpoints LLM",icon:"node",hint:"Despliegue rápido de modelos"},
+  {k:"llm",lbl:"AI endpoints",icon:"node",hint:"LLMs, VLMs, ASR, TTS, OCR e imagen"},
   {k:"credits",lbl:"Costos y créditos",icon:"coin",hint:"Consumo de los últimos 30 días"},
   {k:"api",lbl:"API y tokens",icon:"api",hint:"Integración y credenciales"},
   {k:"cfg",lbl:"Cuenta",icon:"user",hint:"SSH y claves"},
@@ -871,7 +871,7 @@ async function clientData(){
 }
 
 
-/* ── pestaña Endpoints LLM (deployment rápido bare-metal + catálogo DL) ── */
+/* ── pestaña AI endpoints (deployment rápido bare-metal + catálogo DL) ── */
 const LLM_PRESETS=[
   {id:"qwen3-bm",label:"Qwen3 0.6B (Bare-Metal)",model:"Qwen/Qwen3-0.6B",pipeline:"text-generation",fmt:"asmbin",quant:"Q8_0",bytes:643469504,vram:1650,mmproj:false,gated:false,desc:"llm-asm-cpu-os T1 · 0 GB disco"},
   {id:"minicpm5",label:"MiniCPM5 15B (Chat)",model:"openbmb/MiniCPM5-15B-A2.5B",pipeline:"text-generation",fmt:"safetensors",quant:"BF16",bytes:16000000000,vram:18000,mmproj:false,gated:false,desc:"vLLM · 1x 24 GB VRAM"},
@@ -888,7 +888,7 @@ async function renderLlmPane(){
   lp.innerHTML=`
     <div class="grid">
       <div class="card">
-        <h2>Despliegue rápido de Endpoint LLM</h2>
+        <h2>Despliegue rápido de AI endpoint</h2>
         <p class="muted small">Pegá un <code>model_id</code> de Hugging Face / ModelScope o elegí un campeón del catálogo DL. Usa <code>llm-asm-cpu-os</code> (0 GB disco, T1) cuando el artefacto es <code>.asmbin</code> y degrada a <code>vLLM</code> / <code>diffusers</code> / <code>audio-onnx</code> según tipo de modelo.</p>
         <div class="presetrow" id="llmPresets" style="flex-wrap:wrap">
           ${LLM_PRESETS.map(x=>`<button class="${x.id===llmSelPreset.id?"on":""}" onclick="pickLlmPreset('${x.id}',this)" title="${esc(x.desc)}">${esc(x.label)}</button>`).join("")}
@@ -908,7 +908,7 @@ async function renderLlmPane(){
         <div id="llmMsg" class="msg"></div>
       </div>
       <div class="card">
-        <h2>Mis Endpoints LLM</h2>
+        <h2>Mis AI endpoints</h2>
         <div id="llmList"><span class="muted small">Cargando…</span></div>
       </div>
     </div>
@@ -938,7 +938,7 @@ async function preflightLlm(btn){
     const p=r.plan, m=r.manifest;
     pb.innerHTML=p
       ?`<div class="costbox"><strong>${esc(p.engine_id)}</strong> · Tier <strong>${esc(p.achieved_tier)}</strong>${p.fallback_used?" (fallback empírico)":""}<br>
-         <span class="small">Pipeline: <code>${esc(m.pipeline_tag)}</code> → <code>${esc(m.api_endpoint)}</code> · Disco OS: ${p.launch_spec.os_disk_gb} GB · VRAM est: ${m.estimated_vram_mb} MiB · GPUs: ${m.min_gpus}${m.shm_mb?` · SHM: ${m.shm_mb} MiB`:""}</span>
+         <span class="small">Pipeline: <code>${esc(m.pipeline_tag)}</code> → <code>${esc(m.api_endpoint)}</code> · Disco OS: ${p.launch_spec.os_disk_gb} GB · VRAM est: ${m.estimated_vram_mb} MiB · GPUs: ${m.min_gpus}${m.shm_mb?` · SHM: ${m.shm_mb} MiB`:""}${p.placement_action?` · Placement: <code>${esc(p.placement_action)}</code>`:""}${p.lease_id?` · Lease: <code>${esc(p.lease_id)}</code> slot ${p.slot_id}`:""}${p.vram_quota_mb?` · Cuota slot: ${p.vram_quota_mb} MiB (alineada 2 MiB)`:""}</span>
          ${p.fallback_reason?`<div class="small muted">${esc(p.fallback_reason)}</div>`:""}</div>`
       :`<div class="msg err">${esc(r.eligibility_error||"Sin nodo elegible")}</div>`;
   }catch(e){pb.innerHTML=`<div class="msg err">${esc(e.message)}</div>`;}
@@ -968,9 +968,9 @@ async function loadLlmEndpoints(){
   const el=$("#llmList"); if(!el)return;
   try{
     const rows=await api("/endpoints");
-    if(!rows.length){el.innerHTML=`<div class="muted small">Sin endpoints LLM activos todavía.</div>`;return;}
-    el.innerHTML=`<table><thead><tr><th>Nombre</th><th>Modelo</th><th>Motor</th><th>Tier</th><th>Ruta</th><th></th></tr></thead><tbody>`+
-      rows.map(r=>`<tr><td><strong>${esc(r.name)}</strong></td><td><code>${esc(r.model_id)}</code></td><td>${esc(r.engine_id)}</td><td>${esc(r.achieved_tier)}</td><td><code>${esc(r.api_endpoint)}</code></td><td><button class="ghost" onclick="delLlmEndpoint(${jsq(r.id)})">Borrar</button></td></tr>`).join("")+
+    if(!rows.length){el.innerHTML=`<div class="muted small">Sin AI endpoints activos todavía.</div>`;return;}
+    el.innerHTML=`<table><thead><tr><th>Nombre</th><th>Modelo</th><th>Motor</th><th>Tier</th><th>Placement</th><th>Ruta</th><th></th></tr></thead><tbody>`+
+      rows.map(r=>`<tr><td><strong>${esc(r.name)}</strong></td><td><code>${esc(r.model_id)}</code></td><td>${esc(r.engine_id)}</td><td>${esc(r.achieved_tier)}</td><td class="small">${esc(r.placement_action||"-")}${r.lease_id?`<br>Lease <code>${esc(r.lease_id)}</code> · slot ${r.slot_id} · ${r.vram_quota_mb||0} MiB`:""}</td><td><code>${esc(r.api_endpoint)}</code></td><td><button class="ghost" onclick="delLlmEndpoint(${jsq(r.id)})">Borrar</button></td></tr>`).join("")+
       `</tbody></table>`;
   }catch(e){el.innerHTML=`<div class="muted small">${esc(e.message)}</div>`;}
 }

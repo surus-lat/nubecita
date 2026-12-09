@@ -1,4 +1,4 @@
-"""Contratos modulares, extensibles y agnósticos al hardware para endpoints LLM."""
+"""Contratos modulares, extensibles y agnósticos al hardware para AI endpoints."""
 from .contracts import (
     AcceleratorRule,
     AcceleratorSpec,
@@ -22,9 +22,17 @@ from .launch_builder import (
     build_qemu_kvm_cmd,
     validate_pve_iso_upload_dir,
 )
+from .mux_client import (
+    GpuMuxAdminClient,
+    MuxAdminError,
+    MuxApplianceStatus,
+    MuxSlotStatus,
+    build_endpoint_headers,
+)
 from .probe import (
     SerialProbeResult,
     parse_asm_llm_os_output,
+    parse_gpumux_serial_output,
     parse_m0_serial_output,
 )
 from .resolver import (
@@ -44,10 +52,14 @@ __all__ = [
     "EngineCapability",
     "EngineRegistry",
     "FirmwareSpec",
+    "GpuMuxAdminClient",
     "HFModelAdapter",
     "ModelArtifactResolver",
     "ModelManifest",
     "ModelScopeModelAdapter",
+    "MuxAdminError",
+    "MuxApplianceStatus",
+    "MuxSlotStatus",
     "ProbeSpec",
     "ProxmoxTwoPassSpec",
     "RuntimeNotEligible",
@@ -55,6 +67,7 @@ __all__ = [
     "RuntimePlanner",
     "SerialProbeResult",
     "WeightDeliverySpec",
+    "build_endpoint_headers",
     "build_pve_iso_relpath",
     "build_pve_two_pass_spec",
     "build_qemu_kvm_cmd",
@@ -63,6 +76,7 @@ __all__ = [
     "infer_gpu_and_shm",
     "infer_pipeline_tag",
     "parse_asm_llm_os_output",
+    "parse_gpumux_serial_output",
     "parse_m0_serial_output",
     "validate_pve_iso_upload_dir",
 ]

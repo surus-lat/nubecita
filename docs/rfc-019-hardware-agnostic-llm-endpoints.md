@@ -110,7 +110,7 @@ Para runtimes bare-metal sin Linux ni HTTP listener (`T0` o arranque temprano), 
 - **PR-19B (Resolver HF/ModelScope + Builder Reproducible)**: `runtimes/resolver.py`, `GET /models/resolve`, cache SHA-256 + builder `nasm 2.15.05` en contenedor aislado.
 - **PR-19C (`ProxmoxDriver` / `QemuRuntime` Bare-Metal `T0` + Probe Serial)**: subida a `template/iso/`, configuración PVE en 2 pasadas (`q35`, `ovmf`, `rombar=0`, `serial0=socket`), y gateway diagnóstico.
 - **PR-19D (Spike >4 GiB BlockIO/NBD + Activación `T1` por Firmware)**: validar streaming >4 GiB y activar regla `verified_tier="T1"` apenas upstream resuelva `M1/M2` en GA10x o AD10x.
-- **PR-19E (UI/UX en `web-react`)**: pestaña `"Endpoint LLM"` en `ResourceLaunchWizard.tsx`, badge transparente `T0 -> Fallback` vs `T1`, progreso por fases y playground SSE.
+- **PR-19E (UI/UX en `web-react`)**: pestaña `"AI endpoints"` en `ResourceLaunchWizard.tsx`, badge transparente `T0 -> Fallback` vs `T1`, progreso por fases y playground SSE.
 
 ---
 
@@ -127,4 +127,35 @@ Ver detalle completo en `docs/cluster-field-tests-2026-12-08.md`.
 
 - `ModelManifest` y `EngineCapability` soportan `pipeline_tag`, `requires_mmproj`, `gated`, `min_gpus`, `shm_mb` y `api_endpoint`, junto con dos motores adicionales en `EngineRegistry`: `diffusers-container` (`text-to-image`) y `audio-onnx-container` (`automatic-speech-recognition`, `text-to-speech`, `image-to-text`, `feature-extraction`).
 - `EngineCapability.compatible_accelerator()` agrega VRAM multi-GPU (`min_gpus=2|4|8`) para modelos `32-70B+` del catálogo DL (`Qwen4-35B-A3B`, `Amazon-FMR/Ergo`, `DeepSeek-V4.1-Flash`).
-- `app.py` expone `GET /runtimes`, `GET /models/resolve`, `POST /endpoints`, `GET /endpoints` y `DELETE /endpoints/{ep_id}`, consumidos por la pestaña `Endpoint LLM` en `ResourceLaunchWizard.tsx` y `web/index.html`.
+- `app.py` expone `GET /runtimes`, `GET /models/resolve`, `POST /endpoints`, `GET /endpoints` y `DELETE /endpoints/{ep_id}`, consumidos por la pestaña `AI endpoints` en `ResourceLaunchWizard.tsx` y `web/index.html`.
+
+## 9. Integración gpu-mux: `GpuHostLease` + `EndpointSlot` (2026-12-09, PR #20)
+
+Fuente: `surus-lat/gpu-mux` `origin/main` (`bb6e18c`, MIT) vendorizado sin dependencias
+(`gpu_mux/{__init__,contracts,planner}.py` + `LICENSE`, stdlib puro) para no romper
+`requirements.txt` ni el SBOM (`scripts/generate_sbom.py --check`).
+
+- **Planner de 3 etapas** (`BestFitLeasePlanner`): Stage 1 CPU-first (`<=2048 MiB`, solo `engine=auto`),
+  Stage 2 reuse Best-Fit de un `GpuHostLease` `READY` no exclusivo con VRAM residual suficiente,
+  Stage 3 `boot_lease` Best-Fit en GPU libre y Stage 3b evicción de leases idle sin slots
+  (`idle_ttl_seconds=300`). Reserva de sistema: 768 MiB bare-metal / 1024 MiB userland.
+- **Cuotas `SlotQuota`** alineadas a páginas GDDR6X de 2 MiB (`PAGE_SIZE_MB=2`): pesos + KV + scratch
+  + guarda GMMU 4 MiB, con piso en `estimated_vram_mb`. El total siempre es múltiplo de 2 MiB.
+- **Engine `gpumux-uefi`** (prioridad 95, bajo `llm-asm-uefi` 100): `BOOTX64_GPUMUX.EFI` Ring-0
+  `GPUMUX_OS`, diskless (ESP FAT32 USB + OVMF 4M), entrega `http-put` de pesos post-boot vía
+  `/admin/slots/<0..7>/weights` con `X-Expected-Sha256`, `max_slots=8`. Tier `T0` verificado en
+  OVMF/QEMU TCG (Bearer + `/admin/status`, 12288 páginas de 2 MiB); bring-up físico RTX 3090 (M4) pendiente.
+- **Persistencia**: tabla `gpu_leases` + columnas `placement_action`, `lease_id`, `slot_id`,
+  `vram_quota_mb` en `llm_endpoints`. Al persistir se clampea `max_slots=min(lease.max_slots, eng.max_slots)`
+  y `exclusive` si el engine es de un solo slot. `DELETE /endpoints/{id}` reclama el slot y marca
+  `idle_since_epoch` cuando el lease queda sin slots. `GET /leases` expone el estado.
+- **Cliente admin** (`runtimes/mux_client.py`): paths exactos Ring-0 (22 y 18 chars), `Host: <guest_ip>:8080`,
+  `Authorization: Bearer <token>`, `X-Endpoint-Id` en data-plane. Probe serial nuevo:
+  `parse_gpumux_serial_output` (extrae `bearer_token`/`http_host` de `NET: Bearer ...` / `NET: http://...`).
+- **Launch builders**: `build_pve_two_pass_spec` soporta `mapping_ids` → `hostpci0..K` y ESP diskless
+  (`scsi0` ro); `build_qemu_kvm_cmd` suma `esp_img_path`/`ovmf_vars_path`/`hostfwd_port`
+  (`qemu-xhci` + `usb-storage` + `e1000`), patrón espejado de `gpu-mux` `boot_gpumux.py`.
+
+Tests: `TestGpuMuxIntegration` en `test_issue_19_runtimes.py` (Stage 1/2/3, probe, launch builder,
+wire contract del cliente admin, API boot→reuse→`/leases`→reclaim). Regresión `test_issue_19_contracts.py`
+intacta.

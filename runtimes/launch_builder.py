@@ -1,16 +1,17 @@
-"""Constructores de payloads para hipervisores desde `RuntimePlan` (PR-19C).
+"""Constructores de payloads para hipervisores desde `RuntimePlan` (PR-19C + gpu-mux).
 
 Encapsula los pitfalls reales descubiertos en campo (Proxmox VE + QEMU/KVM):
   - PVE exige dos pasadas (POST /qemu + POST /qemu/{vmid}/config) para aplicar
-    bios=ovmf, machine=q35, hostpci0 (rombar=0,pcie=1) y serial0=socket.
+    bios=ovmf, machine=q35, hostpci0..K (rombar=0,pcie=1) y serial0=socket.
   - PVE solo indexa ISOs bajo <storage>/template/iso/ (nunca <storage>/iso/).
-  - Bare-metal CPU (llm-asm-cpu-os) arranca con 0 GB de disco via -kernel/-initrd
-    o ISO El Torito bajo KVM.
+  - Bare-metal CPU (llm-asm-cpu-os) arranca con 0 GB de disco via -kernel/-initrd.
+  - GPUMUX_OS (gpumux-uefi) arranca diskless desde ESP FAT32 USB + OVMF_CODE_4M/VARS_4M
+    con e1000 + TCP/8080 (`http-put` de pesos post-boot).
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Sequence
 
 from .contracts import ComputeLaunchSpec, RuntimePlan
 
@@ -45,7 +46,9 @@ def build_pve_two_pass_spec(
     name: str,
     storage: str = "local",
     mapping_id: str = "",
+    mapping_ids: Sequence[str] = (),
     iso_filename: str = "",
+    esp_disk_volid: str = "",
     bridge: str = "vmbr0",
 ) -> ProxmoxTwoPassSpec:
     """Traduce un `RuntimePlan` bare-metal/VM a las 2 llamadas PVE requeridas."""
@@ -83,10 +86,15 @@ def build_pve_two_pass_spec(
     if iso_vol:
         config_payload["ide2"] = f"{iso_vol},media=cdrom"
         config_payload["boot"] = "order=ide2"
+    elif esp_disk_volid:
+        config_payload["scsi0"] = f"{esp_disk_volid},ro=1"
+        config_payload["boot"] = "order=scsi0"
 
-    if mapping_id:
-        rombar = 0 if spec.pci_rombar is None else spec.pci_rombar
-        config_payload["hostpci0"] = f"mapping={mapping_id},rombar={rombar},pcie=1"
+    resolved_mappings = list(mapping_ids) if mapping_ids else ([mapping_id] if mapping_id else [])
+    rombar = 0 if spec.pci_rombar is None else spec.pci_rombar
+    for idx, mid in enumerate(resolved_mappings):
+        if mid:
+            config_payload[f"hostpci{idx}"] = f"mapping={mid},rombar={rombar},pcie=1"
 
     return ProxmoxTwoPassSpec(
         vmid=vmid,
@@ -102,7 +110,10 @@ def build_qemu_kvm_cmd(
     kernel_path: str = "",
     initrd_path: str = "",
     iso_path: str = "",
+    esp_img_path: str = "",
     ovmf_code_path: str = "/usr/share/OVMF/OVMF_CODE.fd",
+    ovmf_vars_path: str = "",
+    hostfwd_port: int = 0,
     prompt: str = "",
     max_tokens: int = 64,
     shutdown: bool = True,
@@ -119,6 +130,14 @@ def build_qemu_kvm_cmd(
 
     cmd += ["-machine", spec.machine_type, "-m", f"{spec.ram_mb}M", "-smp", str(spec.cpu)]
 
+    if hostfwd_port > 0 and spec.api_port > 0:
+        cmd += [
+            "-netdev",
+            f"user,id=n0,hostfwd=tcp::{hostfwd_port}-:{spec.api_port}",
+            "-device",
+            f"{spec.nic_model},netdev=n0",
+        ]
+
     if kernel_path:
         cmd += ["-kernel", kernel_path]
         if initrd_path:
@@ -126,6 +145,19 @@ def build_qemu_kvm_cmd(
         if prompt:
             sd = "1" if shutdown else "0"
             cmd += ["-append", f"prompt=\"{prompt}\" max_tokens={max_tokens} think=0 shutdown={sd}"]
+    elif esp_img_path:
+        cmd += ["-vga", "std"]
+        cmd += ["-drive", f"if=pflash,unit=0,format=raw,readonly=on,file={ovmf_code_path}"]
+        if ovmf_vars_path:
+            cmd += ["-drive", f"if=pflash,unit=1,format=raw,file={ovmf_vars_path}"]
+        cmd += [
+            "-device",
+            "qemu-xhci",
+            "-drive",
+            f"if=none,id=usb,format=raw,snapshot=on,file={esp_img_path}",
+            "-device",
+            "usb-storage,drive=usb,bootindex=1",
+        ]
     elif iso_path:
         if spec.firmware == "ovmf":
             cmd += ["-drive", f"if=pflash,format=raw,readonly=on,file={ovmf_code_path}"]

@@ -17,7 +17,7 @@ from typing import Iterable, Literal, Optional, Protocol, runtime_checkable
 Vendor = Literal["nvidia", "amd", "intel", "apple", "cpu"]
 BootMode = Literal["uefi-baremetal", "multiboot-baremetal", "linux-vm", "oci-container"]
 ArtifactFormat = Literal["gguf", "asmbin", "safetensors", "onnx"]
-DeliveryStrategy = Literal["embedded-iso-block", "host-cache-block", "nbd-http-stream", "oci-volume"]
+DeliveryStrategy = Literal["embedded-iso-block", "host-cache-block", "nbd-http-stream", "oci-volume", "http-put"]
 CapabilityTier = Literal["T0", "T1"]   # T0=UEFI/red/selftests (M0), T1=inferencia + API (M1+M2)
 ProbeKind = Literal["http", "serial_socket", "qmp"]
 
@@ -162,6 +162,7 @@ class EngineCapability:
     supported_pipelines: tuple[str, ...] = ("text-generation",)
     supports_mmproj: bool = False
     max_gpus: int = 1
+    max_slots: int = 1
 
     def supports_model(self, model: ModelManifest) -> tuple[bool, str]:
         if model.pipeline_tag and "*" not in self.supported_pipelines and model.pipeline_tag not in self.supported_pipelines:
@@ -377,6 +378,44 @@ def default_engine_registry() -> EngineRegistry:
                 priority=100,
             ),
             EngineCapability(
+                engine_id="gpumux-uefi",
+                boot_mode="uefi-baremetal",
+                accelerator_rules=(
+                    AcceleratorRule(
+                        vendor="nvidia",
+                        arch_families=("ampere",),
+                        min_cc="8.6",
+                        max_cc="8.6",
+                        verified_tier="T0",
+                        note="gpu-mux Ring-0 M1/M3 verificado en OVMF TCG (BOOTX64_GPUMUX.EFI 173 KiB diskless, 8 slots GMMU 2 MiB, Bearer /admin/status + SHA-256 PUT weights); M4 RTX 3090 físico pendiente",
+                    ),
+                ),
+                supported_formats=("asmbin", "gguf"),
+                supported_families=("qwen3", "qwen3_5_moe", "qwen3_6_moe", "llama"),
+                supported_quants=("Q8_0", "Q4_0", "Q4_K", "Q4_K_M"),
+                max_verified_model_mb=0,
+                overhead_cpu=2,
+                overhead_ram_mb=2048,
+                overhead_os_disk_gb=0,
+                nic_model="e1000",
+                firmware="ovmf",
+                machine_type="q35",
+                pci_rombar=0,
+                efi_image_ref="gpu-mux/00-engine/BOOTX64_GPUMUX.EFI",
+                toolchain_pin="nasm==2.15.05",
+                api_port=8080,
+                probe=ProbeSpec(
+                    kind="http",
+                    target="/health",
+                    serial_commands=("help", "gpu", "net"),
+                ),
+                preferred_delivery="http-put",
+                priority=95,
+                supported_pipelines=("text-generation", "feature-extraction"),
+                max_gpus=1,
+                max_slots=8,
+            ),
+            EngineCapability(
                 engine_id="llm-asm-linux-nvrm",
                 boot_mode="linux-vm",
                 accelerator_rules=(
@@ -458,6 +497,7 @@ def default_engine_registry() -> EngineRegistry:
                 supported_pipelines=("text-generation", "image-text-to-text", "feature-extraction"),
                 supports_mmproj=True,
                 max_gpus=8,
+                max_slots=8,
             ),
             EngineCapability(
                 engine_id="llamacpp-microvm",
@@ -484,6 +524,7 @@ def default_engine_registry() -> EngineRegistry:
                 supported_pipelines=("text-generation", "image-text-to-text", "feature-extraction"),
                 supports_mmproj=True,
                 max_gpus=4,
+                max_slots=8,
             ),
             EngineCapability(
                 engine_id="diffusers-container",
@@ -508,6 +549,7 @@ def default_engine_registry() -> EngineRegistry:
                 supported_pipelines=("text-to-image",),
                 supports_mmproj=False,
                 max_gpus=4,
+                max_slots=2,
             ),
             EngineCapability(
                 engine_id="audio-onnx-container",
@@ -532,6 +574,7 @@ def default_engine_registry() -> EngineRegistry:
                 supported_pipelines=("automatic-speech-recognition", "text-to-speech", "image-to-text", "feature-extraction"),
                 supports_mmproj=True,
                 max_gpus=2,
+                max_slots=4,
             ),
         ]
     )
@@ -612,7 +655,7 @@ class RuntimePlanner:
                 strategy=delivery_strategy,
                 uri=model.artifact_url or f"{model.source}:{model.model_id}",
                 sha256=model.sha256,
-                readonly=True,
+                readonly=(delivery_strategy != "http-put"),
                 pve_storage_subdir="template/iso" if delivery_strategy == "embedded-iso-block" else "",
             )
             launch = ComputeLaunchSpec(
@@ -627,7 +670,7 @@ class RuntimePlanner:
                 probe=eng.probe,
                 pci_rombar=eng.pci_rombar,
                 efi_image_ref=eng.efi_image_ref,
-                readonly_blocks=(delivery,),
+                readonly_blocks=() if delivery_strategy == "http-put" else (delivery,),
                 passthrough_pci=(best_acc.pcie_addr,) if best_acc.pcie_addr else (),
                 expose_ports=(eng.api_port,),
             )

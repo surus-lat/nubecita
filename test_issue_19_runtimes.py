@@ -22,6 +22,7 @@ from runtimes import (
     infer_gpu_and_shm,
     infer_pipeline_tag,
     parse_asm_llm_os_output,
+    parse_gpumux_serial_output,
     parse_m0_serial_output,
     validate_pve_iso_upload_dir,
 )
@@ -408,6 +409,243 @@ class TestIssue19RuntimesAndFieldCalibration(unittest.TestCase):
                 app_mod.app.dependency_overrides.pop(app_mod.current_client, None)
                 app_mod._cluster_runtime_nodes = orig_nodes
                 app_mod.DB = orig_db
+
+
+class TestGpuMuxIntegration(unittest.TestCase):
+    def _node(self, boot_modes=("uefi-baremetal", "multiboot-baremetal", "linux-microvm", "oci-container")):
+        return NodeRuntimeView(
+            node_id="pve-test",
+            online=True,
+            free_cpu=16,
+            free_ram_mb=65536,
+            free_disk_gb=200,
+            accelerators=(
+                AcceleratorSpec(vendor="cpu", arch_family="x86_64_avx2", model="EPYC", vram_mb=32768),
+                AcceleratorSpec(
+                    vendor="nvidia", arch_family="ampere", model="RTX A5000", compute_cap="8.6",
+                    vram_mb=24576, pcie_addr="0000:01:00.0",
+                    firmware=FirmwareSpec(gsp_version="610.43.02", vbios_era="ga10x-ampere", nvrm_abi="590.48.01"),
+                ),
+            ),
+            supported_boot_modes=frozenset(boot_modes),
+            supported_deliveries=frozenset({"embedded-iso-block", "host-cache-block", "oci-volume", "http-put"}),
+        )
+
+    def _model(self, mid="Qwen/Qwen3-8B", size_mb=6144, vram_mb=8192):
+        return ModelManifest(
+            source="hf", model_id=mid, family="qwen3", artifact_format="asmbin",
+            quantization="Q8_0", size_bytes=size_mb * 1024 * 1024, estimated_vram_mb=vram_mb,
+            pipeline_tag="text-generation",
+        )
+
+    def test_gpumux_serial_probe_ready_and_incomplete(self):
+        token = "0123456789abcdef0123456789abcdef"
+        raw = (
+            "M0 EFI x64\nExitBootServices OK\nGPUMUX: Ring-0 ready\n"
+            f"NET: http://10.0.2.15:8080\nNET: Bearer {token}\nm0> "
+        )
+        r = parse_gpumux_serial_output(raw)
+        self.assertTrue(r.ready, r.error)
+        self.assertEqual(r.runtime_kind, "gpumux-uefi")
+        self.assertEqual(r.bearer_token, token)
+        self.assertEqual(r.http_host, "10.0.2.15:8080")
+        bad = parse_gpumux_serial_output("M0 EFI x64\nm0> ")
+        self.assertFalse(bad.ready)
+        self.assertIn("Bearer", bad.error)
+        err = parse_gpumux_serial_output(raw + "\nM1 ERR: BooterLoad failed")
+        self.assertFalse(err.ready)
+
+    def test_cpu_first_stage1_for_small_model(self):
+        from gpu_mux.planner import BestFitLeasePlanner
+        from runtimes import default_engine_registry
+        planner = BestFitLeasePlanner(default_engine_registry())
+        small = self._model(mid="Qwen/Qwen3-0.6B", size_mb=614, vram_mb=1650)
+        # sin GPUs en el nodo: solo puede ganar CPU-first (llm-asm-cpu-os)
+        node = NodeRuntimeView(
+            node_id="pve-cpu", online=True, free_cpu=16, free_ram_mb=32768, free_disk_gb=200,
+            accelerators=(AcceleratorSpec(vendor="cpu", arch_family="x86_64_avx2", model="EPYC", vram_mb=32768),),
+            supported_boot_modes=frozenset({"multiboot-baremetal"}),
+            supported_deliveries=frozenset({"embedded-iso-block"}),
+        )
+        plan = planner.plan_endpoint("ep-cpu", small, [node], required_tier="T1")
+        self.assertEqual(plan.action, "boot_cpu_standalone")
+        self.assertEqual(plan.engine_id, "llm-asm-cpu-os")
+        self.assertIsNone(plan.lease)
+
+    def test_boot_lease_then_reuse_best_fit(self):
+        from gpu_mux.planner import BestFitLeasePlanner
+        from runtimes import default_engine_registry
+        planner = BestFitLeasePlanner(default_engine_registry())
+        node = self._node()
+        m1 = self._model()
+        plan1 = planner.plan_endpoint("ep-1", m1, [node], requested_engine="gpumux-uefi", required_tier="T0")
+        self.assertEqual(plan1.action, "boot_lease")
+        self.assertEqual(plan1.engine_id, "gpumux-uefi")
+        self.assertIsNotNone(plan1.lease)
+        self.assertEqual(plan1.slot.slot_id, 0)
+        self.assertEqual(plan1.quota.total_mb % 2, 0)
+        from dataclasses import replace as _dc_replace
+        lease1 = _dc_replace(plan1.lease, state="READY")
+        # Segunda request chica-pero-no-CPU-first: debe reusar el lease (slot 1)
+        m2 = self._model(mid="Qwen/Qwen3-4B", size_mb=4096, vram_mb=6000)
+        plan2 = planner.plan_endpoint("ep-2", m2, [node], active_leases=[lease1], requested_engine="gpumux-uefi", required_tier="T0")
+        self.assertEqual(plan2.action, "reuse_lease")
+        self.assertEqual(plan2.lease.lease_id, lease1.lease_id)
+        self.assertEqual(plan2.slot.slot_id, 1)
+        # Reclamar slot 0 no libera el lease; reclamar ambos lo deja idle y evictable
+        after_one = plan2.lease.without_slot(0, now_epoch=1000.0)
+        self.assertIsNone(after_one.idle_since_epoch)
+        after_all = after_one.without_slot(1, now_epoch=1000.0)
+        self.assertEqual(after_all.idle_since_epoch, 1000.0)
+        self.assertEqual(planner.reclaimable_leases([after_all], now_epoch=1000.0 + 301), [after_all])
+
+    def test_launch_builder_multigpu_and_diskless_esp(self):
+        from runtimes import RuntimePlanner, default_engine_registry
+        planner = RuntimePlanner(default_engine_registry())
+        node = self._node()
+        plan = planner.select(self._model(), [node], requested_engine="gpumux-uefi", required_tier="T0")
+        self.assertEqual(plan.weight_delivery.strategy, "http-put")
+        self.assertEqual(plan.launch_spec.readonly_blocks, ())
+        spec = build_pve_two_pass_spec(plan, 9001, "gpumux-test", mapping_ids=("3090", "a5000"), esp_disk_volid="local:local/esp.qcow2")
+        self.assertIn("mapping=3090,rombar=0,pcie=1", spec.config_payload["hostpci0"])
+        self.assertIn("mapping=a5000,rombar=0,pcie=1", spec.config_payload["hostpci1"])
+        self.assertEqual(spec.config_payload.get("boot"), "order=scsi0")
+        cmd = build_qemu_kvm_cmd(
+            plan, esp_img_path="/tmp/gpumux-esp.img", ovmf_code_path="/usr/share/OVMF/OVMF_CODE_4M.fd",
+            ovmf_vars_path="/tmp/ovmf_vars.fd", hostfwd_port=18080, accel="tcg",
+        )
+        joined = " ".join(cmd)
+        self.assertIn("qemu-xhci", joined)
+        self.assertIn("usb-storage,drive=usb,bootindex=1", joined)
+        self.assertIn("e1000,netdev=n0", joined)
+        self.assertIn("hostfwd=tcp::18080-:8080", joined)
+        self.assertIn("unit=1,format=raw,file=/tmp/ovmf_vars.fd", joined)
+
+    def test_mux_admin_client_wire_contract(self):
+        import hashlib
+        import io
+        import json as _json
+        from runtimes.mux_client import GpuMuxAdminClient, build_endpoint_headers
+
+        captured = {}
+
+        class _Resp:
+            status = 200
+
+            def read(self):
+                return _json.dumps({"slot_id": 3, "state": "READY", "endpoint_id": "ep-x", "model": "Qwen/Qwen3-8B"}).encode()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def fake_urlopen(req, timeout=None):
+            captured["url"] = req.full_url
+            captured["method"] = req.get_method()
+            captured["headers"] = {k.lower(): v for k, v in req.headers.items()}
+            captured["data"] = req.data
+            return _Resp()
+
+        client = GpuMuxAdminClient("http://127.0.0.1:18080", "ab" * 16, host_header="10.0.2.15:8080", urlopen_fn=fake_urlopen)
+        slot = client.create_endpoint(endpoint_id="ep-x", model="Qwen/Qwen3-8B", family="qwen3", vram_quota_bytes=2 * 1024 * 1024)
+        self.assertEqual(slot.slot_id, 3)
+        self.assertEqual(captured["headers"]["authorization"], "Bearer " + "ab" * 16)
+        self.assertEqual(captured["headers"]["host"], "10.0.2.15:8080")
+        payload = b"weights-bytes"
+        client.upload_weights(3, payload)
+        self.assertEqual(len("/admin/slots/3/weights"), 22)
+        self.assertTrue(captured["url"].endswith("/admin/slots/3/weights"))
+        self.assertEqual(captured["headers"]["x-expected-sha256"], hashlib.sha256(payload).hexdigest())
+        client.delete_endpoint(3)
+        self.assertEqual(len("/admin/endpoints/3"), 18)
+        self.assertTrue(captured["url"].endswith("/admin/endpoints/3"))
+        with self.assertRaises(ValueError):
+            client.create_endpoint(endpoint_id="ep-y", model="m", family="qwen3", vram_quota_bytes=3)
+        self.assertEqual(build_endpoint_headers("ep-x")["X-Endpoint-Id"], "ep-x")
+
+    def test_api_gpumux_boot_reuse_leases_and_resolve(self):
+        import os
+        import tempfile
+        from fastapi.testclient import TestClient
+
+        with tempfile.NamedTemporaryFile(suffix=".db") as tmp:
+            os.environ.setdefault("CLOUDAPI_DB", tmp.name)
+            import app as app_mod
+
+            orig_db = app_mod.DB
+            app_mod.DB = tmp.name
+            app_mod._credit_rates_init()
+            node = self._node()
+
+            async def _fake_nodes():
+                return [node]
+
+            orig_nodes = app_mod._cluster_runtime_nodes
+            orig_resolver = app_mod._MODEL_RESOLVER
+            app_mod._cluster_runtime_nodes = _fake_nodes
+            app_mod.app.dependency_overrides[app_mod.current_client] = lambda: {"id": "cli-test", "name": "test"}
+
+            mock_model = self._model()
+
+            class _FakeResolver:
+                async def resolve(self, mid, preferred_quant="Q8_0"):
+                    return mock_model
+
+            app_mod._MODEL_RESOLVER = _FakeResolver()
+            try:
+                client = TestClient(app_mod.app)
+                rt = client.get("/runtimes")
+                self.assertEqual(rt.status_code, 200)
+                mux = [e for e in rt.json()["engines"] if e["engine_id"] == "gpumux-uefi"]
+                self.assertEqual(len(mux), 1)
+                self.assertEqual(mux[0]["max_slots"], 8)
+
+                def _create(name, size_mb, vram):
+                    return client.post("/endpoints", json={
+                        "model_id": "Qwen/Qwen3-8B", "name": name, "quant": "Q8_0",
+                        "engine": "gpumux-uefi", "required_tier": "T0",
+                        "pipeline_tag": "text-generation", "artifact_format": "asmbin",
+                        "size_bytes": size_mb * 1024 * 1024, "estimated_vram_mb": vram,
+                    })
+
+                r1 = _create("mux-1", 6144, 8192)
+                self.assertEqual(r1.status_code, 200, r1.text)
+                d1 = r1.json()
+                self.assertEqual(d1["engine_id"], "gpumux-uefi")
+                self.assertEqual(d1["placement_action"], "boot_lease")
+                self.assertTrue(d1["lease_id"])
+                self.assertEqual(d1["slot_id"], 0)
+                self.assertEqual(d1["vram_quota_mb"] % 2, 0)
+
+                r2 = _create("mux-2", 4096, 6000)
+                self.assertEqual(r2.status_code, 200, r2.text)
+                d2 = r2.json()
+                self.assertEqual(d2["placement_action"], "reuse_lease")
+                self.assertEqual(d2["lease_id"], d1["lease_id"])
+                self.assertEqual(d2["slot_id"], 1)
+
+                leases = client.get("/leases")
+                self.assertEqual(leases.status_code, 200, leases.text)
+                self.assertEqual(len(leases.json()), 1)
+                self.assertEqual(len(leases.json()[0]["used_slots"]), 2)
+                self.assertEqual(leases.json()[0]["max_slots"], 8)
+
+                res = client.get("/models/resolve?id=Qwen/Qwen3-8B&quant=Q8_0&engine=gpumux-uefi&required_tier=T0")
+                self.assertEqual(res.status_code, 200, res.text)
+                self.assertEqual(res.json()["plan"]["placement_action"], "reuse_lease")
+
+                self.assertEqual(client.delete(f"/endpoints/{d1['id']}").status_code, 200)
+                self.assertIsNone(client.get("/leases").json()[0]["idle_since_epoch"])
+                self.assertEqual(client.delete(f"/endpoints/{d2['id']}").status_code, 200)
+                self.assertIsNotNone(client.get("/leases").json()[0]["idle_since_epoch"])
+            finally:
+                app_mod.app.dependency_overrides.pop(app_mod.current_client, None)
+                app_mod._cluster_runtime_nodes = orig_nodes
+                app_mod._MODEL_RESOLVER = orig_resolver
+                app_mod.DB = orig_db
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,7 +4,7 @@
    En el scaffold (main.tsx) se importa normal y aplica global. */
 
 .wizard {
-  color: #e6e6e6;
+  color: #241a3a;
   font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
   display: flex;
   flex-direction: column;
@@ -19,48 +19,48 @@
 .preset {
   display: flex; flex-direction: column; gap: 3px; align-items: flex-start;
   padding: 10px; border-radius: 10px; cursor: pointer;
-  background: #1b1b1f; color: #e6e6e6;
-  border: 1px solid #333; font: inherit; text-align: left;
+  background: #efe6d6; color: #241a3a;
+  border: 1px solid #d9cdb8; font: inherit; text-align: left;
 }
-.preset:hover { border-color: #555; }
-.preset.on { border-color: #4c8dff; background: #16233a; }
+.preset:hover { border-color: #675b79; }
+.preset.on { border-color: #a62868; background: #f3dbe7; }
 .preset small { opacity: .7; font-size: 11.5px; }
-.preset .pcost { color: #9fc0ff; }
+.preset .pcost { color: #a62868; }
 
 .wizard label { display: block; font-size: 12.5px; opacity: .8; margin-bottom: 4px; }
 .wizard input[type="text"], .wizard input:not([type]), .wizard select {
   width: 100%; box-sizing: border-box; padding: 8px 10px; margin-top: 4px;
-  border-radius: 8px; border: 1px solid #333; background: #141417; color: #e6e6e6;
+  border-radius: 8px; border: 1px solid #d9cdb8; background: #efe6d6; color: #241a3a;
   font: inherit;
 }
 .hint { font-size: 12px; opacity: .7; margin: 6px 0 0; }
 .hint code, .wizard code {
   font-family: ui-monospace, monospace; font-size: 12px;
-  background: #141417; padding: 1px 5px; border-radius: 5px;
+  background: #efe6d6; padding: 1px 5px; border-radius: 5px;
 }
 
 .specs { display: flex; flex-direction: column; gap: 10px; }
 .spec span { display: block; }
-.spec input[type="range"] { width: 100%; accent-color: #4c8dff; }
+.spec input[type="range"] { width: 100%; accent-color: #a62868; }
 
-details { border: 1px solid #2c2c31; border-radius: 10px; padding: 8px 12px; }
+details { border: 1px solid #d9cdb8; border-radius: 10px; padding: 8px 12px; }
 summary { cursor: pointer; font-size: 13px; opacity: .85; }
 details > label { margin-top: 10px; }
 
 .costbox {
-  border: 1px solid #2c2c31; border-radius: 10px; padding: 10px 12px;
-  background: #141417; font-size: 13.5px;
+  border: 1px solid #d9cdb8; border-radius: 10px; padding: 10px 12px;
+  background: #efe6d6; font-size: 13.5px;
 }
 .costbox b { font-family: ui-monospace, monospace; }
-.warn { color: #ffb454; font-size: 12.5px; margin: 6px 0 0; }
-.err  { color: #ff7b72; font-size: 12.5px; margin: 0 0 8px; }
+.warn { color: #7e5a16; font-size: 12.5px; margin: 6px 0 0; }
+.err  { color: #ad3e29; font-size: 12.5px; margin: 0 0 8px; }
 
 .wz-foot { display: flex; flex-direction: column; gap: 8px; }
 .primary {
   padding: 10px 14px; border-radius: 10px; border: 0; cursor: pointer;
-  background: #2f6fed; color: #fff; font: inherit; font-weight: 600;
+  background: #a62868; color: #fff; font: inherit; font-weight: 600;
 }
-.primary:hover { background: #3d7bf5; }
+.primary:hover { background: #8f2258; }
 .primary:disabled { opacity: .55; cursor: not-allowed; }
 
 .skel { flex-shrink: 0; }

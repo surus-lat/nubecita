@@ -1175,6 +1175,15 @@ def db():
         conn.close()
 
 # ─── Auth ──────────────────────────────────────────────────────────────
+def _clean_token_label(s) -> str:
+    """F-021 (08/12): las labels de tokens se renderizan en contextos
+    JS/HTML inline (onclick). Se eliminan caracteres de control y los
+    metacaracteres de JS/HTML que permiten escapar del string.
+    Longitud <= 80."""
+    bad = set("'\"<>;&\\")
+    s = "".join(ch for ch in str(s or "") if ch.isprintable() and ch not in bad)
+    return re.sub(r"\s+", " ", s).strip()[:80]
+
 def _hash(tok: str) -> str:
     import hashlib
     return hashlib.sha256(tok.encode()).hexdigest()
@@ -1854,9 +1863,10 @@ async def nomad_delete(path: str) -> dict:
     return r.json()
 
 async def _nomad_job_exists(job_id: str) -> bool:
-    """GET /v1/jobs/{id}: True si el job sigue en Nomad (404 = purgado)."""
+    """GET /v1/job/{id} (SINGULAR — /v1/jobs/{id} es 404 y hacia aca un
+    'borrado' falso, F-014): True si el job sigue en Nomad."""
     try:
-        await nomad_get(f"/jobs/{job_id}")
+        await nomad_get(f"/job/{job_id}")
         return True
     except HTTPException as e:
         if "404" in str(e.detail):
@@ -1864,9 +1874,11 @@ async def _nomad_job_exists(job_id: str) -> bool:
         raise
 
 async def _nomad_ensure_gone(job_id: str) -> None:
-    """Purga el job de Nomad y verifica que desapareció; 502 si no."""
+    """Purga el job de Nomad y verifica que desapareció; 502 si no.
+    Usa /v1/job/{id} SINGULAR (el plural /v1/jobs/{id} da 404 siempre y
+    hacia creer purgado un job que seguía vivo — F-014)."""
     try:
-        await nomad_delete(f"/jobs/{job_id}?purge=true")
+        await nomad_delete(f"/job/{job_id}?purge=true")
     except HTTPException as e:
         if "404" not in str(e.detail):
             raise  # 404 = ya no existe, OK
@@ -3984,6 +3996,35 @@ async def reconcile_deleted_vms() -> dict:
                 done.append(f"swept-deleting:{vmid}")
         except HTTPException:
             done.append(f"swept-deleting:{vmid} (FALLO)")
+    # FIX caos 04/12: filas 'failed' huérfanas. Casos:
+    #  a) su entidad ya NO existe en el backend (rollback la destruyó) -> cerrar a deleted;
+    #  b) el vmid fue RECICLADO por una fila viva posterior de la MISMA fila failed
+    #     hacia adelante (failed(rowid) < viva(rowid)): la entidad del backend
+    #     pertenece a la VM nueva, no a la failed -> cerrar la failed sin tocar PVE.
+    with db() as c:
+        failed_rows = c.execute(
+            "SELECT rowid AS rid, ref_id FROM resources WHERE kind='vm' AND status='failed'").fetchall()
+    for fr in failed_rows:
+        try:
+            with db() as c:
+                newer_live = c.execute(
+                    "SELECT 1 FROM resources WHERE kind='vm' AND ref_id=? AND rowid>?"
+                    " AND status NOT IN ('deleted','failed') LIMIT 1",
+                    (fr["ref_id"], fr["rid"])).fetchone()
+            if newer_live:
+                with db() as c:
+                    if lifecycle.transition_any_client(
+                            c, kind="vm", ref_id=fr["ref_id"],
+                            event="force_delete", expected="failed", rowid=fr["rid"]):
+                        done.append(f"closed-failed-shadowed:{fr['ref_id']}")
+            elif not await _pve_vm_exists(int(fr["ref_id"])):
+                with db() as c:
+                    if lifecycle.transition_any_client(
+                            c, kind="vm", ref_id=fr["ref_id"],
+                            event="force_delete", expected="failed", rowid=fr["rid"]):
+                        done.append(f"closed-failed:{fr['ref_id']}")
+        except (HTTPException, ValueError):
+            done.append(f"closed-failed:{fr['ref_id']} (FALLO)")
     if not flagged:
         return {"borradas": done}
     existing = await _pve_existing_in_range()
@@ -5213,7 +5254,10 @@ async def client_vm_stop(vmid: int, client: dict = Depends(current_client)):
 @app.delete("/vm/{vmid}")
 async def delete_vm(vmid: int, client: dict = Depends(current_client)):
     with db() as c:
-        r = c.execute("SELECT * FROM resources WHERE client_id=? AND kind='vm' AND ref_id=? AND status NOT IN ('deleted','failed') LIMIT 1",
+        # FIX red team 04/12: aceptar filas 'failed' (la entidad ya fue destruida
+        # por el rollback; ensure_gone es idempotente con ausencia). Orden: la fila
+        # VIVA del vmid manda sobre una 'failed' vieja del mismo vmid reciclado.
+        r = c.execute("SELECT * FROM resources WHERE client_id=? AND kind='vm' AND ref_id=? AND status IN ('provisioning','running','stopped','paused','deleting','failed') ORDER BY (status='failed') ASC, rowid DESC LIMIT 1",
                       (client["id"], str(vmid))).fetchone()
     if not r:
         raise HTTPException(404, "VM no pertenece a este cliente")
@@ -5296,7 +5340,7 @@ job "{n}" {{
       config {{
         image = "{body.image}"
         ports = ["http"]
-        labels = {{ client = "{client_id}" }}
+        labels = [{{ client = "{client_id}" }}]
       }}
 
       resources {{
@@ -5369,7 +5413,7 @@ async def create_service(body: ServiceCreate, client: dict = Depends(current_cli
                         "Config": {
                             "image": body.image,
                             "ports": ["http"],
-                            "labels": {"client": client["id"]}
+                            "labels": [{"client": client["id"]}]
                         },
                         "Resources": {"CPU": body.cpu * 100, "Memory": body.ram_mb}
                     }]
@@ -5450,12 +5494,42 @@ async def _nomad_job_status(job_id: str) -> int | None:
         if "404" in str(e.detail):
             return None
         raise
-    return data.get("Status")
+    st = data.get("Status") if isinstance(data, dict) else None
+    if isinstance(st, str):
+        # F-018 (08/12): Nomad 2.x devuelve Status STRING; el codigo lo
+        # comparaba con ints y nunca matcheaba. Normalizar a codigos
+        # historicos (1=pending, 2=running, 3=dead).
+        return {"pending": 1, "running": 2, "dead": 3, "queued": 1, "failed": 3}.get(st.lower(), 0)
+    return st
+
+def _nomad_spec_of(data) -> dict:
+    """Extrae la spec del job: GET /v1/job/<id> viene PLANA en Nomad 2.x
+    (sin wrapper 'Job'); algunos despliegues la envuelven, cubrir ambos."""
+    if isinstance(data, dict) and isinstance(data.get("Job"), dict):
+        return data["Job"]
+    return data if isinstance(data, dict) else {}
+
+
+async def _nomad_set_stop(job_id: str, stop: bool):
+    """Detener/arrancar via PUT /v1/job/<id> con la flag Stop.
+
+    F-018 (08/12): en Nomad 2.x POST /v1/job/<id>/stop exige el Job spec
+    completo en el body ('Job must be specified' con body vacio); el camino
+    estable es GET de la spec + PUT con Stop=true/false (verificado en vivo:
+    dead <-> running)."""
+    j = dict(_nomad_spec_of(await nomad_get(f"/job/{job_id}")))
+    j.pop("Status", None)
+    j["Stop"] = stop
+    async with httpx.AsyncClient(verify=False, timeout=60) as c:
+        r = await c.put(f"{NOMAD_HOST}/v1/job/{job_id}", headers=nomad_headers(), json={"Job": j})
+    if r.status_code >= 400:
+        raise HTTPException(502, f"Nomad error {r.status_code}: {r.text[:200]}")
+
 
 async def _nomad_set_count(job_id: str, count: int) -> dict:
     """PUT /v1/job/<id> con la spec actual y count actualizado en el grupo."""
     spec = await nomad_get(f"/job/{job_id}")
-    j = spec.get("Job")
+    j = _nomad_spec_of(spec)
     if not j:
         raise HTTPException(502, "Nomad no devolvió la spec del job")
     groups = j.get("TaskGroups") or []
@@ -5527,7 +5601,7 @@ async def service_job_stop(job_id: str, client: dict = Depends(current_client)):
             with db() as c:
                 lifecycle.container_set(c, client_id=client["id"], ref_id=job_id, status="stopped")
         return {"job_id": job_id, "status": "stopped"}
-    await nomad_post(f"/job/{job_id}/stop", {})  # sin purge: conserva el job
+    await _nomad_set_stop(job_id, True)  # sin purge: conserva el job
     for _ in range(12):
         await asyncio.sleep(2)
         s = await _nomad_job_status(job_id)
@@ -5558,7 +5632,7 @@ async def service_job_start(job_id: str, client: dict = Depends(current_client))
                 lifecycle.container_set(c, client_id=client["id"], ref_id=job_id, status="running")
         return {"job_id": job_id, "status": "running"}
     try:
-        await nomad_post(f"/job/{job_id}/start", {})
+        await _nomad_set_stop(job_id, False)
     except HTTPException as e:
         if "404" in str(e.detail):
             raise HTTPException(400, "el job ya no existe en Nomad: recreá el servicio desde la UI")
@@ -5603,7 +5677,7 @@ async def service_job_scale(job_id: str, body: ServiceScale, client: dict = Depe
     if cur is None:
         raise HTTPException(400, "el job ya no existe en Nomad: recreá el servicio desde la UI")
     spec = await nomad_get(f"/job/{job_id}")
-    cur_count = ((spec.get("Job") or {}).get("TaskGroups") or [{}])[0].get("Count", 1)
+    cur_count = (_nomad_spec_of(spec).get("TaskGroups") or [{}])[0].get("Count", 1)
     if cur_count == body.replicas:
         return {"job_id": job_id, "replicas": body.replicas, "status": row["status"]}
     # escalando hacia arriba: chequear la quota del cliente
@@ -5806,7 +5880,7 @@ def list_my_tokens(client: dict = Depends(current_client)):
 @app.post("/me/tokens")
 def create_my_token(body: TokenCreate, client: dict = Depends(current_client)):
     token = secrets.token_urlsafe(32)
-    label = (body.label or "").strip()[:80] or f"token {time.strftime('%Y-%m-%d')}"
+    label = _clean_token_label(body.label) or f"token {time.strftime('%Y-%m-%d')}"
     with db() as c:
         c.execute("INSERT INTO user_tokens (username, token_hash, label) VALUES (?,?,?)",
                   (client["id"], _hash(token), label))
@@ -5820,7 +5894,7 @@ def rename_my_token(token_id: str, body: TokenLabelUpdate, client: dict = Depend
         if not r:
             raise HTTPException(404, "token no existe")
         c.execute("UPDATE user_tokens SET label=? WHERE username=? AND token_hash=?",
-                  ((body.label or "").strip()[:80], client["id"], token_id))
+                  ((_clean_token_label(body.label) or "sin etiqueta"), client["id"], token_id))
     return {"ok": True}
 
 @app.delete("/me/tokens/{token_id}")
@@ -6683,8 +6757,11 @@ def admin_get_ticket(tid: int):
         raise HTTPException(404, "ticket no encontrado")
     return t
 
+@app.put("/admin/tickets/{tid}", dependencies=[Depends(admin_auth)])
 @app.patch("/admin/tickets/{tid}", dependencies=[Depends(admin_auth)])
 def admin_update_ticket(tid: int, body: TicketUpdate):
+    # F-013 (08/12): PUT registrado como alias de PATCH — clientes/scripts
+    # que usan PUT recibían 405. Mismo handler, mismo body.
     if body.status is not None and body.status not in TICKET_STATUSES:
         raise HTTPException(400, f"status inválido (esperado: {', '.join(TICKET_STATUSES)})")
     with db() as c:

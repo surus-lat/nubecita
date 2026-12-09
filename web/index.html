@@ -13,8 +13,8 @@
 :root{
   --bg:#f6efe4; --panel:#fbf6ec; --panel2:#efe6d6; --panel3:#e7dcc8;
   --line:#d9cdb8; --line2:#e6dcc9;
-  --txt:#241a3a; --mut:#6b5f7e; --acc:#a62868; --acc-dim:#f3dbe7;
-  --warm:#e2a73a; --ok:#1d7a73; --warn:#b07d1e; --bad:#c2452e;
+  --txt:#241a3a; --mut:#675b79; --acc:#a62868; --acc-dim:#f3dbe7;
+  --warm:#7f5d20; --ok:#1a6b65; --warn:#7e5a16; --bad:#ad3e29;
   --disp:"Archivo",system-ui,sans-serif;
   --body:"IBM Plex Sans",system-ui,sans-serif;
   --mono:"IBM Plex Mono",ui-monospace,Menlo,monospace;
@@ -30,7 +30,7 @@ code{background:var(--panel2);padding:1px 5px;border-radius:4px}
 
 /* ── header ── */
 header{position:sticky;top:0;z-index:20;display:flex;align-items:center;gap:14px;
-  padding:10px 20px;background:rgba(0,21,25,.92);backdrop-filter:blur(6px);
+  padding:10px 20px;background:rgba(251,246,236,.94);backdrop-filter:blur(6px);
   border-bottom:1px solid var(--line)}
 .logo{display:flex;align-items:center;gap:9px;text-decoration:none;color:var(--txt)}
 .logo svg{display:block}
@@ -63,14 +63,14 @@ input[type=number]{-moz-appearance:textfield}
 .fld{margin-bottom:2px}
 .fld .ferr{color:var(--bad);font-size:12px;min-height:15px;margin-top:3px}
 
-button{background:var(--acc);border:0;color:#00282F;padding:8px 14px;border-radius:8px;
+button{background:var(--acc);border:0;color:#fff;padding:8px 14px;border-radius:8px;
   font:600 13px var(--body);cursor:pointer;transition:filter .15s,background .15s,border-color .15s,opacity .15s}
 button:hover:not(:disabled){filter:brightness(1.1)}
 button:disabled{opacity:.5;cursor:wait}
 button.ghost{background:transparent;border:1px solid var(--line);color:var(--mut);font-weight:500}
 button.ghost:hover:not(:disabled){color:var(--txt);border-color:var(--mut)}
 button.danger{background:transparent;border:1px solid #5a2a2a;color:var(--bad);font-weight:500}
-button.danger:hover:not(:disabled){background:#2a1515}
+button.danger:hover:not(:disabled){background:#f3ddd5}
 button.sm{padding:4px 10px;font-size:12px}
 .row{display:flex;gap:10px;flex-wrap:wrap}.row>*{flex:1;min-width:0}
 .btnwrap{display:inline-flex;align-items:center;gap:7px}
@@ -85,23 +85,23 @@ td{padding:9px 8px;border-bottom:1px solid var(--line2);vertical-align:middle}
 tr:last-child td{border-bottom:0}
 tbody tr{transition:background .12s}
 tbody tr:hover{background:rgba(0,162,176,.08)}
-tr.rowdead td{opacity:.45}
+tr.rowdead td{color:var(--mut)}
 tr.rowdead td:first-child b{font-weight:400;text-decoration:line-through}
 
 .pill{display:inline-block;padding:2px 9px;border-radius:99px;font-size:11px;font-weight:600;white-space:nowrap}
 .pill::before{content:"";display:inline-block;width:6px;height:6px;border-radius:50%;margin-right:6px;background:currentColor;vertical-align:1px}
-.pill.running{background:#12301f;color:var(--ok)}
-.pill.stopped{background:#3a2c14;color:var(--warn)}
-.pill.deleted,.pill.absent{background:#33181c;color:var(--bad)}
-.pill.paused{background:#3a2c14;color:var(--warn);animation:blink 1.2s ease-in-out infinite}
-.pill.pending,.pill.other,.pill.unknown{background:#232c40;color:var(--mut)}
-.pill.drift{background:#42320f;color:var(--warn);margin-left:6px}
-.pill.provisioning{background:#12301f;color:var(--acc);animation:blink 1.2s ease-in-out infinite}
-.pill.deleting{background:#42320f;color:var(--warn);animation:blink 1.2s ease-in-out infinite}
-.pill.t_open,.pill.t_in_progress{background:#232c40;color:var(--mut)}
-.pill.t_resolved{background:#12301f;color:var(--ok)}
-.pill.t_closed{background:#33181c;color:var(--bad)}
-@keyframes blink{50%{opacity:.45}}
+.pill.running{background:#d9ebe6;color:var(--ok)}
+.pill.stopped{background:#f4e6c6;color:var(--warn)}
+.pill.deleted,.pill.absent{background:#f3ddd5;color:var(--bad)}
+.pill.paused{background:#f4e6c6;color:var(--warn);animation:blink 1.2s ease-in-out infinite}
+.pill.pending,.pill.other,.pill.unknown{background:var(--panel3);color:var(--mut)}
+.pill.drift{background:#f4e6c6;color:var(--warn);margin-left:6px}
+.pill.provisioning{background:var(--acc-dim);color:var(--acc);animation:blink 1.2s ease-in-out infinite}
+.pill.deleting{background:#f4e6c6;color:var(--warn);animation:blink 1.2s ease-in-out infinite}
+.pill.t_open,.pill.t_in_progress{background:var(--panel3);color:var(--mut)}
+.pill.t_resolved{background:#d9ebe6;color:var(--ok)}
+.pill.t_closed{background:#f3ddd5;color:var(--bad)}
+@keyframes blink{50%{background-color:transparent}}
 
 .bar{height:8px;background:var(--panel2);border-radius:4px;overflow:hidden;margin:5px 0 2px}
 .bar>i{display:block;height:100%;background:var(--acc);border-radius:4px;transition:width .4s}
@@ -117,7 +117,7 @@ tr.rowdead td:first-child b{font-weight:400;text-decoration:line-through}
 .stat .v small{font:500 13px var(--body);color:var(--mut)}
 .stat .pct{font-size:11px;color:var(--mut)}
 .statrow{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px}
-.lowbal{margin-top:10px;padding:10px 14px;border-radius:12px;font-size:13px;background:#3d3312;
+.lowbal{margin-top:10px;padding:10px 14px;border-radius:12px;font-size:13px;background:#f4e6c6;
   border:1px solid var(--warn);color:var(--warn)}
 
 .msg{font-size:13px;margin-top:10px;min-height:0}
@@ -162,7 +162,7 @@ footer.colab{padding:26px 20px 30px;text-align:center}
 .colab .cw,.colab .sw{font:600 13px var(--disp);letter-spacing:.14em;color:var(--mut);text-transform:uppercase}
 .colab .sw{font-family:'Orbit',var(--disp)}
 .colab svg.mklogo{height:26px;width:auto;display:block}
-.buildline{display:block;margin-top:10px;font:400 11px/1.4 var(--disp);letter-spacing:.02em;color:var(--mut);opacity:.75}
+.buildline{display:block;margin-top:10px;font:400 11px/1.4 var(--disp);letter-spacing:.02em;color:var(--mut);}
 
 /* ── modal ── */
 .modal{position:fixed;inset:0;background:rgba(0,12,14,.72);z-index:50;display:none;animation:fadein .15s ease-out}
@@ -206,8 +206,8 @@ pre.codebox{background:var(--panel2);padding:10px 12px;border-radius:8px;overflo
 .incband{display:flex;align-items:center;gap:7px;flex-wrap:wrap;padding:10px 14px;border-radius:10px;
   border:1px solid var(--line);border-left:4px solid var(--acc);background:var(--panel);
   font-size:13px;margin-bottom:14px}
-.incband.ok{border-left-color:var(--ok);background:#0d2417}
-.incband.warn{border-left-color:var(--warn);background:#231b0b}
+.incband.ok{border-left-color:var(--ok);background:#d9ebe6}
+.incband.warn{border-left-color:var(--warn);background:#f4e6c6}
 .incband .sep{color:var(--mut)}
 .incband .driftwarn{color:var(--warn);font-weight:600}
 .incband .provwarn{color:var(--warn)}
@@ -255,16 +255,83 @@ pre.codebox{background:var(--panel2);padding:10px 12px;border-radius:8px;overflo
   .tagline{display:none}
   main{padding:12px}
 }
+/* ── layout: sidebar colapsable ─────────────────────────────
+   feat/layout-consola: reemplaza las tabs superiores por un sidebar
+   fijo con rail colapsable (persistido en localStorage) y modo
+   off-canvas <900px. Solo estructura: reutiliza las variables de
+   paleta vigentes (no redefine :root). */
+body{--nav-w:236px}
+body.rail{--nav-w:62px}
+body:not(.has-nav) header{display:none}
+#sidebar{position:fixed;left:0;top:0;bottom:0;width:var(--nav-w);z-index:30;
+  display:none;flex-direction:column;background:var(--panel);
+  border-right:1px solid var(--line);transition:width .18s ease}
+body.has-nav #sidebar{display:flex}
+.navbrand{display:flex;align-items:center;gap:10px;padding:13px 16px;
+  border-bottom:1px solid var(--line2);min-height:50px}
+.navbrand svg{display:block;flex:0 0 auto}
+.navbrand .nm{font:700 17px/1 var(--disp);letter-spacing:-.02em;color:var(--txt)}
+.navbrand .nm b{color:var(--acc);font-weight:700}
+.navbrand .nt{font-size:11px;color:var(--mut);margin-top:3px}
+body.rail .navbrand{justify-content:center;padding:13px 0}
+body.rail .navbrandtx{display:none}
+#navList{flex:1;overflow-y:auto;padding:8px;display:flex;flex-direction:column;gap:2px}
+.navitem{display:flex;align-items:center;gap:10px;width:100%;background:none;border:0;
+  color:var(--mut);font:500 13px var(--body);padding:9px 10px;border-radius:8px;
+  cursor:pointer;text-align:left;transition:background .15s,color .15s}
+.navitem:hover{color:var(--txt);background:var(--panel2)}
+.navitem.on{color:var(--txt);background:var(--panel3);box-shadow:inset 3px 0 0 var(--acc);font-weight:600}
+.navitem .nico{display:flex;flex:0 0 20px;width:20px;height:20px}
+.navitem .nico svg{width:20px;height:20px}
+body.rail .navitem{justify-content:center;padding:10px 0}
+body.rail .navlbl{display:none}
+.navfoot{padding:8px;border-top:1px solid var(--line2)}
+#railBtn{display:flex;align-items:center;gap:10px;width:100%;background:none;border:0;
+  color:var(--mut);font:500 12px var(--body);padding:8px 10px;border-radius:8px;
+  cursor:pointer;text-align:left}
+#railBtn:hover{color:var(--txt);background:var(--panel2)}
+#railBtn .nico{display:flex;flex:0 0 20px;width:20px;height:20px}
+#railBtn .nico svg{width:20px;height:20px}
+body.rail #railBtn{justify-content:center;padding:8px 0}
+#burger{display:none}
+#sideOv{position:fixed;inset:0;background:rgba(0,12,14,.45);z-index:25;display:none}
+body.has-nav header{margin-left:var(--nav-w);transition:margin-left .18s ease}
+body.has-nav #contentWrap{margin-left:var(--nav-w);transition:margin-left .18s ease}
+@media (max-width:900px){
+  #sidebar{width:240px;transform:translateX(-104%);transition:transform .22s ease}
+  body.nav-open #sidebar{transform:none;box-shadow:var(--shadow)}
+  body.nav-open #sideOv{display:block}
+  body.has-nav header,body.has-nav #contentWrap{margin-left:0}
+  body.rail .navitem{justify-content:flex-start;padding:9px 10px}
+  body.rail .navlbl{display:inline}
+  body.rail .navbrandtx{display:block}
+  body.rail .navbrand{justify-content:flex-start;padding:13px 16px}
+  #burger{display:inline-flex;align-items:center}
+  #railBtn{display:none}
+}
 </style>
 </head>
 <body>
-<header>
-  <a class="logo" href="#" onclick="return false">
+<aside id="sidebar" aria-label="Navegación principal">
+  <div class="navbrand">
     <svg width="26" height="26" viewBox="0 0 100 100" aria-hidden="true"><polygon points="0,30 33.3,6 66.7,30 100,6 100,24 66.7,48 33.3,24 0,48" fill="#d63f86"/><polygon points="0,56 33.3,32 66.7,56 100,32 100,50 66.7,74 33.3,50 0,74" fill="#2aa39a"/><polygon points="0,82 33.3,58 66.7,82 100,58 100,76 66.7,100 33.3,76 0,100" fill="#e2a73a"/></svg>
-    <span class="name">nube<b>cita</b></span>
-  </a>
-  <span class="tagline">nube self-service</span>
-  <nav class="tabs" id="tabs" style="display:none"></nav>
+    <div class="navbrandtx">
+      <div class="nm">nube<b>cita</b></div>
+      <div class="nt">nube self-service</div>
+    </div>
+  </div>
+  <nav id="navList" aria-label="Secciones"></nav>
+  <div class="navfoot">
+    <button id="railBtn" onclick="toggleRail()" title="Colapsar menú" aria-label="Colapsar menú">
+      <span class="nico" id="railIco" aria-hidden="true"></span><span class="navlbl" id="railLbl">Colapsar</span>
+    </button>
+  </div>
+</aside>
+<div id="sideOv" onclick="closeMobileNav()"></div>
+<header>
+  <button class="ghost sm" id="burger" aria-label="Abrir menú" aria-expanded="false" title="Menú" onclick="toggleMobileNav()">
+    <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M3 5h14M3 10h14M3 15h14"/></svg>
+  </button>
   <span class="who" id="who"></span>
   <span class="syncdot" id="syncdot" title="Actualización automática cada 30 s"></span>
   <button class="ghost sm" id="logoutBtn" style="display:none">Salir</button>
@@ -292,6 +359,7 @@ pre.codebox{background:var(--panel2);padding:10px 12px;border-radius:8px;overflo
   </div>
 </main>
 
+<div id="contentWrap">
 <main id="app" style="display:none"></main>
 
 <footer class="colab" title="Colaboración UNRN × SURUS">
@@ -304,6 +372,7 @@ pre.codebox{background:var(--panel2);padding:10px 12px;border-radius:8px;overflo
   </div>
   <div class="buildline" id="commitid" title="commit desplegado"></div>
 </footer>
+</div>
 
 <div id="toasts"></div>
 
@@ -347,6 +416,10 @@ let adminTab="overview";
 let clientFilter="active";
 const $=s=>document.querySelector(s);
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+// F-021 (08/12): escape para valores DENTRO de strings JS de atributos
+// onclick (JSON.stringify escapa comillas/backslashes; esc() protege el
+// atributo HTML). Usar SIEMPRE en vez de esc() para args de usuario.
+const jsq=s=>esc(JSON.stringify(String(s??"")));
 const fdate=s=>s?String(s).slice(0,10):"—";
 const fmtCr=x=>(Math.round((+x||0)*100)/100).toLocaleString("es-AR",{maximumFractionDigits:2});
 function vmIp(ref,subnet){const v=parseInt(ref);return isNaN(v)||!subnet?"—":`10.20.${subnet}.${v-6100+2}`;}
@@ -495,9 +568,93 @@ document.addEventListener("keydown",e=>{
     else if($("#clDrawer").classList.contains("open"))closeClDrawer();
     else if($("#confirmModal").classList.contains("show"))closeConfirm(false);
     else if($("#sshModal").classList.contains("show"))closeSsh();
+    else if(document.body.classList.contains("nav-open"))closeMobileNav();
   }
   if(e.key==="Enter"&&$("#login").style.display!=="none"){doLogin($("#loginBtn"));}
 });
+
+/* ══════════ NAV LATERAL (sidebar colapsable) ══════════
+   Reemplaza las tabs superiores: marca + secciones + toggle de rail.
+   - Rail colapsado se persiste en localStorage ("nb.rail") vía body.rail.
+   - <900px: off-canvas con hamburguesa (body.nav-open) + overlay #sideOv.
+   - Deep-links: #/<clave> (writeHash/navFromHash; hashchange sincroniza).
+   - Un solo modelo para cliente (CLIENT_NAV) y admin (ADMIN_NAV); el panel
+     de admin sigue renderizándose en #app con app-admin.js sin cambios. */
+const _sw='viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"';
+const ICO={
+  dash:`<svg ${_sw}><rect x="3" y="3" width="6" height="6" rx="1.5"/><rect x="11" y="3" width="6" height="6" rx="1.5"/><rect x="3" y="11" width="6" height="6" rx="1.5"/><rect x="11" y="11" width="6" height="6" rx="1.5"/></svg>`,
+  vm:`<svg ${_sw}><rect x="3" y="4" width="14" height="5" rx="1.5"/><rect x="3" y="11" width="14" height="5" rx="1.5"/><path d="M6 6.5h.01M6 13.5h.01"/></svg>`,
+  coin:`<svg ${_sw}><path d="M4 15.5V9M8 15.5V4.5M12 15.5v-5M16 15.5V7.5"/></svg>`,
+  api:`<svg ${_sw}><path d="M7.5 5.5L3.5 10l4 4.5M12.5 5.5l4 4.5-4 4.5"/></svg>`,
+  user:`<svg ${_sw}><circle cx="10" cy="7" r="3.2"/><path d="M4 16.5c1.4-2.9 3.7-4.3 6-4.3s4.6 1.4 6 4.3"/></svg>`,
+  help:`<svg ${_sw}><path d="M4 4.5h12v8.5H9.5L6 16v-3H4z"/></svg>`,
+  node:`<svg ${_sw}><circle cx="10" cy="4.5" r="1.8"/><circle cx="4.5" cy="15" r="1.8"/><circle cx="15.5" cy="15" r="1.8"/><path d="M10 6.3v3.4M9.2 10.4L5.6 13.4M10.8 10.4l3.6 3"/></svg>`,
+  users:`<svg ${_sw}><circle cx="7.5" cy="7" r="2.6"/><path d="M3 15.5c1-2.3 2.7-3.4 4.5-3.4s3.5 1.1 4.5 3.4"/><circle cx="14.5" cy="8" r="2"/><path d="M13 12.6c.6-.2 1.1-.3 1.5-.3 1.3 0 2.6.9 3.3 2.6"/></svg>`
+};
+const CLIENT_NAV=[
+  {k:"res",lbl:"Resumen",icon:"dash",hint:"Cuota, uso y saldo"},
+  {k:"vms",lbl:"VMs y servicios",icon:"vm",hint:"Creá y operá tus máquinas"},
+  {k:"llm",lbl:"Endpoints LLM",icon:"node",hint:"Despliegue rápido de modelos"},
+  {k:"credits",lbl:"Costos y créditos",icon:"coin",hint:"Consumo de los últimos 30 días"},
+  {k:"api",lbl:"API y tokens",icon:"api",hint:"Integración y credenciales"},
+  {k:"cfg",lbl:"Cuenta",icon:"user",hint:"SSH y claves"},
+  {k:"bugs",lbl:"Soporte",icon:"help",hint:"Tickets y reportes"}
+];
+const ADMIN_NAV=[
+  {k:"overview",lbl:"Resumen",icon:"dash",hint:"Estado global del cluster"},
+  {k:"resources",lbl:"Recursos",icon:"vm",hint:"Ledger y estado real"},
+  {k:"users",lbl:"Usuarios / Clientes",icon:"users",hint:"Clientes, cuotas y créditos"},
+  {k:"nodes",lbl:"Nodos",icon:"node",hint:"Backends del cluster"},
+  {k:"tickets",lbl:"Tickets",icon:"help",hint:"Reportes de usuarios"}
+];
+function navItems(){return session&&session.role==="admin"?ADMIN_NAV:CLIENT_NAV;}
+function curNavKey(){return session&&session.role==="admin"?adminTab:clientTab;}
+function renderNav(){
+  const list=$("#navList");if(!list)return;
+  const cur=curNavKey();
+  list.innerHTML=navItems().map(n=>
+    `<button class="navitem${n.k===cur?" on":""}" data-k="${esc(n.k)}" title="${esc(n.lbl)}${n.hint?" — "+esc(n.hint):""}" aria-current="${n.k===cur?"page":"false"}" onclick="setNav('${esc(n.k)}')"><span class="nico">${ICO[n.icon]||""}</span><span class="navlbl">${esc(n.lbl)}</span></button>`).join("");
+  updateRailBtn();
+}
+function setNav(k){
+  if(!session)return;
+  if(session.role==="admin")setTab(k);else setClientTab(k);
+  closeMobileNav();
+}
+function navFromHash(){const m=String(location.hash||"").match(/^#\/([A-Za-z0-9_-]+)/);return m?m[1]:null;}
+function writeHash(k){try{history.replaceState(null,"","#/"+k);}catch(e){}}
+window.addEventListener("hashchange",()=>{
+  if(!session)return;
+  const k=navFromHash();if(!k)return;
+  if(!navItems().some(n=>n.k===k))return;
+  if(session.role==="admin"){if(k!==adminTab)setTab(k);}
+  else if(k!==clientTab)setClientTab(k);
+});
+function toggleRail(){
+  const on=document.body.classList.toggle("rail");
+  try{localStorage.setItem("nb.rail",on?"1":"0");}catch(e){}
+  updateRailBtn();
+}
+function updateRailBtn(){
+  const b=$("#railBtn");if(!b)return;
+  const rail=document.body.classList.contains("rail");
+  const ico=$("#railIco");
+  if(ico)ico.innerHTML=rail
+    ?`<svg ${_sw} stroke-width="1.8"><path d="M8 5l5 5-5 5"/></svg>`
+    :`<svg ${_sw} stroke-width="1.8"><path d="M12 5l-5 5 5 5"/></svg>`;
+  b.title=rail?"Expandir menú":"Colapsar menú";
+  b.setAttribute("aria-label",b.title);
+  const l=$("#railLbl");if(l)l.textContent=rail?"Expandir":"Colapsar";
+}
+function toggleMobileNav(){
+  const open=document.body.classList.toggle("nav-open");
+  const b=$("#burger");if(b)b.setAttribute("aria-expanded",open?"true":"false");
+}
+function closeMobileNav(){
+  document.body.classList.remove("nav-open");
+  const b=$("#burger");if(b)b.setAttribute("aria-expanded","false");
+}
+(function initRail(){try{if(localStorage.getItem("nb.rail")==="1")document.body.classList.add("rail");}catch(e){}})();
 
 /* ══════════ LOGIN ══════════ */
 function togglePass(){const p=$("#pass");p.type=p.type==="password"?"text":"password";}
@@ -525,21 +682,29 @@ async function doLogin(btn){
 $("#logoutBtn").onclick=()=>{
   session=null;sessionStorage.removeItem("nubecita");
   if(evWs){evWsAlive=false;try{evWs.close()}catch(e){}evWs=null;}setSyncDot();
-  $("#app").style.display="none";$("#app").innerHTML="";$("#tabs").style.display="none";
+  $("#app").style.display="none";$("#app").innerHTML="";
+  document.body.classList.remove("has-nav","nav-open");
+  const bg=$("#burger");if(bg)bg.setAttribute("aria-expanded","false");
   $("#login").style.display="";$("#who").textContent="";$("#logoutBtn").style.display="none";
   $("#user").value="";$("#pass").value="";
   toast("Sesión cerrada","info",2500);
 };
 
-function enterApp(){
+async function enterApp(){
   $("#login").style.display="none";$("#app").style.display="";
   $("#logoutBtn").style.display="";
   $("#who").textContent=session.role==="admin"?"admin · "+brand.domain:session.clientId+" · "+brand.domain;
-  if(session.role==="admin"){$("#tabs").style.display="";renderTabs();}
+  document.body.classList.add("has-nav");
   enterApp.timer&&clearInterval(enterApp.timer);
   enterApp.timer=setInterval(autoRefresh,30000);
   connectEvents();
-  render();
+  // deep-link inicial: #/<clave> solo si corresponde al rol
+  const k=navFromHash();
+  const nav=session.role==="admin"?ADMIN_NAV:CLIENT_NAV;
+  if(k&&nav.some(n=>n.k===k)){if(session.role==="admin")adminTab=k;else clientTab=k;}
+  renderNav(); // tras aplicar el deep-link para marcar la sección activa
+  if(session.role==="admin"){await render();}
+  else{await render();setClientTab(clientTab);} // render() ya atrapa errores de datos
 }
 
 /* ── WS /ws/events: estado de recursos en tiempo real ──
@@ -599,12 +764,9 @@ function loadAdminBundle(){
   });
   return adminBundleP;
 }
-function renderTabs(){
-  const tabs=[["overview","Resumen"],["resources","Recursos"],["users","Usuarios / Clientes"],["nodes","Nodos"],["tickets","Tickets"]];
-  $("#tabs").innerHTML=tabs.map(([k,l])=>
-    `<button data-tab="${k}" class="${k===adminTab?"on":""}" onclick="setTab('${k}')">${l}</button>`).join("");
-}
-function setTab(t){adminTab=t;renderTabs();render();}
+// renderTabs reemplazado por el sidebar (renderNav/setNav en el módulo NAV);
+// setTab queda como conmutador de secciones del panel admin (app-admin.js).
+function setTab(t){adminTab=t;renderNav();render();writeHash(t);}
 function autoRefresh(){
   if(!session)return;
   if(session.role==="admin"){if(adminBundleP)adminRender();}else clientData();
@@ -622,59 +784,59 @@ async function render(){
 
 async function renderClient(){
   const a=$("#app");
-  if(!a.querySelector("#clientRoot")) {a.innerHTML=clientHtml();renderClTabs();}
+  if(!a.querySelector("#clientRoot")) {a.innerHTML=clientHtml();renderNav();}
   await clientData();
 }
 
-/* ══════════ CLIENTE ══════════ */
+/* ══════════ CLIENTE ══════════
+   La navegación vive en el sidebar (#navList, módulo NAV); clientTab elige
+   el pane visible y dispara el render lazy de cada sección. */
 let clientTab="res";
-function renderClTabs(){
-  const nav=$("#clTabs"); if(!nav)return;
-  const tabs=[["res","Recursos"],["llm","Endpoints LLM"],["cfg","Configuración"],["api","API"],["bugs","Soporte"]];
-  nav.innerHTML=tabs.map(([k,l])=>
-    `<button data-ctab="${k}" class="${k===clientTab?"on":""}" onclick="setClientTab('${k}')">${l}</button>`).join("");
-}
+const CLIENT_PANES=[["res","#clResPane"],["vms","#clVmsPane"],["llm","#clLlmPane"],["credits","#clCreditsPane"],
+                    ["cfg","#clCfgPane"],["api","#clApiPane"],["bugs","#clBugsPane"]];
 function setClientTab(t){
   clientTab=t;
-  const rp=$("#clResPane"),lp=$("#clLlmPane"),cp=$("#clCfgPane"),bp=$("#clBugsPane"),ap=$("#clApiPane");
-  if(rp)rp.style.display=t==="res"?"":"none";
-  if(lp){lp.style.display=t==="llm"?"":"none"; if(t==="llm")renderLlmPane();}
-  if(cp){cp.style.display=t==="cfg"?"":"none"; if(t==="cfg")renderCfg();}
-  if(bp){bp.style.display=t==="bugs"?"":"none"; if(t==="bugs")renderBugs();}
-  if(ap){ap.style.display=t==="api"?"":"none"; if(t==="api")renderApi();}
-  renderClTabs();
+  for(const [k,sel] of CLIENT_PANES){const el=$(sel);if(el)el.style.display=k===t?"":"none";}
+  if(t==="llm")renderLlmPane();
+  if(t==="credits")renderCredits();
+  if(t==="cfg")renderCfg();
+  if(t==="api")renderApi();
+  if(t==="bugs")renderBugs();
+  renderNav();writeHash(t);
 }
 function clientHtml(){return `
   <div id="clientRoot">
-    <nav class="tabs" id="clTabs" style="margin-left:0;margin-bottom:2px"></nav>
     <div id="clResPane">
-    <div class="statrow" id="quotaStats"></div>
-    <div id="lowBal"></div>
-    <div class="grid mt">
-      <div class="card">
-        <div style="display:flex;align-items:center;gap:10px">
-          <h2 style="margin:0;flex:1">Mis VMs</h2>
-          <input id="vmSearch" class="srch" placeholder="Buscar por nombre o IP…" oninput="clientSearch('vm')">
-          <button onclick="openCreate('vm')" style="white-space:nowrap">+ Crear VM</button>
+      <div class="statrow" id="quotaStats"></div>
+      <div id="lowBal"></div>
+    </div>
+    <div id="clVmsPane" style="display:none">
+      <div class="grid">
+        <div class="card">
+          <div style="display:flex;align-items:center;gap:10px">
+            <h2 style="margin:0;flex:1">Mis VMs</h2>
+            <input id="vmSearch" class="srch" placeholder="Buscar por nombre o IP…" oninput="clientSearch('vm')">
+            <button onclick="openCreate('vm')" style="white-space:nowrap">+ Crear VM</button>
+          </div>
+          <div class="filt" id="vmFilt"></div>
+          <div id="vms" data-err="vms"></div>
         </div>
-        <div class="filt" id="vmFilt"></div>
-        <div id="vms" data-err="vms"></div>
-      </div>
-      <div class="card">
-        <div style="display:flex;align-items:center;gap:10px">
-          <h2 style="margin:0;flex:1">Mis servicios</h2>
-          <input id="svSearch" class="srch" placeholder="Buscar…" oninput="clientSearch('sv')">
-          <button onclick="openCreate('sv')" style="white-space:nowrap">+ Crear servicio</button>
+        <div class="card">
+          <div style="display:flex;align-items:center;gap:10px">
+            <h2 style="margin:0;flex:1">Mis servicios</h2>
+            <input id="svSearch" class="srch" placeholder="Buscar…" oninput="clientSearch('sv')">
+            <button onclick="openCreate('sv')" style="white-space:nowrap">+ Crear servicio</button>
+          </div>
+          <div class="filt" id="svFilt"></div>
+          <div id="svcs" data-err="svcs"></div>
         </div>
-        <div class="filt" id="svFilt"></div>
-        <div id="svcs" data-err="svcs"></div>
       </div>
     </div>
-    </div>
-    <div id="clLlmPane" class="mt" style="display:none"></div>
-    <div id="clCfgPane" class="mt" style="display:none"></div>
-    <div id="clApiPane" class="mt" style="display:none"></div>
-    <div id="clBugsPane" class="mt" style="display:none"></div>
+    <div id="clLlmPane" style="display:none"></div>
+    <div id="clCreditsPane" style="display:none"></div>
+    <div id="clCfgPane" style="display:none"></div>
+    <div id="clApiPane" style="display:none"></div>
+    <div id="clBugsPane" style="display:none"></div>
   </div>`;}
 
 function skelTable(){return `<nc-skel-table rows="3" cols="6"></nc-skel-table>`;}
@@ -808,7 +970,7 @@ async function loadLlmEndpoints(){
     const rows=await api("/endpoints");
     if(!rows.length){el.innerHTML=`<div class="muted small">Sin endpoints LLM activos todavía.</div>`;return;}
     el.innerHTML=`<table><thead><tr><th>Nombre</th><th>Modelo</th><th>Motor</th><th>Tier</th><th>Ruta</th><th></th></tr></thead><tbody>`+
-      rows.map(r=>`<tr><td><strong>${esc(r.name)}</strong></td><td><code>${esc(r.model_id)}</code></td><td>${esc(r.engine_id)}</td><td>${esc(r.achieved_tier)}</td><td><code>${esc(r.api_endpoint)}</code></td><td><button class="ghost" onclick="delLlmEndpoint('${esc(r.id)}')">Borrar</button></td></tr>`).join("")+
+      rows.map(r=>`<tr><td><strong>${esc(r.name)}</strong></td><td><code>${esc(r.model_id)}</code></td><td>${esc(r.engine_id)}</td><td>${esc(r.achieved_tier)}</td><td><code>${esc(r.api_endpoint)}</code></td><td><button class="ghost" onclick="delLlmEndpoint(${jsq(r.id)})">Borrar</button></td></tr>`).join("")+
       `</tbody></table>`;
   }catch(e){el.innerHTML=`<div class="muted small">${esc(e.message)}</div>`;}
 }
@@ -827,15 +989,21 @@ async function loadLlmMatrix(){
   }catch(e){el.innerHTML=`<div class="muted small">${esc(e.message)}</div>`;}
 }
 
-/* ── pestaña Configuración (claves SSH + tokens API) ── */
-function renderCfg(){
-  const cp=$("#clCfgPane"); if(!cp)return;
+/* ── sección Costos y créditos: consumo diario + desglose por recurso ── */
+function renderCredits(){
+  const cp=$("#clCreditsPane"); if(!cp)return;
   cp.innerHTML=`
     <div class="card"><h2>Consumo de créditos (últimos 30 días)</h2>
       <div id="usageDaily" data-err="usageDaily"></div>
       <div id="usageByRes"></div>
-    </div>
-    <div class="card mt"><h2>Conectar por SSH</h2>
+    </div>`;
+  loadUsage();
+}
+/* ── sección Cuenta: conexión SSH + claves SSH (los tokens viven en "API y tokens") ── */
+function renderCfg(){
+  const cp=$("#clCfgPane"); if(!cp)return;
+  cp.innerHTML=`
+    <div class="card"><h2>Conectar por SSH</h2>
       <p class="muted" style="margin:0 0 4px">Tu VM es accesible como <code>ssh {host_id}@${esc(sshDom())}</code> — el usuario es el <b>SSH hostname</b> de tu VM.
       El gateway central lo enruta a tu contenedor. Desde tu computadora se usa el túnel de Cloudflare, que <b>requiere <code>cloudflared</code> instalado en tu máquina</b> (gratis, ~10&nbsp;MB).</p>
       <p class="hint" style="margin:8px 0 2px">1 · Instalá cloudflared: <a href="https://developers.cloudflare.com/tunnel/downloads/" target="_blank">descarga oficial</a></p>
@@ -857,19 +1025,8 @@ function renderCfg(){
       <div class="msg" id="privMsg"></div>
       <div class="hint warn">⚠ La clave privada queda en el backend solo para abrir la sesión SSH. Usala solo para tus propias VMs.</div>
       <div class="row" style="margin-top:8px"><button class="ghost" id="btnPriv" onclick="savePrivKey(this)">Guardar clave privada</button></div>
-    </div>
-    <div class="card mt"><h2>Tokens API</h2>
-      <p class="muted" style="margin:0 0 8px">Para usar el servicio por API: <code>Authorization: Bearer &lt;token&gt;</code> contra <code>https://${esc(brand.domain)}/</code> (ej. <code>GET /me/credits</code>, <code>GET /vm</code>).
-      El texto de un token solo se muestra al crearlo — guardalo en un lugar seguro. Documentación interactiva (Swagger): <a href="/docs" target="_blank">/docs</a>.</p>
-      <div id="tokensList" data-err="tokens"></div>
-      <div class="row" style="margin-top:12px;align-items:flex-end">
-        <div style="max-width:260px;flex:1"><label>Etiqueta</label><input id="tokLabel" placeholder="ej. notebook, CI, script…"></div>
-        <button onclick="createToken(this)" style="white-space:nowrap">+ Crear token</button>
-      </div>
-      <div id="tokNew"></div>
     </div>`;
   loadCfgData();
-  loadUsage();
 }
 // consumo de créditos: tabla por día (delta con color ok/bad + mini barra) + desglose por VM
 async function loadUsage(){
@@ -911,7 +1068,6 @@ async function loadCfgData(){
     const ke=$("#keyEdit"); if(ke)ke.value=keys.ssh_key||"";
     const pm=$("#privMsg"); if(pm)pm.textContent=pk.has?"✔ Clave privada cargada (usada por la terminal SSH del navegador).":"";
   }catch(e){errT(e.message);}
-  await loadTokens();
 }
 let lastNewToken=null; // {id,label,token} — el texto del token recién creado
 async function loadTokens(){
@@ -927,7 +1083,7 @@ async function loadTokens(){
         <td class="muted" style="font-size:12px">${t.last_used_at?String(t.last_used_at).slice(0,16).replace("T"," ")+" UTC":"nunca"}</td>
         <td style="white-space:nowrap;text-align:right">
           <button class="ghost sm" onclick="renameToken('${esc(t.id)}',this)" title="Renombrar">✏️</button>
-          ${t.is_current?"":`<button class="danger sm" onclick="revokeToken('${esc(t.id)}','${esc(t.label||"sin etiqueta")}',this)" title="Revocar">✕</button>`}
+          ${t.is_current?"":`<button class="danger sm" onclick="revokeToken(${jsq(t.id)},${jsq(t.label||"sin etiqueta")},this)" title="Revocar">✕</button>`}
         </td></tr>`).join("")}
       </table></div>`
     :`<div class="empty">Sin tokens. Creá uno abajo para usar la API.</div>`;
@@ -1022,7 +1178,7 @@ function drawVms(vms){
       <td style="white-space:nowrap;text-align:right">${r.status!=="deleted"
         ?`${r.status==="stopped"?`<button class="ghost sm" onclick="vmPower('${esc(r.ref_id)}','start',this)" title="Arrancar VM">▶</button>`
           :r.status==="running"?`<button class="ghost sm" onclick="vmPower('${esc(r.ref_id)}','stop',this)" title="Detener VM">⏸</button>`
-          :`<span style="opacity:.45;font-size:12px" title="En preparación — aún no se puede arrancar/detener">—</span>`}
+          :`<span style="color:var(--mut);font-size:12px" title="En preparación — aún no se puede arrancar/detener">—</span>`}
           <button class="ghost sm" onclick="openSsh('${esc(r.ref_id)}','${esc(r.name)}')" title="Terminal SSH en el navegador">🖥</button>
           <button class="ghost sm" onclick="copyText('ssh ${esc(r.host_id)}@${esc(sshDom())}',this)" title="Copiar comando SSH">📋</button>
           <button class="ghost sm" onclick="refreshKeys('${esc(r.ref_id)}','${esc(r.name)}')" title="Reinyectar mis claves SSH en esta VM">🔑</button>
@@ -1046,7 +1202,7 @@ function drawSvcs(svs){
       <td style="text-align:right;white-space:nowrap">${r.status!=="deleted"
         ?`${r.status==="stopped"?`<button class="ghost sm" onclick="svPower('${esc(r.ref_id)}','start',this)" title="Arrancar servicio">▶</button>`
           :r.status==="running"?`<button class="ghost sm" onclick="svPower('${esc(r.ref_id)}','stop',this)" title="Detener servicio">⏸</button>`
-          :`<span style="opacity:.45;font-size:12px" title="En preparación">—</span>`}
+          :`<span style="color:var(--mut);font-size:12px" title="En preparación">—</span>`}
           <button class="ghost sm" onclick="openSvLogs('${esc(r.ref_id)}','${esc(r.name)}')" title="Logs del servicio">📄</button>
           <button class="ghost sm" onclick="svScale('${esc(r.ref_id)}','${esc(r.name)}',this)" title="Escalar replicas">⚖</button>
           <button class="danger sm" onclick="delSv('${esc(r.ref_id)}','${esc(r.name)}',this)">✕</button>`:""}</td></tr>`).join("")}
@@ -1223,7 +1379,7 @@ function ensureIsland(){
   if(islandLoad)return islandLoad;
   islandLoad=new Promise(res=>{
     const s=document.createElement("script");
-    s.src="/react/island.js";
+    s.src="/react/island.js"+((typeof brand!=="undefined"&&brand&&brand.commit_id)?"?v="+String(brand.commit_id).slice(0,12):"?v="+Math.floor(Date.now()/86400000));
     s.onload=()=>res(!!window.NubecitaWizard);
     s.onerror=()=>res(false);
     document.head.appendChild(s);
@@ -1462,10 +1618,20 @@ function renderApi(){
   const base=location.origin;
   const ssh=esc(sshDom());
   el.innerHTML=`
-  <div class="card"><h2>API de nubecita</h2>
+  <div class="card"><h2>Tokens API</h2>
+    <p class="muted" style="margin:0 0 8px">Para usar el servicio por API: <code>Authorization: Bearer &lt;token&gt;</code> contra <code>https://${esc(brand.domain)}/</code> (ej. <code>GET /me/credits</code>, <code>GET /vm</code>).
+    El texto de un token solo se muestra al crearlo — guardalo en un lugar seguro. Documentación interactiva (Swagger): <a href="/docs" target="_blank">/docs</a>.</p>
+    <div id="tokensList" data-err="tokens"></div>
+    <div class="row" style="margin-top:12px;align-items:flex-end">
+      <div style="max-width:260px;flex:1"><label>Etiqueta</label><input id="tokLabel" placeholder="ej. notebook, CI, script…"></div>
+      <button onclick="createToken(this)" style="white-space:nowrap">+ Crear token</button>
+    </div>
+    <div id="tokNew"></div>
+  </div>
+  <div class="card mt"><h2>API de nubecita</h2>
     <p class="muted" style="margin:0 0 6px">Todos los recursos del servicio están disponibles por API REST (JSON). Base: <code>${esc(base)}</code> · Documentación interactiva generada automáticamente: <a href="/docs" target="_blank"><code>${esc(base)}/docs</code></a></p>
     <h3 style="margin-top:12px">Autenticación</h3>
-    <p class="muted" style="margin:0 0 6px">Creá un token en la pestaña <b>Configuración → Tokens API</b> (o con <code>POST /me/tokens</code>) y usalo en cada request con la cabecera <code>Authorization: Bearer &lt;token&gt;</code>. El texto del token solo se muestra una vez, al crearlo.</p>
+    <p class="muted" style="margin:0 0 6px">Creá un token arriba, en <b>Tokens API</b> (o con <code>POST /me/tokens</code>) y usalo en cada request con la cabecera <code>Authorization: Bearer &lt;token&gt;</code>. El texto del token solo se muestra una vez, al crearlo.</p>
     ${apiCurl("apiAuthLogin","curl -X POST ${base}/api/login -H 'Content-Type: application/json' -d '{\"username\":\"tu_usuario\",\"password\":\"***\"}'")}
   </div>
   <div class="card mt"><h2>Ejemplo completo: crear → usar → borrar</h2>
@@ -1516,6 +1682,7 @@ function renderApi(){
       ${apiRow("400","datos inválidos (ej. GPU con disk &lt; 8 GB, nombre inválido)")}
     </table></div>
   </div>`;
+  loadTokens();
 }
 /* ── SSH navegador ── */
 let sshWs=null,sshTerm=null,sshFit=null;
@@ -1523,7 +1690,7 @@ async function openSsh(vmid,name){
   try{
     const pk=await api("/me/ssh-private-key");
     if(!pk.has){
-      errT("No tenés clave privada cargada. Cargala en Configuración → «Mis claves SSH» para usar la terminal SSH. Con solo la clave pública podés SSH desde tu notebook a la IP de la VM.");
+      errT("No tenés clave privada cargada. Cargala en Cuenta → «Mis claves SSH» para usar la terminal SSH. Con solo la clave pública podés SSH desde tu notebook a la IP de la VM.");
       return;
     }
   }catch(e){}
@@ -1629,12 +1796,12 @@ async function openBugDetail(tid){
   m.innerHTML=`<div class="cbox" style="width:min(640px,94vw);max-height:86vh;overflow:auto">
     <h3>#${t.id} · ${esc(t.title)} ${ticketPill(t.status)}</h3>
     <p class="hint" style="margin-top:0">${catLabel(t.category)} · enviado ${fdate(t.created_at)}${t.updated_at&&t.updated_at!==t.created_at?` · actualizado ${fdate(t.updated_at)}`:""}</p>
-    <pre style="white-space:pre-wrap;font:13px var(--mono);background:#0d1420;padding:10px;border-radius:8px;margin:0 0 12px">${esc(t.description)}</pre>
+    <pre style="white-space:pre-wrap;font:13px var(--mono);color:#d6eef0;background:#0d1420;padding:10px;border-radius:8px;margin:0 0 12px">${esc(t.description)}</pre>
     ${t.admin_note?`<div class="hint">Nota del admin: ${esc(t.admin_note)}</div>`:""}
     <h3 style="font-size:12px;color:var(--mut);text-transform:uppercase;letter-spacing:.05em;margin:14px 0 8px">Hilo</h3>
     <div id="bugReplies">${t.replies.map(r=>`
       <div style="margin-bottom:10px"><div class="hint" style="margin:0 0 2px">${r.username==="admin"?"<b>Admin</b>":esc(r.username)} · ${fdate(r.created_at)}</div>
-      <pre style="white-space:pre-wrap;font:13px var(--mono);background:#0d1420;padding:8px;border-radius:8px;margin:0">${esc(r.body)}</pre></div>`).join("")
+      <pre style="white-space:pre-wrap;font:13px var(--mono);color:#d6eef0;background:#0d1420;padding:8px;border-radius:8px;margin:0">${esc(r.body)}</pre></div>`).join("")
       ||`<div class="empty" style="padding:6px">Sin mensajes todavía.</div>`}</div>
     ${t.status!=="closed"
       ?`<div class="fld mt"><label>Agregar un mensaje</label><textarea id="bugReply" rows="3" maxlength="8000"></textarea></div>

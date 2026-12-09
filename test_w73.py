@@ -70,7 +70,7 @@ class MitmTamper(unittest.TestCase):
         r = httpx.post(f"{A.url}/admin/users", headers=A.h, timeout=20, json={
             "username": "eve", "password": "password-eve", "role": "client", "cpu_quota": 16,
             "ram_quota_mb": 32768, "disk_quota_gb": 500, "max_vms": 10,
-            "ssh_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIW73 eve@test"})
+            "ssh_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIW73AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA eve@test"})
         assert r.status_code == 200, r.text
         cls.cli = {"Authorization": f"Bearer {r.json()['token']}"}
         assert httpx.post(f"{A.url}/admin/users/eve/credits", headers=A.h, json={"amount": 10000},

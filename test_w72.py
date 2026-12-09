@@ -105,7 +105,7 @@ class TestInflatedCredits(unittest.TestCase):
         r = httpx.post(f"{A.url}/admin/users", headers=A.h, timeout=20, json={
             "username": "ana", "password": "password-ana", "role": "client", "cpu_quota": 16,
             "ram_quota_mb": 32768, "disk_quota_gb": 500, "max_vms": 10,
-            "ssh_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIW71 ana@test"})
+            "ssh_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIW71AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA ana@test"})
         assert r.status_code == 200, r.text
         cls.cli = {"Authorization": f"Bearer {r.json()['token']}"}
         r = httpx.post(f"{A.url}/admin/users/ana/credits", headers=A.h, json={"amount": 10000}, timeout=20)
@@ -266,7 +266,7 @@ class TestResponseReplay(unittest.TestCase):
         r = httpx.post(f"{A.url}/admin/users", headers=A.h, timeout=20, json={
             "username": "bob", "password": "password-bob", "role": "client", "cpu_quota": 16,
             "ram_quota_mb": 32768, "disk_quota_gb": 500, "max_vms": 10,
-            "ssh_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIW72 bob@test"})
+            "ssh_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIW72AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA bob@test"})
         assert r.status_code == 200, r.text
         cls.cli = {"Authorization": f"Bearer {r.json()['token']}"}
         r = httpx.post(f"{A.url}/admin/users/bob/credits", headers=A.h, json={"amount": 10000}, timeout=20)
@@ -528,7 +528,7 @@ class TestOrphanedVM(unittest.TestCase):
             r = httpx.post(f"{A.url}/admin/users", headers=A.h, timeout=20, json={
                 "username": "charlie", "password": "password-charlie", "role": "client", "cpu_quota": 16,
                 "ram_quota_mb": 32768, "disk_quota_gb": 500, "max_vms": 10,
-                "ssh_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIW73 charlie@test"})
+                "ssh_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIW73AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA charlie@test"})
             assert r.status_code == 200, r.text
             cli = {"Authorization": f"Bearer {r.json()['token']}"}
             r = httpx.post(f"{A.url}/admin/users/charlie/credits", headers=A.h, json={"amount": 10000}, timeout=20)

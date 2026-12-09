@@ -4747,13 +4747,31 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
     if is_gpu:
         # F-008 (caos 09/12): un gpu_model inexistente caía en fallback
         # silencioso a otra GPU y el ledger guardaba el modelo REAL, no el
-        # pedido. Validar contra el inventario ANTES de provisionar.
+        # pedido. Validar ANTES de provisionar — best-effort con conocimiento
+        # POSITIVO: si ninguna fuente de inventario responde (o no hay modelos
+        # conocidos), NO se rechaza (el scheduler/driver falla después); sólo
+        # 422 cuando sabemos que el modelo no existe en ningún nodo.
         if body.gpu_model:
-            inv = await gpu_inventory()
-            models = {g.get("model") for g in inv if g.get("model")}
-            if body.gpu_model not in models:
+            models, known = set(), False
+            try:
+                inv = await gpu_inventory()  # pve-1 (DriverError ya catcheado adentro)
+                known = True
+                models |= {g.get("model") for g in inv if g.get("model")}
+            except Exception:
+                pass
+            try:
+                with db() as c:
+                    for (capj,) in c.execute(
+                            "SELECT free_capacity_json FROM agent_inventory WHERE last_seen>=?",
+                            (time.time() - 600,)).fetchall():
+                        known = True
+                        models |= {g.get("model") for g in
+                                   json.loads(capj or "{}").get("gpus", []) if g.get("model")}
+            except Exception:
+                pass
+            if known and models and body.gpu_model not in models:
                 raise HTTPException(422, f"modelo de GPU inexistente: {body.gpu_model} "
-                                         f"(disponibles: {', '.join(sorted(models)) or 'ninguno'})")
+                                         f"(conocidos: {', '.join(sorted(models))})")
         # F-022: la clave SSH del usuario va a cloud-init en el camino QEMU/GPU;
         # una clave inválida hace fallar el provisioning EN BACKGROUND (fila
         # 'failed' + drift). Fallar acá, síncrono, con un 422 accionable.
@@ -5305,11 +5323,14 @@ async def client_vm_stop(vmid: int, client: dict = Depends(current_client)):
 @app.get("/vm/{vmid}")
 def get_vm(vmid: int, client: dict = Depends(current_client)):
     """F-020 (caos 09/12): fetch por id — antes sólo existía la lista y este
-    par devolvía 405. Solo la fila del propio cliente (no hay IDOR posible)."""
+    par devolvía 405. Solo la fila del propio cliente (no hay IDOR posible).
+    Sin filtro de status en el SQL (invariante w27: ningún lector con
+    status!='deleted' trata 'failed' como vivo); deleted se rechaza en
+    código y una fila 'failed' se devuelve con su status real."""
     with db() as c:
-        r = c.execute("SELECT rowid AS rid, * FROM resources WHERE client_id=? AND kind='vm' AND ref_id=? AND status!='deleted' ORDER BY (status='failed') ASC, rowid DESC LIMIT 1",
+        r = c.execute("SELECT rowid AS rid, * FROM resources WHERE client_id=? AND kind='vm' AND ref_id=? ORDER BY (status='deleted') ASC, (status='failed') ASC, rowid DESC LIMIT 1",
                       (client["id"], str(vmid))).fetchone()
-    if not r:
+    if not r or r["status"] == "deleted":
         raise HTTPException(404, "VM no encontrada")
     d = dict(r)
     d.pop("rid", None)
@@ -5378,9 +5399,14 @@ async def delete_vm(vmid: int, client: dict = Depends(current_client)):
                                  event="force_delete", rowid=drid)
         # F-022(3): cerrar filas 'failed' STALE del mismo ref_id (reintentos
         # reciclados viejos): su VM ya no existe; vivas en el ledger sólo
-        # ensuciaban /admin/resources con drift falso.
-        c.execute("UPDATE resources SET status='deleted' WHERE client_id=? AND kind='vm' AND ref_id=? AND status='failed' AND rowid!=?",
-                  (client["id"], str(vmid), drid))
+        # ensuciaban /admin/resources con drift falso. Vía lifecycle (ratchet
+        # F-4: 0 UPDATE ... SET status fuera de lifecycle.py).
+        stale = [x["rid"] for x in c.execute(
+            "SELECT rowid AS rid FROM resources WHERE client_id=? AND kind='vm' AND ref_id=? AND status='failed' AND rowid!=?",
+            (client["id"], str(vmid), drid)).fetchall()]
+        for srid in stale:
+            lifecycle.transition(c, client_id=client["id"], kind="vm", ref_id=str(vmid),
+                                 event="force_delete", rowid=srid)
         # FIX red team 30/11: el estado de billing vive fuera de resources
         c.execute("DELETE FROM credit_billing WHERE ref_key=?", (f"vm:{vmid}",))
     return {"vmid": vmid, "status": "deleted"}

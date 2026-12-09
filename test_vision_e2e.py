@@ -203,7 +203,7 @@ class TestVisionParityEndpoints(unittest.TestCase):
 
         # Upload client SSH key via PUT /me/ssh-keys, then push to VM via PUT /vm/{vmid}/ssh-keys
         uk = self.client.put("/me/ssh-keys", headers=self.hdr,
-                             json={"ssh_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA test@lab"})
+                             json={"ssh_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITESTBLOBTESTBLOBTESTBLOBTESTBLOBTESTBLOBTEST test@lab"})
         self.assertEqual(uk.status_code, 200, uk.text)
         with patch.object(ag_mod.AgentDriver, "inject_ssh", new=AsyncMock(return_value=None)) as m_inj:
             rk = self.client.put(f"/vm/{vmid}/ssh-keys", headers=self.hdr)

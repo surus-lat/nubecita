@@ -131,9 +131,12 @@ Ver detalle completo en `docs/cluster-field-tests-2026-12-08.md`.
 
 ## 9. Integración gpu-mux: `GpuHostLease` + `EndpointSlot` (2026-12-09, PR #20)
 
-Fuente: `surus-lat/gpu-mux` `origin/main` (`bb6e18c`, MIT) vendorizado sin dependencias
-(`gpu_mux/{__init__,contracts,planner}.py` + `LICENSE`, stdlib puro) para no romper
-`requirements.txt` ni el SBOM (`scripts/generate_sbom.py --check`).
+Fuente: `surus-lat/gpu-mux` como **git submodule** en `gpu-mux/` pineado en `bb6e18c` (MIT, stdlib
+puro, `dependencies=[]`): el paquete se importa desde `gpu-mux/src` (path insertado en `app.py` y
+`runtimes/mux_client.py`, con error explícito si el submódulo no está inicializado). Actualizar =
+`git submodule update --remote gpu-mux` + commit del nuevo pin. `requirements.txt` y el SBOM
+(`scripts/generate_sbom.py --check`) quedan limpios. Clonar con `git clone --recurse-submodules`;
+`install/install-server.sh` ya corre `git submodule update --init` tras clonar/actualizar.
 
 - **Planner de 3 etapas** (`BestFitLeasePlanner`): Stage 1 CPU-first (`<=2048 MiB`, solo `engine=auto`),
   Stage 2 reuse Best-Fit de un `GpuHostLease` `READY` no exclusivo con VRAM residual suficiente,

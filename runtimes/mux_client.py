@@ -17,6 +17,17 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
+import sys as _sys
+from pathlib import Path as _Path
+
+_GPU_MUX_SRC = _Path(__file__).resolve().parent.parent / "gpu-mux" / "src"
+if str(_GPU_MUX_SRC) not in _sys.path:
+    if not (_GPU_MUX_SRC / "gpu_mux").is_dir():
+        raise ImportError(
+            "submódulo gpu-mux no inicializado: ejecutá `git submodule update --init` en la raíz de nubecita"
+        )
+    _sys.path.insert(0, str(_GPU_MUX_SRC))
+
 from gpu_mux.contracts import PAGE_SIZE_BYTES
 
 

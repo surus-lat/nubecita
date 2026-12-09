@@ -56,6 +56,9 @@ from runtimes import (
     infer_pipeline_tag,
 )
 from runtimes.contracts import NodeRuntimeView
+_GPU_MUX_SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gpu-mux", "src")
+if _GPU_MUX_SRC not in sys.path:
+    sys.path.insert(0, _GPU_MUX_SRC)
 from gpu_mux.contracts import EndpointSlot, GpuHostLease, LeaseNotEligible, LeasePolicy, SlotQuota
 from gpu_mux.planner import BestFitLeasePlanner
 import federation # federación P2P entre nubecitas (W7)

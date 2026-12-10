@@ -47,7 +47,10 @@ import federation # federación P2P entre nubecitas (W7)
 import tunnel     # túnel SSH/TCP saliente sobre WebSocket para agentes (F2)
 import containers # drivers de contenedores sin dependencia obligatoria de Nomad
 import drivers.incus
+import proxy      # proxy L7 dinámico con Caddy para servicios elásticos
 
+import logging
+log = logging.getLogger(__name__)
 # ─── Config ────────────────────────────────────────────────────────────
 DB = os.environ.get("CLOUDAPI_DB", "/opt/cloudapi/cloud.db")
 PVE_HOST = os.environ.get("PVE_HOST", "https://pve.example:8006")
@@ -354,6 +357,12 @@ async def credit_billing_loop():
                     await _reconcile_running_vs_pve(log)
                 except Exception as e:
                     log.error(f"reconcile running-vs-PVE falló: {e}")
+            # Reconcile running containers (cada 10 ticks)
+            if tick % 10 == 0:
+                try:
+                    await _reconcile_running_containers(log)
+                except Exception as e:
+                    log.error(f"reconcile running containers falló: {e}")
             # W3: reconcile de huérfanos de provisioning (cada 10 ticks)
             if tick % 10 == 0:
                 try:
@@ -361,9 +370,9 @@ async def credit_billing_loop():
                 except Exception as e:
                     log.error(f"reconcile orphan provisioning falló: {e}")
             with db() as c:
-                rows = c.execute("SELECT * FROM resources WHERE kind='vm' AND status='running'").fetchall()
+                rows = c.execute("SELECT * FROM resources WHERE kind IN ('vm','container') AND status='running'").fetchall()
             for r in rows:
-                ref_key = f"vm:{r['ref_id']}"
+                ref_key = f"{r['kind']}:{r['ref_id']}"
                 with db() as c:
                     last = c.execute("SELECT last_billed_at FROM credit_billing WHERE ref_key=?", (ref_key,)).fetchone()
                 last_ts = last[0] if last else None
@@ -377,10 +386,14 @@ async def credit_billing_loop():
                 dt = min(max(now - last_ts, 0.0), BILL_MAX_CATCHUP)
                 # W6: leer interruptible de la fila (default 0 para filas viejas)
                 is_interruptible = bool(r["interruptible"]) if "interruptible" in r.keys() else False
-                cost = vm_hourly_cost(r["cpu"], r["ram_mb"], r["disk_gb"],
-                                      _gpu_units(r),
-                                      r["gpu_model"] if "gpu_model" in r.keys() else "",
-                                      interruptible=is_interruptible) * dt / 3600
+                # Calcular costo según el kind
+                if r["kind"] == "vm":
+                    cost = vm_hourly_cost(r["cpu"], r["ram_mb"], r["disk_gb"],
+                                          _gpu_units(r),
+                                          r["gpu_model"] if "gpu_model" in r.keys() else "",
+                                          interruptible=is_interruptible) * dt / 3600
+                else:  # container
+                    cost = vm_hourly_cost(r["cpu"], r["ram_mb"], 0, 0, "", False) * dt / 3600
                 if cost <= 0:
                     continue
                 username = r["client_id"]
@@ -397,7 +410,7 @@ async def credit_billing_loop():
                               (ref_key, now))
                     # Registrar el evento de débito en la MISMA transacción
                     c.execute("INSERT INTO credit_events (username, delta, reason) VALUES (?,?,?)",
-                              (username, -cost, f"billing vm:{r['ref_id']} {int(dt)}s"))
+                              (username, -cost, f"billing {r['kind']}:{r['ref_id']} {int(dt)}s"))
                 # A-14: si saldo agotado, primero stop FÍSICO, después transición
                 if bal <= 0:
                     vmid = int(r['ref_id'])
@@ -485,6 +498,56 @@ async def _reconcile_running_vs_pve(log):
                         if ok:
                             log.warning(f"VM {vmid} desapareció de {node_id} tras 3 sweeps: marcada deleted")
 
+
+
+async def _reconcile_running_containers(log):
+    """Reconcilia contenedores 'running' en el ledger que no existen en Docker.
+    
+    Si un contenedor 'running' no existe tras 3 sweeps, se marca 'deleted'
+    con status_reason='gone_from_backend'.
+    """
+    if CONTAINER_BACKEND != "docker":
+        return  # Solo para Docker por ahora
+    
+    with db() as c:
+        rows = c.execute("""SELECT client_id, ref_id, gone_sweep_count
+                           FROM resources WHERE kind='container' AND status='running'""").fetchall()
+    if not rows:
+        return
+    
+    # Obtener lista de servicios existentes en Docker
+    try:
+        all_containers = []
+        for r in rows:
+            try:
+                existing = await docker_driver._ps_service(r["ref_id"])
+                if existing:
+                    all_containers.append(r["ref_id"])
+            except Exception:
+                pass
+    except Exception as e:
+        log.warning(f"reconcile containers: docker caído ({e}), saltando sweep")
+        return
+    
+    for r in rows:
+        job_id = r["ref_id"]
+        if job_id in all_containers:
+            # Container existe: resetear contador
+            if r["gone_sweep_count"] > 0:
+                with db() as c:
+                    c.execute("UPDATE resources SET gone_sweep_count=0 WHERE kind='container' AND ref_id=?", (job_id,))
+        else:
+            # Container no existe: incrementar contador
+            with db() as c:
+                c.execute("UPDATE resources SET gone_sweep_count=gone_sweep_count+1 WHERE kind='container' AND ref_id=?", (job_id,))
+                row = c.execute("SELECT gone_sweep_count FROM resources WHERE kind='container' AND ref_id=?", (job_id,)).fetchone()
+                if row and row[0] >= 3:
+                    ok = lifecycle.transition(
+                        c, client_id=r["client_id"], kind="container", ref_id=job_id,
+                        event="gone_from_backend", expected="running",
+                        extra_set={"status_reason": "gone_from_backend", "gone_sweep_count": 0})
+                    if ok:
+                        log.warning(f"Container {job_id} desapareció de Docker tras 3 sweeps: marcado deleted")
 
 # ─── F1: Heartbeat loop para nodos ────────────────────────────────────────
 # Cada N ticks hace probe() de cada nodo online y actualiza last_seen/health.
@@ -845,23 +908,35 @@ _init_users()
 
 # ─── Migración: tabla unificada users (usuario = cliente, 1:1) ───────────
 def _migrate_user_tokens():
-    """Multi-token: cada login web agrega un token sin revocar los anteriores.
-    Idempotente: traza token_hash de users a user_tokens y lo limpia de users."""
+    """Tokens API en user_tokens (label + last_used_at). El login web usa el
+    slot único users.token_hash. F-026: el import legacy del slot web a
+    user_tokens SOLO corre en la primer migración (tabla recién creada)."""
     conn = sqlite3.connect(DB)
+    _ut_existed = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='user_tokens'").fetchone() is not None
     conn.execute("""CREATE TABLE IF NOT EXISTS user_tokens (
         username TEXT NOT NULL,
         token_hash TEXT NOT NULL,
         created_at TEXT DEFAULT (datetime('now')),
         PRIMARY KEY (username, token_hash))""")
-    for uname, th in conn.execute("SELECT username, token_hash FROM users WHERE token_hash IS NOT NULL AND token_hash != ''"):
-        conn.execute("INSERT OR IGNORE INTO user_tokens (username, token_hash) VALUES (?,?)", (uname, th))
-    conn.execute("UPDATE users SET token_hash=NULL WHERE token_hash IS NOT NULL")
     # columnas label/last_used_at (idempotente)
     tcols = [r[1] for r in conn.execute("PRAGMA table_info(user_tokens)").fetchall()]
     if "label" not in tcols:
         conn.execute("ALTER TABLE user_tokens ADD COLUMN label TEXT NOT NULL DEFAULT ''")
     if "last_used_at" not in tcols:
         conn.execute("ALTER TABLE user_tokens ADD COLUMN last_used_at TEXT")
+    # F-026 (10/12): el import legacy del slot de sesión web corría en CADA
+    # arranque — users.token_hash (lo escribe el login web) se copiaba a
+    # user_tokens SIN label y se NULLeaba: cada login+restart del pipeline
+    # acumulaba un token API anónimo e invalidaba la sesión web activa.
+    # El import solo corresponde a la PRIMER migración del diseño single-token.
+    if not _ut_existed:
+        for uname, th in conn.execute("SELECT username, token_hash FROM users WHERE token_hash IS NOT NULL AND token_hash != ''"):
+            conn.execute("INSERT OR IGNORE INTO user_tokens (username, token_hash) VALUES (?,?)", (uname, th))
+        conn.execute("UPDATE users SET token_hash=NULL WHERE token_hash IS NOT NULL")
+    # F-026: los tokens legacy sin label se marcan como históricos (idempotente).
+    # Los nuevos ya nacen con label (self-service 'token <fecha>', device 'cli:*',
+    # admin 'creado por admin'/'regen admin').
+    conn.execute("UPDATE user_tokens SET label='(histórico)' WHERE label='' OR label IS NULL")
     conn.commit()
     conn.close()
 
@@ -2280,7 +2355,13 @@ class ServiceCreate(BaseModel):
     ram_mb: int = 256
     replicas: int = 1
     port: int = 8080
-    # Autoscaling config (Etapa 2)
+    # From Etapa 1: env, secrets, command, healthcheck, registry_auth
+    env: Optional[dict[str, str]] = None
+    secrets: Optional[list[str]] = None
+    command: Optional[list[str]] = None
+    healthcheck_path: Optional[str] = None
+    registry_auth: Optional[dict[str, str]] = None
+    # From Etapa 2: Autoscaling config
     min_replicas: int = 1
     max_replicas: int = 10
     scale_cpu_threshold: int = 70  # porcentaje
@@ -2641,7 +2722,9 @@ def admin_create_user(body: UserCreate):
         raise HTTPException(409, "usuario ya existe")
     if token:
         with db() as c:
-            c.execute("INSERT INTO user_tokens (username, token_hash) VALUES (?,?)", (body.username, _hash(token)))
+            # F-026: label para que los tokens admin-creados sean identificables
+            c.execute("INSERT INTO user_tokens (username, token_hash, label) VALUES (?,?,?)",
+                      (body.username, _hash(token), "creado por admin"))
     return {"username": body.username, "role": body.role,
             **({} if not token else {"token": token, "note": "guardá este token: no se puede volver a leer"})}
 
@@ -2683,7 +2766,9 @@ def admin_regenerate_token(client_id: str):
         if not r:
             raise HTTPException(404, "no existe el cliente")
         c.execute("DELETE FROM user_tokens WHERE username=?", (client_id,))
-        c.execute("INSERT INTO user_tokens (username, token_hash) VALUES (?,?)", (client_id, _hash(token)))
+        # F-026: label para que el token regen-ado sea identificable
+        c.execute("INSERT INTO user_tokens (username, token_hash, label) VALUES (?,?,?)",
+                  (client_id, _hash(token), "regen admin"))
         c.execute("UPDATE users SET token_hash=NULL WHERE username=?", (client_id,))  # invalida la sesión web también
     return {"client_id": client_id, "token": token,
             "note": "guardá este token: TODOS los tokens anteriores (web y API) quedaron revocados"}
@@ -2722,6 +2807,9 @@ def admin_set_password(username: str, body: PasswordUpdate):
             raise HTTPException(404, "usuario no existe")
     return {"username": username, "ok": True}
 
+# F-028 (10/12): PUT registrado como alias de POST (patrón F-013): los scripts
+# que usan PUT recibían 405 Method Not Allowed.
+@app.put("/admin/users/{username}/ssh-key", dependencies=[Depends(admin_auth)])
 @app.post("/admin/users/{username}/ssh-key", dependencies=[Depends(admin_auth)])
 def admin_set_ssh_key(username: str, body: SSHKeyUpdate):
     if not _valid_ssh_keys(body.ssh_key):
@@ -4836,7 +4924,9 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
     # BEGIN IMMEDIATE + check de cuota + INSERT en la MISMA transacción.
     # Dos POST concurrentes del mismo cliente: el segundo ve la fila del
     # primero y falla si excede max_vms (antes: check-then-act racey).
-    for _attempt in range(3):
+    # F-027 (10/12): 3→6 intentos — bajo concurrencia alta (caos) los 3 intentos
+    # chocaban con filas en transición y devolvían 409 falso pese a haber vmid libres.
+    for _attempt in range(6):
         vmid = await _next_vmid(kind="qemu" if is_gpu else "lxc", node_id=node["id"])
         name = _sanitename(body.name, f"vm-{client['id']}-{vmid}")
         ip = f"{VM_NET_PREFIX}.{vmid - VM_ID_BASE + 2}/24"
@@ -4941,7 +5031,7 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
             await _release_gpu(mapping_id, node_id=node["id"])
             mapping_id = None
             gpu_model = None
-        await asyncio.sleep(0.3)
+        await asyncio.sleep(0.5)
     else:
         raise HTTPException(409, "no se pudo reservar un vmid libre (concurrencia alta)")
     # W3: despertar al worker en lugar de asyncio.create_task
@@ -5507,8 +5597,23 @@ async def create_service(body: ServiceCreate, client: dict = Depends(current_cli
                 replicas=body.replicas,
                 port=body.port,
                 client_id=client["id"],
+                env=body.env,
+                secrets=body.secrets,
+                command=body.command,
+                healthcheck_path=body.healthcheck_path,
+                registry_auth=body.registry_auth,
             )
             ports = res.get("ports", [])
+            # Registrar en el proxy L7
+            try:
+                upstreams = [f"http://127.0.0.1:{p}" for p in ports]
+                await proxy.sync_service_to_proxy(
+                    name,
+                    upstreams,
+                    healthcheck_path=body.healthcheck_path or "/",
+                )
+            except Exception as e:
+                log.warning(f"No se pudo registrar {name} en proxy: {e}")
         except Exception as e:
             detail = getattr(e, "detail", str(e))
             with db() as c:
@@ -5643,6 +5748,12 @@ async def delete_service(job_id: str, client: dict = Depends(current_client)):
                 raise HTTPException(502, f"no se pudo purgar el job {job_id} de Nomad")
     with db() as c:
         lifecycle.container_set(c, client_id=client["id"], ref_id=job_id, status="deleted")
+    # Eliminar del proxy
+    try:
+        await proxy.remove_service_from_proxy(job_id)
+    except Exception as e:
+        log.warning(f"No se pudo eliminar {job_id} del proxy: {e}")
+    
     return {"job_id": job_id, "status": "deleted"}
 
 # ─── Logs / start / stop / scale de servicios (Nomad) ───────────────────
@@ -5746,7 +5857,7 @@ async def service_job_logs(job_id: str, client: dict = Depends(current_client)):
             parts.append(f"\n[{alloc}] " + tail)
     return {"job_id": job_id, "logs": "".join(parts)}
 
-@app.post("/service/job/stop")
+@app.post("/service/job/{job_id}/stop")
 async def service_job_stop(job_id: str, client: dict = Depends(current_client)):
     """Detiene el servicio (sin borrarlo) y actualiza el ledger a 'stopped'."""
     row = await _svc_row(client["id"], job_id)
@@ -5780,7 +5891,7 @@ async def service_job_stop(job_id: str, client: dict = Depends(current_client)):
         lifecycle.container_set(c, client_id=client["id"], ref_id=job_id, status="stopped")
     return {"job_id": job_id, "status": "stopped"}
 
-@app.post("/service/job/start")
+@app.post("/service/job/{job_id}/start")
 async def service_job_start(job_id: str, client: dict = Depends(current_client)):
     """Re-levanta un servicio detenido."""
     row = await _svc_row(client["id"], job_id)
@@ -5837,7 +5948,7 @@ def get_service_metrics(job_id: str, limit: int = 100, client: dict = Depends(cu
 class ServiceScale(BaseModel):
     replicas: int
 
-@app.post("/service/job/scale")
+@app.post("/service/job/{job_id}/scale")
 async def service_job_scale(job_id: str, body: ServiceScale, client: dict = Depends(current_client)):
     """Cambia la cantidad de réplicas del servicio y actualiza el ledger."""
     if body.replicas < 1 or body.replicas > 100:
@@ -5852,7 +5963,9 @@ async def service_job_scale(job_id: str, body: ServiceScale, client: dict = Depe
         per_cpu = int(row["cpu"] or 0) // cur_count or 1
         per_ram = int(row["ram_mb"] or 0) // cur_count or 0
         if body.replicas > cur_count:
-            _check_container_quota(client, per_cpu * body.replicas, per_ram * body.replicas)
+            delta_cpu = per_cpu * (body.replicas - cur_count)
+            delta_ram = per_ram * (body.replicas - cur_count)
+            _check_container_quota(client, delta_cpu, delta_ram)
         try:
             await docker_driver.scale_service(job_id, body.replicas)
         except containers.ContainerError as e:
@@ -5860,6 +5973,14 @@ async def service_job_scale(job_id: str, body: ServiceScale, client: dict = Depe
         with db() as c:
             lifecycle.container_set(c, client_id=client["id"], ref_id=job_id, status=row["status"],
                                     cpu=per_cpu * body.replicas, ram_mb=per_ram * body.replicas)
+        # Actualizar proxy con nuevos upstreams
+        if CONTAINER_BACKEND == "docker":
+            try:
+                new_ports = await docker_driver.service_ports(job_id)
+                upstreams = [f"http://127.0.0.1:{p}" for p in new_ports]
+                await proxy.sync_service_to_proxy(job_id, upstreams, "/")
+            except Exception as e:
+                log.warning(f"No se pudo actualizar {job_id} en proxy: {e}")
         return {"job_id": job_id, "replicas": body.replicas, "status": row["status"]}
     cur = await _nomad_job_status(job_id)
     if cur is None:
@@ -5867,12 +5988,22 @@ async def service_job_scale(job_id: str, body: ServiceScale, client: dict = Depe
     spec = await nomad_get(f"/job/{job_id}")
     cur_count = (_nomad_spec_of(spec).get("TaskGroups") or [{}])[0].get("Count", 1)
     if cur_count == body.replicas:
+        # Actualizar proxy con nuevos upstreams
+        if CONTAINER_BACKEND == "docker":
+            try:
+                new_ports = await docker_driver.service_ports(job_id)
+                upstreams = [f"http://127.0.0.1:{p}" for p in new_ports]
+                await proxy.sync_service_to_proxy(job_id, upstreams, "/")
+            except Exception as e:
+                log.warning(f"No se pudo actualizar {job_id} en proxy: {e}")
         return {"job_id": job_id, "replicas": body.replicas, "status": row["status"]}
     # escalando hacia arriba: chequear la quota del cliente
     if body.replicas > cur_count:
         per_cpu = int(row["cpu"] or 0) // max(cur_count, 1) or 1
         per_ram = int(row["ram_mb"] or 0) // max(cur_count, 1) or 0
-        _check_container_quota(client, per_cpu * body.replicas, per_ram * body.replicas)
+        delta_cpu = per_cpu * (body.replicas - cur_count)
+        delta_ram = per_ram * (body.replicas - cur_count)
+        _check_container_quota(client, delta_cpu, delta_ram)
     await _nomad_set_count(job_id, body.replicas)
     new_status = row["status"]
     if row["status"] == "running":
@@ -5887,7 +6018,132 @@ async def service_job_scale(job_id: str, body: ServiceScale, client: dict = Depe
     with db() as c:
         lifecycle.container_set(c, client_id=client["id"], ref_id=job_id, status=new_status,
                                 cpu=per_cpu * body.replicas, ram_mb=per_ram * body.replicas)
+    # Actualizar proxy con nuevos upstreams
+    if CONTAINER_BACKEND == "docker":
+        try:
+            new_ports = await docker_driver.service_ports(job_id)
+            upstreams = [f"http://127.0.0.1:{p}" for p in new_ports]
+            await proxy.sync_service_to_proxy(job_id, upstreams, "/")
+        except Exception as e:
+            log.warning(f"No se pudo actualizar {job_id} en proxy: {e}")
     return {"job_id": job_id, "replicas": body.replicas, "status": new_status}
+
+
+class ServiceUpdate(BaseModel):
+    image: Optional[str] = None
+    env: Optional[dict[str, str]] = None
+    command: Optional[list[str]] = None
+    healthcheck_path: Optional[str] = None
+
+@app.put("/service/{job_id}")
+async def update_service(job_id: str, body: ServiceUpdate, client: dict = Depends(current_client)):
+    """Actualiza un servicio con rolling replace: levanta réplica nueva, drena y apaga vieja."""
+    row = await _svc_row(client["id"], job_id)
+    
+    if CONTAINER_BACKEND != "docker":
+        raise HTTPException(501, "rolling replace solo soportado en Docker backend por ahora")
+    
+    # Obtener réplicas actuales
+    try:
+        existing = await docker_driver._ps_service(job_id)
+    except containers.ContainerError as e:
+        raise HTTPException(e.status_code, e.detail)
+    
+    if not existing:
+        raise HTTPException(400, "no hay réplicas running para hacer rolling replace")
+    
+    # Solo soportamos actualización de image por ahora
+    if not body.image:
+        raise HTTPException(400, "image es requerido para rolling replace")
+    
+    # Rolling replace: una réplica a la vez
+    cur_count = len(existing)
+    per_cpu = int(row["cpu"] or 0) // cur_count or 1
+    per_ram = int(row["ram_mb"] or 0) // cur_count or 0
+    port = int(row.get("port", 8080))
+    
+    for idx, old_container in enumerate(existing):
+        old_name = old_container["Names"]
+        log.info(f"Rolling replace {job_id}: reemplazando {old_name}")
+        
+        # 1. Crear nueva réplica
+        new_name = f"nb-{job_id}-{idx}-new"
+        argv = [
+            "docker", "run", "-d",
+            "--name", new_name,
+            "--restart", "unless-stopped",
+            "--cpus", str(max(1, int(per_cpu))),
+            "--memory", f"{max(64, int(per_ram))}m",
+            "--label", f"nubecita.service={job_id}",
+            "--label", f"nubecita.client={client['id']}",
+            "--label", f"nubecita.image={body.image}",
+            "--label", f"nubecita.port={port}",
+            "-p", f"127.0.0.1::{port}",
+        ]
+        
+        if body.env:
+            for k, v in body.env.items():
+                argv.extend(["-e", f"{k}={v}"])
+        
+        if body.healthcheck_path:
+            argv.extend(["--health-cmd", f"curl -f http://localhost:{port}{body.healthcheck_path} || exit 1"])
+            argv.extend(["--health-interval", "30s"])
+            argv.extend(["--health-timeout", "3s"])
+        
+        argv.append(body.image)
+        
+        if body.command:
+            argv.extend(body.command)
+        
+        import subprocess
+        try:
+            subprocess.run(argv, check=True, capture_output=True, timeout=60)
+        except subprocess.CalledProcessError as e:
+            log.error(f"Fallo al crear réplica nueva: {e.stderr.decode()}")
+            raise HTTPException(502, f"no se pudo crear réplica nueva: {e}")
+        
+        # 2. Esperar healthcheck (hasta 60s)
+        if body.healthcheck_path:
+            for _ in range(20):
+                await asyncio.sleep(3)
+                try:
+                    result = subprocess.run(
+                        ["docker", "inspect", "--format={{.State.Health.Status}}", new_name],
+                        capture_output=True, timeout=5
+                    )
+                    if b"healthy" in result.stdout:
+                        break
+                except Exception:
+                    pass
+        else:
+            # Sin healthcheck, esperar 10s para que levante
+            await asyncio.sleep(10)
+        
+        # 3. Drenar vieja (TODO: quitar del balanceo)
+        # 4. Apagar vieja
+        try:
+            subprocess.run(["docker", "rm", "-f", old_name], check=True, timeout=30)
+        except subprocess.CalledProcessError as e:
+            log.warning(f"No se pudo borrar contenedor viejo {old_name}: {e}")
+        
+        # 5. Renombrar nueva a su nombre final
+        final_name = f"nb-{job_id}-{idx}"
+        try:
+            subprocess.run(["docker", "rename", new_name, final_name], check=True, timeout=10)
+        except subprocess.CalledProcessError:
+            # No crítico
+            pass
+    
+    # Actualizar proxy
+    try:
+        new_ports = await docker_driver.service_ports(job_id)
+        upstreams = [f"http://127.0.0.1:{p}" for p in new_ports]
+        await proxy.sync_service_to_proxy(job_id, upstreams, body.healthcheck_path or "/")
+    except Exception as e:
+        log.warning(f"No se pudo actualizar {job_id} en proxy: {e}")
+    
+    return {"job_id": job_id, "status": "updated", "image": body.image}
+
 
 class CreditsTopUp(BaseModel):
     amount: float
@@ -6070,6 +6326,10 @@ def create_my_token(body: TokenCreate, client: dict = Depends(current_client)):
     token = secrets.token_urlsafe(32)
     label = _clean_token_label(body.label) or f"token {time.strftime('%Y-%m-%d')}"
     with db() as c:
+        # F-026: tope de tokens por usuario — evita crecimiento sin límite
+        n_tok = c.execute("SELECT COUNT(*) FROM user_tokens WHERE username=?", (client["id"],)).fetchone()[0]
+        if n_tok >= MAX_USER_TOKENS:
+            raise HTTPException(409, f"límite de {MAX_USER_TOKENS} tokens alcanzado — revocá uno en Configuración → Tokens API")
         c.execute("INSERT INTO user_tokens (username, token_hash, label) VALUES (?,?,?)",
                   (client["id"], _hash(token), label))
     return {"id": _hash(token), "label": label, "token": token}
@@ -6687,6 +6947,7 @@ def prometheus_metrics():
 
 # ─── Tickets / reportes de bugs ────────────────────────────────────────
 TICKET_STATUSES = ("open", "in_progress", "resolved", "closed")
+MAX_USER_TOKENS = 20  # F-026 (10/12): tope de tokens API por usuario (self-service)
 TICKET_CATEGORIES = ("bug", "cuenta", "recursos", "facturacion", "otro")
 
 def _migrate_tickets():
@@ -6982,6 +7243,18 @@ def admin_reply_ticket(tid: int, body: TicketReplyBody):
         c.execute("UPDATE tickets SET updated_at=datetime('now') WHERE id=?", (tid,))
         t = _load_ticket(c, tid)
     return t
+
+@app.delete("/admin/tickets/{tid}", dependencies=[Depends(admin_auth)])
+def admin_delete_ticket(tid: int):
+    # F-028 (10/12): antes no existía DELETE — los tickets cerrados quedaban
+    # para siempre (el caos 09/12 tuvo que cerrar con admin_note de workaround).
+    with db() as c:
+        t = _load_ticket(c, tid)
+        if not t:
+            raise HTTPException(404, "ticket no encontrado")
+        c.execute("DELETE FROM ticket_replies WHERE ticket_id=?", (tid,))
+        c.execute("DELETE FROM tickets WHERE id=?", (tid,))
+    return {"ok": True, "deleted": tid}
 
 
 # ═══════════════════════════════════════════════════════════════════════════

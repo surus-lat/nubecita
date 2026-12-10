@@ -153,18 +153,18 @@ class TestDockerServiceEndpoints(unittest.TestCase):
         self.assertIn("listening", lg.json()["logs"])
 
         with patch.object(self.app.docker_driver, "stop_service", new=AsyncMock(return_value=None)):
-            st = self.client.post(f"/service/job/stop?job_id={job_id}", headers=self.hdr)
+            st = self.client.post(f"/service/job/{job_id}/stop", headers=self.hdr)
         self.assertEqual(st.status_code, 200)
         self.assertEqual(st.json()["status"], "stopped")
 
         with patch.object(self.app.docker_driver, "start_service", new=AsyncMock(return_value=None)):
-            up = self.client.post(f"/service/job/start?job_id={job_id}", headers=self.hdr)
+            up = self.client.post(f"/service/job/{job_id}/start", headers=self.hdr)
         self.assertEqual(up.status_code, 200)
         self.assertEqual(up.json()["status"], "running")
 
         with patch.object(self.app.docker_driver, "_ps_service", new=AsyncMock(return_value=[f"nb-{job_id}-0"])), \
              patch.object(self.app.docker_driver, "scale_service", new=AsyncMock(return_value=None)):
-            sc = self.client.post(f"/service/job/scale?job_id={job_id}", headers=self.hdr, json={"replicas": 2})
+            sc = self.client.post(f"/service/job/{job_id}/scale", headers=self.hdr, json={"replicas": 2})
         self.assertEqual(sc.status_code, 200)
         self.assertEqual(sc.json()["replicas"], 2)
 

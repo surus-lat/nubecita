@@ -825,23 +825,35 @@ _init_users()
 
 # ─── Migración: tabla unificada users (usuario = cliente, 1:1) ───────────
 def _migrate_user_tokens():
-    """Multi-token: cada login web agrega un token sin revocar los anteriores.
-    Idempotente: traza token_hash de users a user_tokens y lo limpia de users."""
+    """Tokens API en user_tokens (label + last_used_at). El login web usa el
+    slot único users.token_hash. F-026: el import legacy del slot web a
+    user_tokens SOLO corre en la primer migración (tabla recién creada)."""
     conn = sqlite3.connect(DB)
+    _ut_existed = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='user_tokens'").fetchone() is not None
     conn.execute("""CREATE TABLE IF NOT EXISTS user_tokens (
         username TEXT NOT NULL,
         token_hash TEXT NOT NULL,
         created_at TEXT DEFAULT (datetime('now')),
         PRIMARY KEY (username, token_hash))""")
-    for uname, th in conn.execute("SELECT username, token_hash FROM users WHERE token_hash IS NOT NULL AND token_hash != ''"):
-        conn.execute("INSERT OR IGNORE INTO user_tokens (username, token_hash) VALUES (?,?)", (uname, th))
-    conn.execute("UPDATE users SET token_hash=NULL WHERE token_hash IS NOT NULL")
     # columnas label/last_used_at (idempotente)
     tcols = [r[1] for r in conn.execute("PRAGMA table_info(user_tokens)").fetchall()]
     if "label" not in tcols:
         conn.execute("ALTER TABLE user_tokens ADD COLUMN label TEXT NOT NULL DEFAULT ''")
     if "last_used_at" not in tcols:
         conn.execute("ALTER TABLE user_tokens ADD COLUMN last_used_at TEXT")
+    # F-026 (10/12): el import legacy del slot de sesión web corría en CADA
+    # arranque — users.token_hash (lo escribe el login web) se copiaba a
+    # user_tokens SIN label y se NULLeaba: cada login+restart del pipeline
+    # acumulaba un token API anónimo e invalidaba la sesión web activa.
+    # El import solo corresponde a la PRIMER migración del diseño single-token.
+    if not _ut_existed:
+        for uname, th in conn.execute("SELECT username, token_hash FROM users WHERE token_hash IS NOT NULL AND token_hash != ''"):
+            conn.execute("INSERT OR IGNORE INTO user_tokens (username, token_hash) VALUES (?,?)", (uname, th))
+        conn.execute("UPDATE users SET token_hash=NULL WHERE token_hash IS NOT NULL")
+    # F-026: los tokens legacy sin label se marcan como históricos (idempotente).
+    # Los nuevos ya nacen con label (self-service 'token <fecha>', device 'cli:*',
+    # admin 'creado por admin'/'regen admin').
+    conn.execute("UPDATE user_tokens SET label='(histórico)' WHERE label='' OR label IS NULL")
     conn.commit()
     conn.close()
 
@@ -2616,7 +2628,9 @@ def admin_create_user(body: UserCreate):
         raise HTTPException(409, "usuario ya existe")
     if token:
         with db() as c:
-            c.execute("INSERT INTO user_tokens (username, token_hash) VALUES (?,?)", (body.username, _hash(token)))
+            # F-026: label para que los tokens admin-creados sean identificables
+            c.execute("INSERT INTO user_tokens (username, token_hash, label) VALUES (?,?,?)",
+                      (body.username, _hash(token), "creado por admin"))
     return {"username": body.username, "role": body.role,
             **({} if not token else {"token": token, "note": "guardá este token: no se puede volver a leer"})}
 
@@ -2658,7 +2672,9 @@ def admin_regenerate_token(client_id: str):
         if not r:
             raise HTTPException(404, "no existe el cliente")
         c.execute("DELETE FROM user_tokens WHERE username=?", (client_id,))
-        c.execute("INSERT INTO user_tokens (username, token_hash) VALUES (?,?)", (client_id, _hash(token)))
+        # F-026: label para que el token regen-ado sea identificable
+        c.execute("INSERT INTO user_tokens (username, token_hash, label) VALUES (?,?,?)",
+                  (client_id, _hash(token), "regen admin"))
         c.execute("UPDATE users SET token_hash=NULL WHERE username=?", (client_id,))  # invalida la sesión web también
     return {"client_id": client_id, "token": token,
             "note": "guardá este token: TODOS los tokens anteriores (web y API) quedaron revocados"}
@@ -2697,6 +2713,9 @@ def admin_set_password(username: str, body: PasswordUpdate):
             raise HTTPException(404, "usuario no existe")
     return {"username": username, "ok": True}
 
+# F-028 (10/12): PUT registrado como alias de POST (patrón F-013): los scripts
+# que usan PUT recibían 405 Method Not Allowed.
+@app.put("/admin/users/{username}/ssh-key", dependencies=[Depends(admin_auth)])
 @app.post("/admin/users/{username}/ssh-key", dependencies=[Depends(admin_auth)])
 def admin_set_ssh_key(username: str, body: SSHKeyUpdate):
     if not _valid_ssh_keys(body.ssh_key):
@@ -4811,7 +4830,9 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
     # BEGIN IMMEDIATE + check de cuota + INSERT en la MISMA transacción.
     # Dos POST concurrentes del mismo cliente: el segundo ve la fila del
     # primero y falla si excede max_vms (antes: check-then-act racey).
-    for _attempt in range(3):
+    # F-027 (10/12): 3→6 intentos — bajo concurrencia alta (caos) los 3 intentos
+    # chocaban con filas en transición y devolvían 409 falso pese a haber vmid libres.
+    for _attempt in range(6):
         vmid = await _next_vmid(kind="qemu" if is_gpu else "lxc", node_id=node["id"])
         name = _sanitename(body.name, f"vm-{client['id']}-{vmid}")
         ip = f"{VM_NET_PREFIX}.{vmid - VM_ID_BASE + 2}/24"
@@ -4916,7 +4937,7 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
             await _release_gpu(mapping_id, node_id=node["id"])
             mapping_id = None
             gpu_model = None
-        await asyncio.sleep(0.3)
+        await asyncio.sleep(0.5)
     else:
         raise HTTPException(409, "no se pudo reservar un vmid libre (concurrencia alta)")
     # W3: despertar al worker en lugar de asyncio.create_task
@@ -5987,6 +6008,10 @@ def create_my_token(body: TokenCreate, client: dict = Depends(current_client)):
     token = secrets.token_urlsafe(32)
     label = _clean_token_label(body.label) or f"token {time.strftime('%Y-%m-%d')}"
     with db() as c:
+        # F-026: tope de tokens por usuario — evita crecimiento sin límite
+        n_tok = c.execute("SELECT COUNT(*) FROM user_tokens WHERE username=?", (client["id"],)).fetchone()[0]
+        if n_tok >= MAX_USER_TOKENS:
+            raise HTTPException(409, f"límite de {MAX_USER_TOKENS} tokens alcanzado — revocá uno en Configuración → Tokens API")
         c.execute("INSERT INTO user_tokens (username, token_hash, label) VALUES (?,?,?)",
                   (client["id"], _hash(token), label))
     return {"id": _hash(token), "label": label, "token": token}
@@ -6604,6 +6629,7 @@ def prometheus_metrics():
 
 # ─── Tickets / reportes de bugs ────────────────────────────────────────
 TICKET_STATUSES = ("open", "in_progress", "resolved", "closed")
+MAX_USER_TOKENS = 20  # F-026 (10/12): tope de tokens API por usuario (self-service)
 TICKET_CATEGORIES = ("bug", "cuenta", "recursos", "facturacion", "otro")
 
 def _migrate_tickets():
@@ -6899,6 +6925,18 @@ def admin_reply_ticket(tid: int, body: TicketReplyBody):
         c.execute("UPDATE tickets SET updated_at=datetime('now') WHERE id=?", (tid,))
         t = _load_ticket(c, tid)
     return t
+
+@app.delete("/admin/tickets/{tid}", dependencies=[Depends(admin_auth)])
+def admin_delete_ticket(tid: int):
+    # F-028 (10/12): antes no existía DELETE — los tickets cerrados quedaban
+    # para siempre (el caos 09/12 tuvo que cerrar con admin_note de workaround).
+    with db() as c:
+        t = _load_ticket(c, tid)
+        if not t:
+            raise HTTPException(404, "ticket no encontrado")
+        c.execute("DELETE FROM ticket_replies WHERE ticket_id=?", (tid,))
+        c.execute("DELETE FROM tickets WHERE id=?", (tid,))
+    return {"ok": True, "deleted": tid}
 
 
 # ═══════════════════════════════════════════════════════════════════════════

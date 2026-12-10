@@ -276,7 +276,7 @@ def main():
 
     # 1) python compile
     print("1. Python compile:")
-    for rel in ("app.py", "scheduler.py", "lifecycle.py", "tunnel.py", "containers.py", os.path.join("drivers", "incus.py"), os.path.join("cli", "nubecita.py"), os.path.join("scripts", "generate_sbom.py"), os.path.join("agent", "nubecita_agent.py"), os.path.join("worker", "inject_worker.py")):
+    for rel in ("app.py", "scheduler.py", "lifecycle.py", "tunnel.py", "containers.py", "autoscaler.py", "activator.py", "proxy.py", os.path.join("drivers", "incus.py"), os.path.join("cli", "nubecita.py"), os.path.join("scripts", "generate_sbom.py"), os.path.join("agent", "nubecita_agent.py"), os.path.join("worker", "inject_worker.py")):
         path = os.path.join(wt, rel)
         if not os.path.exists(path):
             continue

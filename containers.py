@@ -86,6 +86,11 @@ class DockerContainerDriver:
         replicas: int,
         port: int,
         client_id: str,
+        env: dict = None,
+        secrets: list = None,
+        command: list = None,
+        healthcheck_path: str = None,
+        registry_auth: dict = None,
     ) -> dict:
         created: list[str] = []
         ports: list[int] = []
@@ -102,9 +107,38 @@ class DockerContainerDriver:
                     "--label", f"nubecita.client={client_id}",
                     "--label", f"nubecita.image={image}",
                     "--label", f"nubecita.port={int(port)}",
-                    "-p", f"127.0.0.1::{int(port)}",
-                    image,
                 ]
+                
+                # Env vars
+                if env:
+                    for k, v in env.items():
+                        argv.extend(["-e", f"{k}={v}"])
+                
+                # Secrets (TODO: integrar con vault/secrets manager)
+                if secrets:
+                    for s in secrets:
+                        argv.extend(["-e", f"{s}_SECRET=PLACEHOLDER"])
+                
+                # Healthcheck
+                if healthcheck_path:
+                    argv.extend(["--health-cmd", f"curl -f http://localhost:{int(port)}{healthcheck_path} || exit 1"])
+                    argv.extend(["--health-interval", "30s"])
+                    argv.extend(["--health-timeout", "3s"])
+                    argv.extend(["--health-retries", "3"])
+                
+                # Port mapping
+                argv.extend(["-p", f"127.0.0.1::{int(port)}"])
+                
+                # Registry auth (TODO: implementar docker login)
+                # if registry_auth:
+                #     pass
+                
+                # Image
+                argv.append(image)
+                
+                # Command override
+                if command:
+                    argv.extend(command)
                 rc, out, err = await _run_cmd(argv, timeout=120.0)
                 if rc != 0:
                     raise ContainerError(502, f"docker_submit_failed: {err.strip()[:200]}")

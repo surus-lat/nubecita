@@ -1018,3 +1018,221 @@ def test_schedule_container_no_capacity():
 ---
 
 **Fin del RFC**
+
+---
+
+## Apéndice A: Diagrama de Flujo de Creación de Servicio
+
+```
+Usuario POST /service
+   │
+   ├─► 1. Validar cuota/saldo
+   │
+   ├─► 2. Scheduler.schedule_container(req)
+   │       ├─ Filtrar nodos online con containers_enabled=True
+   │       ├─ Hard filter: capacidad para >= 1 réplica
+   │       ├─ Score: federated < shared < wastes_gpu < ratio < id
+   │       └─► Decision: [(node_a, [0,1,2]), (node_b, [3,4])]
+   │
+   ├─► 3. FederatedContainerDriver.create_service()
+   │       │
+   │       ├─► Para cada (node_id, replica_indices):
+   │       │      │
+   │       │      ├─► Si gpus > 0: agent.claim_gpu() → mapping_id
+   │       │      │
+   │       │      └─► agent.container_create(job_id, replica_idx, image, cpu, ram_mb, port, env, gpus, mapping_id)
+   │       │             │
+   │       │             ├─ Agente en nodo remoto:
+   │       │             │   docker run --name nb-{job_id}-{replica_idx}
+   │       │             │              --cpus {cpu} --memory {ram_mb}m
+   │       │             │              --device /dev/nvidia{X} (si GPU)
+   │       │             │              -p 127.0.0.1::{port}  ← puerto dinámico
+   │       │             │              {image}
+   │       │             │
+   │       │             └─► {"container_id": "nb-srv123-2", "host_port": 32768, "status": "running"}
+   │       │
+   │       └─► Si falla alguna réplica: rollback completo (delete todas + release GPUs)
+   │
+   ├─► 4. Guardar en DB:
+   │       INSERT INTO services (job_id, user_id, image, cpu, ram_mb, port, gpus, spec_json)
+   │       INSERT INTO container_placements (job_id, replica_idx, node_id, cpu, ram_mb)
+   │
+   └─► 5. Respuesta: {"job_id": "srv-123", "status": "running", "placements": [...]}
+
+
+Cliente → HTTP GET https://srv-123.nubecita.surus.lat/api/status
+   │
+   ├─► Caddy ingress (nodo API)
+   │       │
+   │       ├─ Lookup: srv-123 → ¿qué réplica atender?
+   │       │   └─ Round-robin: replica 2 en node_b
+   │       │
+   │       └─► Opción A (simple): proxy directo a node_b:32768
+   │           Opción B (túnel): POST /internal/container_proxy/srv-123/2/api/status
+   │                                 └─► Envía msg WS al agente de node_b
+   │                                       └─► Agente hace HTTP a localhost:32768
+   │                                             └─► Respuesta via WS
+   │
+   └─► Respuesta al cliente: 200 OK + body
+```
+
+---
+
+## Apéndice B: Estructura de Datos
+
+### Tabla `services`
+
+| Column | Type | Description |
+|--------|------|-------------|
+| `job_id` | TEXT PK | ID único del servicio (ej: `srv-a1b2c3`) |
+| `user_id` | INTEGER FK | Dueño del servicio |
+| `image` | TEXT | Imagen Docker (ej: `nginx:alpine`) |
+| `cpu` | INTEGER | vCPUs por réplica |
+| `ram_mb` | INTEGER | RAM MB por réplica |
+| `port` | INTEGER | Puerto interno del contenedor |
+| `gpus` | INTEGER | GPUs por réplica (0 o 1) |
+| `spec_json` | TEXT | Spec completa como JSON (env, labels, etc) |
+| `created_at` | TEXT | Timestamp de creación |
+
+### Tabla `container_placements`
+
+| Column | Type | Description |
+|--------|------|-------------|
+| `id` | INTEGER PK | ID autoincremental |
+| `job_id` | TEXT FK | Servicio al que pertenece |
+| `replica_idx` | INTEGER | Índice de réplica (0, 1, 2...) |
+| `node_id` | TEXT FK | Nodo donde está desplegada |
+| `cpu` | INTEGER | vCPUs asignadas (copia para capacidad) |
+| `ram_mb` | INTEGER | RAM MB asignada (copia para capacidad) |
+| `created_at` | TEXT | Timestamp de creación |
+
+**Constraint**: `UNIQUE(job_id, replica_idx)` — cada réplica existe en UN solo nodo
+
+### Ejemplo: Servicio con 5 réplicas en 2 nodos
+
+```json
+// services
+{
+  "job_id": "srv-abc123",
+  "user_id": 42,
+  "image": "pytorch/pytorch:2.0-cuda11.8",
+  "cpu": 4,
+  "ram_mb": 8192,
+  "port": 8000,
+  "gpus": 1,
+  "spec_json": "{\"env\": {\"MODEL_PATH\": \"/models/llama-7b\"}, \"replicas\": 5}"
+}
+
+// container_placements
+[
+  {"job_id": "srv-abc123", "replica_idx": 0, "node_id": "node-gpu-1", "cpu": 4, "ram_mb": 8192},
+  {"job_id": "srv-abc123", "replica_idx": 1, "node_id": "node-gpu-1", "cpu": 4, "ram_mb": 8192},
+  {"job_id": "srv-abc123", "replica_idx": 2, "node_id": "node-gpu-2", "cpu": 4, "ram_mb": 8192},
+  {"job_id": "srv-abc123", "replica_idx": 3, "node_id": "node-gpu-2", "cpu": 4, "ram_mb": 8192},
+  {"job_id": "srv-abc123", "replica_idx": 4, "node_id": "node-cpu-3", "cpu": 4, "ram_mb": 8192}
+]
+```
+
+**Query capacidad usada en node-gpu-1**:
+```sql
+SELECT SUM(cpu), SUM(ram_mb) 
+FROM container_placements 
+WHERE node_id = 'node-gpu-1';
+-- Result: (8, 16384) → 2 réplicas × 4 CPU × 8GB
+```
+
+---
+
+## Apéndice C: Checklist de Implementación
+
+### Scheduler (`scheduler.py`)
+- [ ] `ContainerRequest` dataclass
+- [ ] `ContainerDecision` dataclass  
+- [ ] `schedule_container()` función principal
+- [ ] `hard_filter_container()` validación por nodo
+- [ ] `node_capacity_for_replicas()` cálculo de fit
+- [ ] `score_container()` scoring para bin-pack
+- [ ] Tests unitarios en `test_elastic_multinode.py`
+
+### Agente (`nubecita_agent.py`)
+- [ ] `container_create()` handler
+- [ ] `container_delete()` handler
+- [ ] `container_scale()` handler
+- [ ] `container_stats()` handler con métricas CPU/RAM
+- [ ] Integración GPU claim/release en `container_create()`
+- [ ] Extender heartbeat con `containers_enabled` flag
+- [ ] Handler WS para `http_forward` (Fase 3 red overlay)
+- [ ] Tests de integración con Docker local
+
+### Driver Federado (`drivers/federated_containers.py`)
+- [ ] `FederatedContainerDriver` clase base
+- [ ] `create_service()` con rollback en fallo
+- [ ] `delete_service()` broadcast a todos los nodos
+- [ ] `scale_service()` con re-schedule
+- [ ] `stats()` agregación de métricas
+- [ ] Helpers privados (`_get_service_placements`, `_get_service_spec`, `_build_candidates`, `_apply_placement_diff`)
+- [ ] Tests con mock agents
+
+### API (`app.py`)
+- [ ] Migraciones DB (tablas `services`, `container_placements`)
+- [ ] Modificar `POST /service` para usar `FederatedContainerDriver`
+- [ ] Modificar `DELETE /service/{job_id}` para federated delete
+- [ ] Nuevo endpoint `POST /service/{job_id}/scale` para scaling
+- [ ] Nuevo endpoint `GET /service/{job_id}/stats` para métricas
+- [ ] Integrar `schedule_container()` en flujo de creación
+- [ ] Permitir `gpus` en body de `POST /service`
+
+### Frontend (`web-react/ResourceLaunchWizard.tsx`)
+- [ ] Remover bloqueo de GPU para servicios (línea 319)
+- [ ] Agregar warning para servicios con GPU
+- [ ] Mostrar placements por nodo en UI de servicio creado
+- [ ] Mostrar métricas por réplica en vista de stats
+
+### Red Overlay (Fase 1 simple)
+- [ ] Modificar `container_create()` para exponer en `0.0.0.0` en vez de `127.0.0.1`
+- [ ] Configurar Caddy para round-robin DNS a nodos
+- [ ] Tests de conectividad end-to-end
+
+### CI/CD
+- [ ] Gate de CI ejecuta `test_elastic_multinode.py`
+- [ ] Smoke test en staging con 3 nodos
+- [ ] Docs de operación en `docs/elastic-multinode-ops.md`
+
+---
+
+## Apéndice D: Decisiones de Diseño
+
+### ¿Por qué no usar Kubernetes?
+
+**Pros de K8s**: scheduler maduro, service mesh, HPA, persistent volumes, ecosystem gigante.
+
+**Contras**: 
+- Complejidad operacional (control plane, etcd, kubelet, CNI)
+- Overhead de recursos (mínimo ~2GB RAM para control plane)
+- Lock-in a paradigma K8s (CRDs, operators)
+- Nubecita es didáctico: preferimos componentes entendibles por estudiantes
+
+**Decisión**: construir un scheduler simple y específico para nubecita, con SQLite como estado. Si crece, migrar a K8s será una opción.
+
+### ¿Por qué túnel HTTP en vez de WireGuard?
+
+**Pros de WireGuard**: performance, simplicidad de red L3.
+
+**Contras**:
+- Requiere permisos de admin en nodos para crear interfaces
+- NAT traversal complejo sin STUN/relay
+- Agentes ya tienen un túnel WS persistente con la API
+
+**Decisión**: reusar el túnel WS existente para HTTP forwarding. Si la latencia es un problema, migrar a WireGuard en Fase 2.
+
+### ¿Por qué bin-packing por defecto en vez de spread?
+
+**Bin-packing** maximiza utilización (llenar nodos antes de usar nuevos), ideal para compute compartido.
+
+**Spread (anti-affinity)** maximiza disponibilidad (réplicas en nodos diferentes), ideal para servicios críticos.
+
+**Decisión**: bin-packing por defecto (costo), anti-affinity opt-in via flag `anti_affinity=True` en el scheduler.
+
+---
+
+**Fin del RFC extendido**

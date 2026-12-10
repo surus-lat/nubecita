@@ -2277,6 +2277,46 @@ def admin_auth(authorization: str = Header(default="")):
     if authorization != f"Bearer {ADMIN_TOKEN}":
         raise HTTPException(403, "invalid admin token")
 
+# ─── Validación de claves públicas SSH (F-022/F-023, caos 09/12) ───────────
+# PVE rechaza en cloud-init cualquier clave que no sea "<algoritmo> <base64>"
+# válida: una clave placeholder (p.ej. "ssh-rsa AAAA") hace fallar el
+# provisioning de VMs GPU EN BACKGROUND (fila 'failed' + drift en el ledger).
+# Validar al cargar la clave y antes de provisionar da un 4xx accionable.
+_SSH_KEY_ALGS = frozenset((
+    "ssh-ed25519", "ssh-rsa", "ssh-dss",
+    "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521",
+    "sk-ssh-ed25519@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com",
+))
+
+def _valid_ssh_keys(s: str) -> bool:
+    """True si s está vacía o CADA línea no vacía es una clave pública SSH
+    con formato '<algoritmo conocido> <base64 largo> [comentario]'."""
+    for line in (s or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = line.split()
+        if len(parts) < 2 or parts[0] not in _SSH_KEY_ALGS:
+            return False
+        blob = parts[1]
+        if len(blob) < 60 or not re.fullmatch(r"[A-Za-z0-9+/=]+", blob):
+            return False
+    return True
+
+_SSH_KEY_ERR = ("clave SSH inválida: cada línea debe ser '<algoritmo> <base64>' "
+                "(p.ej. ssh-ed25519 AAAAC3Nz... con un comentario opcional)")
+
+def _client_ip(request) -> str:
+    """IP real del cliente para rate-limits (F-011). Detrás del tunnel de
+    Cloudflare uvicorn ve SIEMPRE la IP del conector: sin este header todos
+    los usuarios compartirían el mismo contador (un login exitoso de cualquier
+    usuario reseteaba el intento de todos). CF-Connecting-IP la fija el borde
+    de Cloudflare y no es forgeable desde el internet público."""
+    cip = (request.headers.get("cf-connecting-ip") or "").strip()
+    if cip:
+        return cip
+    return request.client.host if request.client else ""
+
 WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
 # Landing pública (website/public): un solo sitio con la consola.
 #   /          -> landing (si no está deployada, cae a la consola: nada se rompe)
@@ -2394,7 +2434,7 @@ def _login_rate_reset(host: str) -> None:
 @app.post("/api/login")
 def web_login(body: LoginReq, request: Request):
     import hashlib
-    host = request.client.host if request.client else ""
+    host = _client_ip(request)
     _login_rate_check(host)
     with db() as c:
         row = c.execute("SELECT * FROM users WHERE username=?", (body.username,)).fetchone()
@@ -2553,6 +2593,8 @@ def admin_create_user(body: UserCreate):
     import hashlib
     if body.role not in ("admin", "client"):
         raise HTTPException(400, "role debe ser 'admin' o 'client'")
+    if body.ssh_key and not _valid_ssh_keys(body.ssh_key):
+        raise HTTPException(422, _SSH_KEY_ERR)
     if body.role == "client":
         if len(body.password) < 8:
             raise HTTPException(400, "contraseña mínima 8 caracteres")
@@ -2581,6 +2623,8 @@ def admin_create_user(body: UserCreate):
 @app.post("/admin/clients", dependencies=[Depends(admin_auth)], include_in_schema=False)
 def legacy_create_client(body: AdminCreateClient):
     # compat: crea usuario client con token
+    if body.ssh_key and not _valid_ssh_keys(body.ssh_key):
+        raise HTTPException(422, _SSH_KEY_ERR)
     import hashlib
     pw = secrets.token_urlsafe(12)
     token = secrets.token_urlsafe(32)
@@ -2655,6 +2699,8 @@ def admin_set_password(username: str, body: PasswordUpdate):
 
 @app.post("/admin/users/{username}/ssh-key", dependencies=[Depends(admin_auth)])
 def admin_set_ssh_key(username: str, body: SSHKeyUpdate):
+    if not _valid_ssh_keys(body.ssh_key):
+        raise HTTPException(422, _SSH_KEY_ERR)
     with db() as c:
         r = c.execute("UPDATE users SET ssh_key=? WHERE username=? AND role='client'", (body.ssh_key, username))
         if r.rowcount == 0:
@@ -4698,6 +4744,42 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
         raise HTTPException(400, "las VMs con GPU arrancan desde un template de 8GB "
                                  "(incluye el driver) y no se puede achicar el disco: "
                                  "elegí 8GB o más")
+    if is_gpu:
+        # F-008 (caos 09/12): un gpu_model inexistente caía en fallback
+        # silencioso a otra GPU y el ledger guardaba el modelo REAL, no el
+        # pedido. Validar ANTES de provisionar — best-effort con conocimiento
+        # POSITIVO: si ninguna fuente de inventario responde (o no hay modelos
+        # conocidos), NO se rechaza (el scheduler/driver falla después); sólo
+        # 422 cuando sabemos que el modelo no existe en ningún nodo.
+        if body.gpu_model:
+            models, known = set(), False
+            try:
+                inv = await gpu_inventory()  # pve-1 (DriverError ya catcheado adentro)
+                known = True
+                models |= {g.get("model") for g in inv if g.get("model")}
+            except Exception:
+                pass
+            try:
+                with db() as c:
+                    for (capj,) in c.execute(
+                            "SELECT free_capacity_json FROM agent_inventory WHERE last_seen>=?",
+                            (time.time() - 600,)).fetchall():
+                        known = True
+                        models |= {g.get("model") for g in
+                                   json.loads(capj or "{}").get("gpus", []) if g.get("model")}
+            except Exception:
+                pass
+            if known and models and body.gpu_model not in models:
+                raise HTTPException(422, f"modelo de GPU inexistente: {body.gpu_model} "
+                                         f"(conocidos: {', '.join(sorted(models))})")
+        # F-022: la clave SSH del usuario va a cloud-init en el camino QEMU/GPU;
+        # una clave inválida hace fallar el provisioning EN BACKGROUND (fila
+        # 'failed' + drift). Fallar acá, síncrono, con un 422 accionable.
+        ukey = (client.get("ssh_key") or "").strip()
+        if ukey and not _valid_ssh_keys(ukey):
+            raise HTTPException(422, "tu clave SSH configurada es inválida y las VMs con "
+                                     "GPU la rechazan: corrígela en Configuración → Mis "
+                                     "claves SSH antes de crear")
     est = vm_hourly_cost(body.cpu, body.ram_gb * 1024, body.disk_gb, gpu=1 if is_gpu else 0,
                          gpu_model=body.gpu_model or "")
     if _user_credits(client["id"]) < est:
@@ -5238,13 +5320,29 @@ async def client_vm_stop(vmid: int, client: dict = Depends(current_client)):
     """Detiene una VM del cliente (idempotente: ya parada → devuelve el estado)."""
     return await _admin_vm_action(vmid, "stop", client_id=client["id"])
 
+@app.get("/vm/{vmid}")
+def get_vm(vmid: int, client: dict = Depends(current_client)):
+    """F-020 (caos 09/12): fetch por id — antes sólo existía la lista y este
+    par devolvía 405. Solo la fila del propio cliente (no hay IDOR posible).
+    Sin filtro de status en el SQL (invariante w27: ningún lector con
+    status!='deleted' trata 'failed' como vivo); deleted se rechaza en
+    código y una fila 'failed' se devuelve con su status real."""
+    with db() as c:
+        r = c.execute("SELECT rowid AS rid, * FROM resources WHERE client_id=? AND kind='vm' AND ref_id=? ORDER BY (status='deleted') ASC, (status='failed') ASC, rowid DESC LIMIT 1",
+                      (client["id"], str(vmid))).fetchone()
+    if not r or r["status"] == "deleted":
+        raise HTTPException(404, "VM no encontrada")
+    d = dict(r)
+    d.pop("rid", None)
+    return d
+
 @app.delete("/vm/{vmid}")
 async def delete_vm(vmid: int, client: dict = Depends(current_client)):
     with db() as c:
         # FIX red team 04/12: aceptar filas 'failed' (la entidad ya fue destruida
         # por el rollback; ensure_gone es idempotente con ausencia). Orden: la fila
         # VIVA del vmid manda sobre una 'failed' vieja del mismo vmid reciclado.
-        r = c.execute("SELECT * FROM resources WHERE client_id=? AND kind='vm' AND ref_id=? AND status IN ('provisioning','running','stopped','paused','deleting','failed') ORDER BY (status='failed') ASC, rowid DESC LIMIT 1",
+        r = c.execute("SELECT rowid AS rid, * FROM resources WHERE client_id=? AND kind='vm' AND ref_id=? AND status IN ('provisioning','running','stopped','paused','deleting','failed') ORDER BY (status='failed') ASC, rowid DESC LIMIT 1",
                       (client["id"], str(vmid))).fetchone()
     if not r:
         raise HTTPException(404, "VM no pertenece a este cliente")
@@ -5288,17 +5386,27 @@ async def delete_vm(vmid: int, client: dict = Depends(current_client)):
         # A-7: usar lifecycle con CAS; delete_request desde running/stopped -> deleting -> deleted
         # Como ya hicimos el destroy en el backend, usamos delete_complete directo si está en deleting
         # o force_delete si está en otro estado
-        cur_row = c.execute("SELECT rowid AS rid, status FROM resources WHERE client_id=? AND ref_id=? AND kind='vm'"
-                            " ORDER BY rowid DESC LIMIT 1",
-                            (client["id"], str(vmid))).fetchone()
-        drid = cur_row["rid"] if cur_row else -1
-        if cur_row and cur_row["status"] == "deleting":
+        # FIX caos 09/12: usar el rowid de la fila PROCESADA arriba (antes se
+        # re-seleccionaba con ORDER BY rowid DESC y con ref_ids reciclados la
+        # transición caía sobre OTRA fila del mismo ref_id).
+        drid = r["rid"]
+        if r["status"] == "deleting":
             lifecycle.transition(c, client_id=client["id"], kind="vm", ref_id=str(vmid),
                                  event="delete_complete", expected="deleting", rowid=drid)
         else:
             # Forzar a deleted (ya destruimos en el backend)
             lifecycle.transition(c, client_id=client["id"], kind="vm", ref_id=str(vmid),
                                  event="force_delete", rowid=drid)
+        # F-022(3): cerrar filas 'failed' STALE del mismo ref_id (reintentos
+        # reciclados viejos): su VM ya no existe; vivas en el ledger sólo
+        # ensuciaban /admin/resources con drift falso. Vía lifecycle (ratchet
+        # F-4: 0 UPDATE ... SET status fuera de lifecycle.py).
+        stale = [x["rid"] for x in c.execute(
+            "SELECT rowid AS rid FROM resources WHERE client_id=? AND kind='vm' AND ref_id=? AND status='failed' AND rowid!=?",
+            (client["id"], str(vmid), drid)).fetchall()]
+        for srid in stale:
+            lifecycle.transition(c, client_id=client["id"], kind="vm", ref_id=str(vmid),
+                                 event="force_delete", rowid=srid)
         # FIX red team 30/11: el estado de billing vive fuera de resources
         c.execute("DELETE FROM credit_billing WHERE ref_key=?", (f"vm:{vmid}",))
     return {"vmid": vmid, "status": "deleted"}
@@ -5438,6 +5546,16 @@ async def list_services(client: dict = Depends(current_client)):
                 d["ports"] = []
         out.append(d)
     return out
+
+@app.get("/service/{job_id}")
+def get_service(job_id: str, client: dict = Depends(current_client)):
+    """F-020 (caos 09/12): fetch por id — antes 405."""
+    with db() as c:
+        r = c.execute("SELECT * FROM resources WHERE client_id=? AND kind='container' AND ref_id=? AND status!='deleted' ORDER BY rowid DESC LIMIT 1",
+                      (client["id"], job_id)).fetchone()
+    if not r:
+        raise HTTPException(404, "servicio no encontrado")
+    return dict(r)
 
 @app.delete("/service/{job_id}")
 async def delete_service(job_id: str, client: dict = Depends(current_client)):
@@ -5905,10 +6023,8 @@ class SSHKeysUpdate(BaseModel):
 @app.put("/me/ssh-keys")
 def update_ssh_keys(body: SSHKeysUpdate, client: dict = Depends(current_client)):
     key = body.ssh_key.strip()
-    for line in key.splitlines():
-        line = line.strip()
-        if line and not (line.startswith("ssh-") or line.startswith("ecdsa-") or line.startswith("sk-")):
-            raise HTTPException(400, "línea inválida: debe ser una clave pública SSH (una por línea)")
+    if not _valid_ssh_keys(key):
+        raise HTTPException(422, _SSH_KEY_ERR)
     with db() as c:
         c.execute("UPDATE users SET ssh_key=? WHERE username=?", (key, client["id"]))
     return {"ok": True, "n_keys": len([l for l in key.splitlines() if l.strip()])}

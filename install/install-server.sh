@@ -31,10 +31,12 @@ if [[ -d "${APP_DIR}/.git" ]]; then
   git -C "$APP_DIR" fetch --depth 1 origin "$BRANCH"
   git -C "$APP_DIR" checkout -q "$BRANCH"
   git -C "$APP_DIR" reset --hard "origin/${BRANCH}"
+  git -C "$APP_DIR" submodule update --init
 elif [[ -f "./app.py" && -f "./requirements.txt" ]]; then
   cp -a . "$APP_DIR/"
 else
   git clone --depth 1 --branch "$BRANCH" "$REPO_URL" "$APP_DIR"
+  git -C "$APP_DIR" submodule update --init
 fi
 
 echo "[3/5] Creando virtualenv e instalando requerimientos Python..."

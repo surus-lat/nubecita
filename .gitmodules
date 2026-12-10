@@ -1,0 +1,3 @@
+[submodule "gpu-mux"]
+	path = gpu-mux
+	url = https://github.com/surus-lat/gpu-mux.git

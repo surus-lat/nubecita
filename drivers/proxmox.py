@@ -677,6 +677,26 @@ class ProxmoxDriver:
         """Configura una VM/LXC existente."""
         return await self._post(f"/nodes/{self._node_name}/{kind}/{vmid}/config", data)
 
+    async def provision_two_pass_qemu(self, spec: object) -> dict:
+        """Ejecuta la secuencia PVE de 2 pasadas para VM bare-metal / passthrough.
+
+        1) POST /nodes/{node}/qemu (create_payload)
+        2) POST /nodes/{node}/qemu/{vmid}/config (bios=ovmf, machine=q35, hostpci0, serial0)
+        """
+        create_res = await self._post(
+            f"/nodes/{self._node_name}/qemu", dict(spec.create_payload)
+        )
+        upid = create_res.get("data")
+        if isinstance(upid, str) and upid.startswith("UPID:"):
+            await self.wait_task(upid, timeout=120)
+        cfg_res = await self.configure(int(spec.vmid), "qemu", dict(spec.config_payload))
+        return {
+            "vmid": int(spec.vmid),
+            "iso_storage_relpath": str(spec.iso_storage_relpath),
+            "create": create_res,
+            "config": cfg_res,
+        }
+
     async def export_vm(self, vmid: int, kind: str = "", dest_path: Optional[str] = None) -> dict:
         """Genera backup vzdump exportable de una VM/LXC Proxmox (tested exit capability)."""
         k = kind or await self.detect_kind(vmid, "qemu")

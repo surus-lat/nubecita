@@ -43,6 +43,24 @@ import scheduler  # placement de recursos (modulo puro, test_scheduler.py)
 import lifecycle  # máquina de estados del ciclo de vida (lifecycle.py)
 import drivers    # abstracción de backends (W2)
 import jobqueue   # cola durable de provisioning (W3)
+from runtimes import (
+    AcceleratorSpec,
+    FirmwareSpec,
+    ModelArtifactResolver,
+    ModelManifest,
+    RuntimeNotEligible,
+    RuntimePlanner,
+    catalog_requirements_matrix,
+    default_engine_registry,
+    infer_gpu_and_shm,
+    infer_pipeline_tag,
+)
+from runtimes.contracts import NodeRuntimeView
+_GPU_MUX_SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gpu-mux", "src")
+if _GPU_MUX_SRC not in sys.path:
+    sys.path.insert(0, _GPU_MUX_SRC)
+from gpu_mux.contracts import EndpointSlot, GpuHostLease, LeaseNotEligible, LeasePolicy, SlotQuota
+from gpu_mux.planner import BestFitLeasePlanner
 import federation # federación P2P entre nubecitas (W7)
 import tunnel     # túnel SSH/TCP saliente sobre WebSocket para agentes (F2)
 import containers # drivers de contenedores sin dependencia obligatoria de Nomad
@@ -8064,6 +8082,485 @@ async def _cleanup_abandoned_delegations(log):
                 (delegation_id,)
             )
 
+
+
+
+# ─── Endpoints LLM / DL Catalog (Issue #19) ──────────────────────────────
+_RUNTIME_REGISTRY = default_engine_registry()
+_RUNTIME_PLANNER = RuntimePlanner(_RUNTIME_REGISTRY)
+_LEASE_PLANNER = BestFitLeasePlanner(_RUNTIME_REGISTRY)
+_MODEL_RESOLVER = ModelArtifactResolver()
+
+
+def _ensure_llm_endpoints_table(c) -> None:
+    c.execute("""CREATE TABLE IF NOT EXISTS llm_endpoints (
+        id TEXT PRIMARY KEY,
+        client_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        model_id TEXT NOT NULL,
+        pipeline_tag TEXT NOT NULL DEFAULT 'text-generation',
+        api_endpoint TEXT NOT NULL DEFAULT '/v1/chat/completions',
+        engine_id TEXT NOT NULL,
+        achieved_tier TEXT NOT NULL DEFAULT 'T1',
+        fallback_used INTEGER NOT NULL DEFAULT 0,
+        fallback_reason TEXT NOT NULL DEFAULT '',
+        os_disk_gb INTEGER NOT NULL DEFAULT 0,
+        min_gpus INTEGER NOT NULL DEFAULT 1,
+        shm_mb INTEGER NOT NULL DEFAULT 0,
+        quantization TEXT NOT NULL DEFAULT 'Q8_0',
+        status TEXT NOT NULL DEFAULT 'provisioning',
+        placement_action TEXT NOT NULL DEFAULT '',
+        lease_id TEXT NOT NULL DEFAULT '',
+        slot_id INTEGER NOT NULL DEFAULT -1,
+        vram_quota_mb INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT DEFAULT (datetime('now'))
+    )""")
+    c.execute("""CREATE TABLE IF NOT EXISTS gpu_leases (
+        lease_id TEXT PRIMARY KEY, node_id TEXT NOT NULL, engine_id TEXT NOT NULL,
+        boot_mode TEXT NOT NULL, pcie_addrs TEXT NOT NULL DEFAULT '[]',
+        system_reserve_mb INTEGER NOT NULL DEFAULT 0, max_slots INTEGER NOT NULL DEFAULT 8,
+        exclusive INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'READY',
+        api_port INTEGER NOT NULL DEFAULT 8080, idle_since_epoch REAL,
+        created_at TEXT DEFAULT (datetime('now'))
+    )""")
+    _cols = {r[1] for r in c.execute("PRAGMA table_info(llm_endpoints)").fetchall()}
+    for _col, _ddl in [("placement_action", "TEXT NOT NULL DEFAULT ''"), ("lease_id", "TEXT NOT NULL DEFAULT ''"), ("slot_id", "INTEGER NOT NULL DEFAULT -1"), ("vram_quota_mb", "INTEGER NOT NULL DEFAULT 0")]:
+        if _col not in _cols:
+            c.execute(f"ALTER TABLE llm_endpoints ADD COLUMN {_col} {_ddl}")
+
+
+
+def _load_active_leases(c, nodes) -> list:
+    """Reconstruye GpuHostLease activos desde SQLite (gpu_leases + slots de llm_endpoints)."""
+    _ensure_llm_endpoints_table(c)
+    acc_by_addr = {}
+    for n in nodes or []:
+        for a in n.accelerators:
+            if getattr(a, "pcie_addr", ""):
+                acc_by_addr[(n.node_id, a.pcie_addr)] = a
+    rows = c.execute("SELECT * FROM gpu_leases WHERE state!='RELEASED'").fetchall()
+    leases = []
+    for r in rows:
+        d = dict(r)
+        addrs = json.loads(d.get("pcie_addrs") or "[]")
+        accs = tuple(acc_by_addr.get((d["node_id"], a)) for a in addrs)
+        accs = tuple(a for a in accs if a is not None)
+        if not accs:
+            continue
+        srows = c.execute(
+            "SELECT * FROM llm_endpoints WHERE lease_id=? AND status!='deleted' AND slot_id>=0",
+            (d["lease_id"],),
+        ).fetchall()
+        slots = tuple(
+            EndpointSlot(
+                slot_id=int(s["slot_id"]),
+                endpoint_id=str(s["id"]),
+                model_id=str(s["model_id"]),
+                family="",
+                quota=SlotQuota(weights_mb=int(s["vram_quota_mb"] or 0), kv_cache_mb=0, scratch_mb=0, gmmu_guard_mb=0),
+                context_length=8192,
+            )
+            for s in srows
+        )
+        leases.append(
+            GpuHostLease(
+                lease_id=d["lease_id"], node_id=d["node_id"], engine_id=d["engine_id"],
+                boot_mode=d["boot_mode"], accelerators=accs,
+                system_reserve_mb=int(d["system_reserve_mb"] or 0),
+                max_slots=int(d["max_slots"] or 8), exclusive=bool(d["exclusive"]),
+                state=d["state"] if d["state"] in ("BOOTING", "READY", "DRAINING") else "READY",
+                api_port=int(d["api_port"] or 8080), slots=slots,
+                idle_since_epoch=d["idle_since_epoch"],
+            )
+        )
+    return leases
+
+
+def _persist_lease(c, lease) -> None:
+    """Persiste un GpuHostLease clampeando slots/exclusividad según el engine registrado."""
+    if lease is None:
+        return
+    try:
+        eng = _RUNTIME_REGISTRY.get(lease.engine_id)
+    except Exception:
+        eng = None
+    max_slots = min(int(lease.max_slots), int(eng.max_slots)) if eng is not None else int(lease.max_slots)
+    exclusive = bool(lease.exclusive or (eng is not None and int(eng.max_slots) <= 1))
+    state = "READY" if lease.state == "BOOTING" else lease.state
+    c.execute(
+        """INSERT OR REPLACE INTO gpu_leases
+           (lease_id, node_id, engine_id, boot_mode, pcie_addrs, system_reserve_mb, max_slots, exclusive, state, api_port, idle_since_epoch)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+        (
+            lease.lease_id, lease.node_id, lease.engine_id, lease.boot_mode,
+            json.dumps(list(lease.pcie_addrs)), int(lease.system_reserve_mb),
+            max_slots, 1 if exclusive else 0, state, int(lease.api_port or 8080),
+            lease.idle_since_epoch,
+        ),
+    )
+
+
+def _lease_plan_to_dict(plan) -> dict:
+    eng = None
+    try:
+        eng = _RUNTIME_REGISTRY.get(plan.engine_id)
+    except Exception:
+        pass
+    return {
+        "engine_id": plan.engine_id,
+        "achieved_tier": plan.achieved_tier,
+        "node_id": plan.node_id,
+        "fallback_used": bool(getattr(plan, "fallback_used", False)),
+        "fallback_reason": plan.reason,
+        "placement_action": plan.action,
+        "lease_id": plan.lease.lease_id if plan.lease else "",
+        "slot_id": plan.slot.slot_id if plan.slot else -1,
+        "vram_quota_mb": int(plan.quota.total_mb) if plan.quota else 0,
+        "evict_lease_ids": list(plan.evict_lease_ids or ()),
+        "os_disk_gb": int(eng.overhead_os_disk_gb) if eng is not None else 0,
+        "launch_spec": {
+            "boot_mode": plan.lease.boot_mode if plan.lease else (eng.boot_mode if eng else ""),
+            "os_disk_gb": int(eng.overhead_os_disk_gb) if eng is not None else 0,
+            "cpu": int(eng.overhead_cpu) if eng is not None else 0,
+            "ram_mb": int(eng.overhead_ram_mb) if eng is not None else 0,
+            "machine_type": eng.machine_type if eng is not None else "q35",
+            "firmware": eng.firmware if eng is not None else "none",
+            "nic_model": eng.nic_model if eng is not None else "virtio-net",
+            "api_port": int(plan.lease.api_port) if plan.lease else (int(eng.api_port) if eng else 8080),
+        },
+    }
+
+
+async def _cluster_runtime_nodes() -> list[NodeRuntimeView]:
+    """Construye la vista de nodos elegibles desde gpu_inventory() + CPU bare-metal."""
+    inv = await gpu_inventory()
+    accs: list[AcceleratorSpec] = [
+        AcceleratorSpec(
+            vendor="cpu",
+            arch_family="x86_64_avx2",
+            model="AMD EPYC 7352",
+            vram_mb=32768,
+        )
+    ]
+    for g in inv:
+        if g.get("dead") or g.get("in_use_by"):
+            continue
+        model_name = str(g.get("model") or "GPU")
+        vram_mb = 24576 if ("A5000" in model_name or "3090" in model_name or "4090" in model_name) else 16384
+        accs.append(
+            AcceleratorSpec(
+                vendor="nvidia",
+                arch_family="ampere",
+                model=model_name,
+                compute_cap="8.6",
+                vram_mb=vram_mb,
+                pcie_addr=str(g.get("addr") or ""),
+                firmware=FirmwareSpec(gsp_version="610.43.02" if "A5000" in model_name else "", nvrm_abi="590.48.01"),
+            )
+        )
+    return [
+        NodeRuntimeView(
+            node_id="pve-1",
+            online=True,
+            free_cpu=16,
+            free_ram_mb=65536,
+            free_disk_gb=200,
+            accelerators=tuple(accs),
+            supported_boot_modes=frozenset({"uefi-baremetal", "multiboot-baremetal", "oci-container", "linux-microvm", "linux-vm"}),
+            supported_deliveries=frozenset({"embedded-iso-block", "host-cache-block", "oci-volume", "http-put", "nbd-http-stream"}),
+        )
+    ]
+
+
+def _manifest_to_dict(m: ModelManifest) -> dict:
+    return {
+        "source": m.source,
+        "model_id": m.model_id,
+        "family": m.family,
+        "architecture": m.architecture,
+        "artifact_format": m.artifact_format,
+        "quantization": m.quantization,
+        "artifact_url": m.artifact_url,
+        "sha256": m.sha256,
+        "size_bytes": m.size_bytes,
+        "estimated_vram_mb": m.estimated_vram_mb,
+        "context_length": m.context_length,
+        "pipeline_tag": m.pipeline_tag,
+        "requires_mmproj": m.requires_mmproj,
+        "gated": m.gated,
+        "min_gpus": m.min_gpus,
+        "shm_mb": m.shm_mb,
+        "api_endpoint": m.api_endpoint,
+    }
+
+
+def _plan_to_dict(plan) -> dict:
+    return {
+        "engine_id": plan.engine_id,
+        "achieved_tier": plan.achieved_tier,
+        "node_id": plan.node_id,
+        "fallback_used": plan.fallback_used,
+        "fallback_reason": plan.reason,
+        "launch_spec": {
+            "boot_mode": plan.launch_spec.boot_mode,
+            "os_disk_gb": _os_disk,
+            "cpu": plan.launch_spec.cpu,
+            "ram_mb": plan.launch_spec.ram_mb,
+            "machine_type": plan.launch_spec.machine_type,
+            "firmware": plan.launch_spec.firmware,
+            "nic_model": plan.launch_spec.nic_model,
+            "api_port": plan.launch_spec.api_port,
+        },
+        "weight_delivery": {
+            "strategy": plan.weight_delivery.strategy,
+            "uri": plan.weight_delivery.uri,
+            "sha256": plan.weight_delivery.sha256,
+            "readonly": plan.weight_delivery.readonly,
+            "pve_storage_subdir": plan.weight_delivery.pve_storage_subdir,
+        },
+    }
+
+
+class EndpointCreateReq(BaseModel):
+    model_id: str
+    name: str = ""
+    quant: str = "Q8_0"
+    engine: str = "auto"
+    required_tier: str = "T1"
+    pipeline_tag: str = ""
+    artifact_format: str = ""
+    size_bytes: int = 0
+    estimated_vram_mb: int = 0
+    requires_mmproj: bool = False
+    gated: bool = False
+
+
+@app.get("/runtimes")
+def list_runtimes():
+    """Lista motores registrados y matriz de requerimientos del catálogo DL."""
+    return {
+        "engines": [
+            {
+                "engine_id": e.engine_id,
+                "boot_mode": e.boot_mode,
+                "supported_formats": list(e.supported_formats),
+                "supported_pipelines": list(e.supported_pipelines),
+                "supports_mmproj": e.supports_mmproj,
+                "max_gpus": e.max_gpus,
+                "max_slots": getattr(e, "max_slots", 1),
+                "overhead_os_disk_gb": e.overhead_os_disk_gb,
+                "preferred_delivery": e.preferred_delivery,
+                "priority": e.priority,
+            }
+            for e in _RUNTIME_REGISTRY.ordered()
+        ],
+        "catalog_requirements": catalog_requirements_matrix(),
+    }
+
+
+@app.get("/models/resolve")
+async def resolve_model_endpoint(
+    id: str,
+    quant: str = "Q8_0",
+    required_tier: str = "T1",
+    engine: str = "auto",
+):
+    """Pre-flight empírico de un modelo HF/ModelScope contra el RuntimePlanner."""
+    try:
+        manifest = await _MODEL_RESOLVER.resolve(id, preferred_quant=quant)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except Exception as exc:
+        raise HTTPException(502, f"no se pudo resolver el modelo {id}: {exc}")
+
+    nodes = await _cluster_runtime_nodes()
+    plan_dict = None
+    eligibility_error = ""
+    try:
+        tier = "T0" if required_tier == "T0" else "T1"
+        with db() as _c:
+            _active = _load_active_leases(_c, nodes)
+        _lp = _LEASE_PLANNER.plan_endpoint("ep-preview", manifest, nodes, active_leases=_active, requested_engine=engine, required_tier=tier)
+        plan_dict = _lease_plan_to_dict(_lp)
+    except LeaseNotEligible as exc:
+        eligibility_error = "; ".join(exc.reasons) if getattr(exc, "reasons", None) else str(exc)
+    except RuntimeNotEligible as exc:
+        eligibility_error = str(exc)
+
+    req_row = next(
+        (r for r in catalog_requirements_matrix() if r["pipeline"] == manifest.pipeline_tag),
+        None,
+    )
+    return {
+        "manifest": _manifest_to_dict(manifest),
+        "plan": plan_dict,
+        "eligibility_error": eligibility_error,
+        "catalog_requirement": req_row,
+    }
+
+
+@app.post("/endpoints")
+async def create_llm_endpoint(body: EndpointCreateReq, client: dict = Depends(current_client)):
+    """Lanza un endpoint de inferencia usando RuntimePlanner + políticas T0/T1."""
+    if not body.model_id or "/" not in body.model_id:
+        raise HTTPException(400, "model_id inválido (esperado owner/repo)")
+
+    if body.size_bytes > 0 and body.artifact_format:
+        pipeline = infer_pipeline_tag(body.model_id, body.pipeline_tag)
+        est_vram = body.estimated_vram_mb or max(1024, int(body.size_bytes // (1024 * 1024)) + 1024)
+        min_gpus, shm_mb = infer_gpu_and_shm(est_vram)
+        repo_tail = body.model_id.split(":", 1)[-1].split("/")[-1].lower()
+        manifest = ModelManifest(
+            source="ms" if body.model_id.startswith("ms:") else "hf",
+            model_id=body.model_id.split(":", 1)[-1],
+            family=repo_tail.split("-")[0] or "unknown",
+            artifact_format=body.artifact_format,  # type: ignore[arg-type]
+            quantization=body.quant,
+            size_bytes=body.size_bytes,
+            estimated_vram_mb=est_vram,
+            pipeline_tag=pipeline,
+            requires_mmproj=body.requires_mmproj,
+            gated=body.gated,
+            min_gpus=min_gpus,
+            shm_mb=shm_mb,
+            api_endpoint={r["pipeline"]: r["endpoint"] for r in catalog_requirements_matrix()}.get(pipeline, "/v1/chat/completions"),
+        )
+    else:
+        try:
+            manifest = await _MODEL_RESOLVER.resolve(body.model_id, preferred_quant=body.quant)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        except Exception as exc:
+            raise HTTPException(502, f"no se pudo resolver el modelo: {exc}")
+
+    nodes = await _cluster_runtime_nodes()
+    tier = "T0" if body.required_tier == "T0" else "T1"
+    ep_id = f"ep-{secrets.token_hex(4)}"
+    with db() as _pc:
+        _active = _load_active_leases(_pc, nodes)
+    try:
+        plan = _LEASE_PLANNER.plan_endpoint(ep_id, manifest, nodes, active_leases=_active, requested_engine=body.engine, required_tier=tier)
+    except LeaseNotEligible as exc:
+        raise HTTPException(409, "; ".join(exc.reasons) if getattr(exc, "reasons", None) else str(exc))
+    except RuntimeNotEligible as exc:
+        raise HTTPException(409, str(exc))
+    _eng = None
+    try:
+        _eng = _RUNTIME_REGISTRY.get(plan.engine_id)
+    except Exception:
+        pass
+    _os_disk = int(_eng.overhead_os_disk_gb) if _eng is not None else 0
+    ep_name = _sanitename(body.name or manifest.model_id.split("/")[-1], ep_id)
+    with db() as c:
+        _ensure_llm_endpoints_table(c)
+        for _ev in (plan.evict_lease_ids or ()):
+            c.execute("UPDATE gpu_leases SET state='RELEASED' WHERE lease_id=?", (_ev,))
+        if plan.lease is not None:
+            _persist_lease(c, plan.lease)
+        c.execute(
+            """INSERT INTO llm_endpoints
+               (id, client_id, name, model_id, pipeline_tag, api_endpoint, engine_id,
+                achieved_tier, fallback_used, fallback_reason, os_disk_gb, min_gpus, shm_mb, quantization, status, placement_action, lease_id, slot_id, vram_quota_mb)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                ep_id,
+                client["id"],
+                ep_name,
+                manifest.model_id,
+                manifest.pipeline_tag,
+                manifest.api_endpoint,
+                plan.engine_id,
+                plan.achieved_tier,
+                1 if plan.fallback_used else 0,
+                plan.reason,
+                _os_disk,
+                manifest.min_gpus,
+                manifest.shm_mb,
+                manifest.quantization,
+                "provisioning",
+                plan.action,
+                plan.lease.lease_id if plan.lease else "",
+                plan.slot.slot_id if plan.slot else -1,
+                int(plan.quota.total_mb) if plan.quota else 0,
+            ),
+        )
+    return {
+        "id": ep_id,
+        "name": ep_name,
+        "model_id": manifest.model_id,
+        "pipeline_tag": manifest.pipeline_tag,
+        "api_endpoint": manifest.api_endpoint,
+        "engine_id": plan.engine_id,
+        "achieved_tier": plan.achieved_tier,
+        "fallback_used": plan.fallback_used,
+        "fallback_reason": plan.reason,
+        "os_disk_gb": _os_disk,
+        "placement_action": plan.action,
+        "lease_id": plan.lease.lease_id if plan.lease else "",
+        "slot_id": plan.slot.slot_id if plan.slot else -1,
+        "vram_quota_mb": int(plan.quota.total_mb) if plan.quota else 0,
+        "min_gpus": manifest.min_gpus,
+        "shm_mb": manifest.shm_mb,
+        "base_url": f"https://api.{CLOUD_DOMAIN}/endpoints/{ep_id}/v1",
+        "status": "provisioning",
+    }
+
+
+@app.get("/endpoints")
+def list_llm_endpoints(client: dict = Depends(current_client)):
+    """Lista endpoints LLM del usuario."""
+    with db() as c:
+        _ensure_llm_endpoints_table(c)
+        rows = c.execute(
+            "SELECT * FROM llm_endpoints WHERE client_id=? AND status!='deleted' ORDER BY created_at DESC",
+            (client["id"],),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.get("/leases")
+async def list_gpu_leases():
+    """Lista GpuHostLease activos (gpu-mux) con conteo de slots ocupados."""
+    nodes = await _cluster_runtime_nodes()
+    with db() as c:
+        leases = _load_active_leases(c, nodes)
+    return [
+        {
+            "lease_id": l.lease_id, "node_id": l.node_id, "engine_id": l.engine_id,
+            "boot_mode": l.boot_mode, "state": l.state, "max_slots": l.max_slots,
+            "exclusive": bool(l.exclusive), "api_port": int(l.api_port),
+            "pcie_addrs": list(l.pcie_addrs),
+            "total_vram_mb": int(l.total_vram_mb), "free_allocatable_vram_mb": int(l.free_allocatable_vram_mb),
+            "used_slots": [
+                {"slot_id": s.slot_id, "endpoint_id": s.endpoint_id, "model_id": s.model_id, "vram_quota_mb": int(s.quota.total_mb)}
+                for s in l.slots
+            ],
+            "idle_since_epoch": l.idle_since_epoch,
+        }
+        for l in leases
+    ]
+
+
+@app.delete("/endpoints/{ep_id}")
+def delete_llm_endpoint(ep_id: str, client: dict = Depends(current_client)):
+    """Elimina un endpoint LLM del usuario."""
+    with db() as c:
+        _ensure_llm_endpoints_table(c)
+        _row = c.execute("SELECT lease_id, slot_id FROM llm_endpoints WHERE id=? AND client_id=?", (ep_id, client["id"])).fetchone()
+        cur = c.execute(
+            "UPDATE llm_endpoints SET status='deleted' WHERE id=? AND client_id=?",
+            (ep_id, client["id"]),
+        )
+        if cur.rowcount == 0:
+            raise HTTPException(404, "endpoint no encontrado")
+        if _row is not None and _row["lease_id"]:
+            _remaining = c.execute(
+                "SELECT COUNT(*) AS n FROM llm_endpoints WHERE lease_id=? AND status!='deleted' AND slot_id>=0",
+                (_row["lease_id"],),
+            ).fetchone()["n"]
+            if int(_remaining) == 0:
+                c.execute("UPDATE gpu_leases SET idle_since_epoch=? WHERE lease_id=?", (time.time(), _row["lease_id"]))
+    return {"ok": True, "id": ep_id}
 
 # ─── Arranque del facturador de créditos y heartbeat ────────────────────
 @app.on_event("startup")

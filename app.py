@@ -49,7 +49,7 @@ import containers # drivers de contenedores sin dependencia obligatoria de Nomad
 import drivers.incus
 import proxy      # proxy L7 dinámico con Caddy para servicios elásticos
 
-nimport logging
+import logging
 log = logging.getLogger(__name__)
 # ─── Config ────────────────────────────────────────────────────────────
 DB = os.environ.get("CLOUDAPI_DB", "/opt/cloudapi/cloud.db")
@@ -5555,16 +5555,16 @@ async def create_service(body: ServiceCreate, client: dict = Depends(current_cli
                 registry_auth=body.registry_auth,
             )
             ports = res.get("ports", [])
-        # Registrar en el proxy L7
-        try:
-            upstreams = [f"http://127.0.0.1:{p}" for p in ports]
-            await proxy.sync_service_to_proxy(
-                name,
-                upstreams,
-                healthcheck_path=body.healthcheck_path or "/",
-            )
-        except Exception as e:
-            log.warning(f"No se pudo registrar {name} en proxy: {e}")
+            # Registrar en el proxy L7
+            try:
+                upstreams = [f"http://127.0.0.1:{p}" for p in ports]
+                await proxy.sync_service_to_proxy(
+                    name,
+                    upstreams,
+                    healthcheck_path=body.healthcheck_path or "/",
+                )
+            except Exception as e:
+                log.warning(f"No se pudo registrar {name} en proxy: {e}")
         except Exception as e:
             detail = getattr(e, "detail", str(e))
             with db() as c:

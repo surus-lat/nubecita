@@ -2,6 +2,8 @@
 
 Mantiene un reverse proxy configurado dinámicamente vía Caddy Admin API.
 Wildcard *.svc.nubecita.surus.lat → balancea sobre réplicas healthy.
+
+Incluye funciones auxiliares para autoscaler (Etapa 2).
 """
 from __future__ import annotations
 
@@ -159,3 +161,51 @@ async def sync_service_to_proxy(
 async def remove_service_from_proxy(service_id: str) -> None:
     """Elimina un servicio del proxy."""
     await caddy_proxy.unregister_service(service_id)
+
+
+# ─── Funciones auxiliares para autoscaler (Etapa 2) ────────────────────────
+
+async def get_upstream_metrics(job_id: str) -> dict:
+    """
+    Obtiene métricas de tráfico del upstream Caddy para un servicio.
+
+    Args:
+        job_id: ID del job/servicio
+
+    Returns:
+        dict con {rps: float, latency_p99_ms: float}
+
+    TODO: implementar lectura real de Caddy metrics API cuando esté disponible.
+    Por ahora devuelve valores stub.
+    """
+    # TODO: implementar lectura real de /metrics o /api/metrics de Caddy
+    return {
+        "rps": 0.0,
+        "latency_p99_ms": 0.0
+    }
+
+
+async def set_activator_upstream(job_id: str) -> None:
+    """
+    Configura el upstream para apuntar al activator cuando replicas=0.
+
+    Args:
+        job_id: ID del job/servicio
+    
+    TODO (scale-to-zero): implementar placeholder upstream que apunte al activator.
+    """
+    pass
+
+
+async def set_normal_upstream(job_id: str, ports: list[int]) -> None:
+    """
+    Configura el upstream para apuntar a los contenedores reales.
+
+    Args:
+        job_id: ID del job/servicio
+        ports: Lista de puertos de las réplicas
+    
+    TODO (scale-to-zero): usar sync_service_to_proxy cuando el activator lo llame.
+    """
+    upstreams = [f"http://127.0.0.1:{p}" for p in ports]
+    await sync_service_to_proxy(job_id, upstreams)

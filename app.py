@@ -826,6 +826,17 @@ def _init_db():
       host_id TEXT,
       created_at TEXT DEFAULT (datetime('now'))
     );
+    CREATE TABLE IF NOT EXISTS service_metrics (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      job_id TEXT NOT NULL,
+      timestamp TEXT NOT NULL DEFAULT (datetime('now')),
+      cpu_percent REAL,
+      ram_mb REAL,
+      rps REAL,
+      latency_p99_ms REAL,
+      replicas INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_service_metrics_job_time ON service_metrics(job_id, timestamp);
     """)
     conn.commit()
     # migración: host_id en bases anteriores
@@ -843,6 +854,15 @@ def _init_db():
     # W6: columna interruptible (default 0 = False)
     if "interruptible" not in cols:
         conn.execute("ALTER TABLE resources ADD COLUMN interruptible INTEGER NOT NULL DEFAULT 0")
+    # Etapa 2: columnas de autoscaling
+    if "min_replicas" not in cols:
+        conn.execute("ALTER TABLE resources ADD COLUMN min_replicas INTEGER DEFAULT 1")
+    if "max_replicas" not in cols:
+        conn.execute("ALTER TABLE resources ADD COLUMN max_replicas INTEGER DEFAULT 10")
+    if "scale_cpu_threshold" not in cols:
+        conn.execute("ALTER TABLE resources ADD COLUMN scale_cpu_threshold INTEGER DEFAULT 70")
+    if "scale_cooldown_seconds" not in cols:
+        conn.execute("ALTER TABLE resources ADD COLUMN scale_cooldown_seconds INTEGER DEFAULT 60")
     conn.commit()
     conn.close()
 
@@ -2335,11 +2355,17 @@ class ServiceCreate(BaseModel):
     ram_mb: int = 256
     replicas: int = 1
     port: int = 8080
+    # From Etapa 1: env, secrets, command, healthcheck, registry_auth
     env: Optional[dict[str, str]] = None
     secrets: Optional[list[str]] = None
     command: Optional[list[str]] = None
     healthcheck_path: Optional[str] = None
     registry_auth: Optional[dict[str, str]] = None
+    # From Etapa 2: Autoscaling config
+    min_replicas: int = 1
+    max_replicas: int = 10
+    scale_cpu_threshold: int = 70  # porcentaje
+    scale_cooldown_seconds: int = 60
 
 class AdminCreateClient(BaseModel):
     id: str
@@ -5552,9 +5578,11 @@ async def create_service(body: ServiceCreate, client: dict = Depends(current_cli
     try:
         with db() as c:
             c.execute("BEGIN IMMEDIATE")
-            c.execute("INSERT INTO resources (client_id, kind, ref_id, name, cpu, ram_mb, status) "
-                      "VALUES (?,?,?,?,?,?,?)",
-                      (client["id"], "container", name, name, total_cpu, total_ram, "running"))
+            c.execute("INSERT INTO resources (client_id, kind, ref_id, name, cpu, ram_mb, status, "
+                      "min_replicas, max_replicas, scale_cpu_threshold, scale_cooldown_seconds) "
+                      "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                      (client["id"], "container", name, name, total_cpu, total_ram, "running",
+                       body.min_replicas, body.max_replicas, body.scale_cpu_threshold, body.scale_cooldown_seconds))
     except sqlite3.IntegrityError:
         raise HTTPException(409, f"ya existe un servicio con el nombre '{body.name}'")
 
@@ -5660,6 +5688,43 @@ def get_service(job_id: str, client: dict = Depends(current_client)):
     if not r:
         raise HTTPException(404, "servicio no encontrado")
     return dict(r)
+
+class ServiceUpdate(BaseModel):
+    min_replicas: Optional[int] = None
+    max_replicas: Optional[int] = None
+    scale_cpu_threshold: Optional[int] = None
+    scale_cooldown_seconds: Optional[int] = None
+
+@app.put("/service/{job_id}")
+def update_service(job_id: str, body: ServiceUpdate, client: dict = Depends(current_client)):
+    """Actualiza la configuración de autoscaling de un servicio."""
+    with db() as c:
+        r = c.execute("SELECT * FROM resources WHERE client_id=? AND kind='container' AND ref_id=? AND status!='deleted'",
+                      (client["id"], job_id)).fetchone()
+        if not r:
+            raise HTTPException(404, "servicio no encontrado")
+
+        updates = []
+        params = []
+        if body.min_replicas is not None:
+            updates.append("min_replicas=?")
+            params.append(body.min_replicas)
+        if body.max_replicas is not None:
+            updates.append("max_replicas=?")
+            params.append(body.max_replicas)
+        if body.scale_cpu_threshold is not None:
+            updates.append("scale_cpu_threshold=?")
+            params.append(body.scale_cpu_threshold)
+        if body.scale_cooldown_seconds is not None:
+            updates.append("scale_cooldown_seconds=?")
+            params.append(body.scale_cooldown_seconds)
+
+        if updates:
+            params.extend([client["id"], job_id])
+            c.execute(f"UPDATE resources SET {', '.join(updates)} WHERE client_id=? AND ref_id=? AND kind='container'",
+                      params)
+
+    return {"job_id": job_id, "updated": True}
 
 @app.delete("/service/{job_id}")
 async def delete_service(job_id: str, client: dict = Depends(current_client)):
@@ -5860,6 +5925,25 @@ async def service_job_start(job_id: str, client: dict = Depends(current_client))
     with db() as c:
         lifecycle.container_set(c, client_id=client["id"], ref_id=job_id, status="running")
     return {"job_id": job_id, "status": "running"}
+
+@app.get("/service/{job_id}/metrics")
+def get_service_metrics(job_id: str, limit: int = 100, client: dict = Depends(current_client)):
+    """Devuelve métricas recientes de un servicio."""
+    with db() as c:
+        r = c.execute("SELECT * FROM resources WHERE client_id=? AND kind='container' AND ref_id=? AND status!='deleted'",
+                      (client["id"], job_id)).fetchone()
+        if not r:
+            raise HTTPException(404, "servicio no encontrado")
+
+        metrics = c.execute(
+            "SELECT * FROM service_metrics WHERE job_id=? ORDER BY timestamp DESC LIMIT ?",
+            (job_id, limit)
+        ).fetchall()
+
+    return {
+        "job_id": job_id,
+        "metrics": [dict(m) for m in metrics]
+    }
 
 class ServiceScale(BaseModel):
     replicas: int

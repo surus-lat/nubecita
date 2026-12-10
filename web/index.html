@@ -1184,6 +1184,12 @@ async function openCreate(kind){
         <div class="fld"><label>Replicas</label><input id="cRep" type="number" value="2" min="1"></div>
         <div class="fld"><label>CPU (cores)</label><input id="cCpu" type="number" value="2" min="1"></div>
         <div class="fld"><label>RAM (MB)</label><input id="cRam" type="number" value="1024" min="1"></div>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <div class="fld"><label>Min Replicas (0=scale-to-zero)</label><input id="cMinRep" type="number" value="1" min="0"></div>
+        <div class="fld"><label>Max Replicas</label><input id="cMaxRep" type="number" value="10" min="1"></div>
+        <div class="fld"><label>CPU Threshold (%)</label><input id="cCpuThresh" type="number" value="70" min="1" max="100"></div>
+        <div class="fld"><label>Cooldown (s)</label><input id="cCooldown" type="number" value="60" min="10"></div>
       </div>`}
     <div class="costbox" id="cCost" style="display:none"></div>
     <div class="msg" id="cMsg"></div>
@@ -1320,9 +1326,11 @@ async function submitCreate(kind,btn){
       await clientData();
     }else{
       const r=await api("/service","POST",{name:$("#cName").value.trim(),image:$("#cImg").value.trim(),
-        cpu:+$("#cCpu").value,ram_mb:+$("#cRam").value,replicas:+$("#cRep").value});
+        cpu:+$("#cCpu").value,ram_mb:+$("#cRam").value,replicas:+$("#cRep").value,
+        min_replicas:+$("#cMinRep").value,max_replicas:+$("#cMaxRep").value,
+        scale_cpu_threshold:+$("#cCpuThresh").value,scale_cooldown_seconds:+$("#cCooldown").value});
       insertSvcRow({ref_id:r.job_id,name:r.name,cpu:r.cpu,ram_mb:r.ram_mb,status:"running"});
-      okT(`Servicio ${r.job_id} creado`);
+      okT(`Servicio ${r.job_id} creado (autoscaling: ${$("#cMinRep").value}-${$("#cMaxRep").value} replicas)`);
       closeCreate();
       cacheBust("/me/");cacheBust("/quota");cacheBust("/vm");
       await clientData();

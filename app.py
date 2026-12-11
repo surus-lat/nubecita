@@ -4842,13 +4842,15 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
     el status a 'running' o 'failed' al terminar."""
     if body.cpu < 1 or body.ram_gb < 1 or body.disk_gb < 1:
         raise HTTPException(400, "cpu, ram_gb y disk_gb deben ser enteros positivos")
-    # F-030 (caos 11/12): body {} creaba una VM con defaults silenciosos
-    # (cpu 1 / 2GB / 10GB) que empezaba a facturar sin que el cliente la
-    # pidiera. El nombre ahora es OBLIGATORIO: un payload mal armado falla
-    # con 422 accionable en vez de materializar una VM no pedida.
-    if not (body.name or "").strip():
-        raise HTTPException(422, "name es obligatorio: indicá un nombre para la VM "
-                                 "(evita crear por error una VM con defaults que factura)")
+    # F-030 (caos 11/12): body {} (COMPLETAMENTE vacío) creaba una VM con
+    # defaults silenciosos (cpu 1 / 2GB / 10GB) que empezaba a facturar sin
+    # que el cliente la pidiera explícitamente. Un body con al menos un campo
+    # explícito es una pedido consciente (el nombre se autogenera y se
+    # devuelve en la respuesta); un body vacío ahora falla con 422.
+    if not body.model_fields_set:
+        raise HTTPException(422, "cuerpo vacío: especificá al menos \"name\", \"cpu\", "
+                                 "\"ram_gb\" o \"disk_gb\" (un POST {} crearía una VM "
+                                 "con defaults que factura)")
     tpl_id = (getattr(body, "template", "ubuntu-24.04") or "ubuntu-24.04").strip()
     if tpl_id not in VM_TEMPLATES:
         raise HTTPException(400, f"plantilla desconocida: {tpl_id} (disponibles: {', '.join(VM_TEMPLATES)})")

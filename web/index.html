@@ -98,6 +98,24 @@ tr.rowdead td:first-child b{font-weight:400;text-decoration:line-through}
 .pill.drift{background:#f4e6c6;color:var(--warn);margin-left:6px}
 .pill.provisioning{background:var(--acc-dim);color:var(--acc);animation:blink 1.2s ease-in-out infinite}
 .pill.deleting{background:#f4e6c6;color:var(--warn);animation:blink 1.2s ease-in-out infinite}
+.autoscale-badge{display:inline-block;padding:2px 8px;background:var(--acc-dim);color:var(--acc);border-radius:6px;font-size:11px;font-weight:600;white-space:nowrap}
+.autoscale-badge::before{content:"⚡";margin-right:4px}
+.wizard-steps{display:flex;gap:8px;padding:12px 18px;background:var(--panel2);border-bottom:1px solid var(--line)}
+.wizard-step{display:flex;align-items:center;gap:6px;padding:4px 12px;border-radius:16px;font-size:12px;color:var(--mut)}
+.wizard-step .num{width:18px;height:18px;border-radius:50%;background:var(--panel3);display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:600}
+.wizard-step.active{background:var(--acc-dim);color:var(--acc)}
+.wizard-step.active .num{background:var(--acc);color:#fff}
+.wizard-step.done{color:var(--ok)}
+.wizard-step.done .num{background:var(--ok);color:#fff}
+.cost-breakdown{display:flex;flex-wrap:wrap;gap:12px;margin-top:8px;padding-top:8px;border-top:1px solid var(--line2);font-size:12px;color:var(--mut)}
+.cost-breakdown b{color:var(--txt)}
+.preview-box{background:var(--panel2);border:1px dashed var(--line);border-radius:8px;padding:14px;margin-top:14px}
+.preview-box .label{font-size:11px;color:var(--mut);text-transform:uppercase;letter-spacing:.06em;margin-bottom:10px}
+.preview-visual{display:flex;align-items:center;justify-content:center;gap:16px}
+.preview-icon{width:36px;height:36px;background:var(--panel3);border-radius:6px;display:flex;align-items:center;justify-content:center;font-size:16px}
+.preview-replicas{display:flex;gap:4px}
+.preview-replica{width:28px;height:28px;background:var(--ok-dim);border:1px solid var(--ok);border-radius:4px;display:flex;align-items:center;justify-content:center;font-size:9px;font-weight:600;color:var(--ok)}
+
 .pill.t_open,.pill.t_in_progress{background:var(--panel3);color:var(--mut)}
 .pill.t_resolved{background:#d9ebe6;color:var(--ok)}
 .pill.t_closed{background:#f3ddd5;color:var(--bad)}
@@ -1073,10 +1091,13 @@ function drawSvcs(svs){
       :(clientFilter==="all"?"Sin servicios todavía.":"Sin servicios en ese estado.")}</div>`;
     return;
   }
-  host.innerHTML=`<div class="tblwrap"><table><tr><th>Job</th><th>CPU</th><th>RAM</th><th>Puertos</th><th>Estado</th><th></th></tr>
+  host.innerHTML=`<div class="tblwrap"><table><tr><th>Job</th><th>CPU</th><th>RAM</th><th>Réplicas</th><th>Autoscale</th><th>Estado</th><th></th></tr>
     ${vis.map(r=>`<tr class="${r.status==="deleted"?"rowdead":""}">
       <td class="mono" style="font-size:12px">${esc(r.name)}</td><td>${r.cpu??"—"}</td>
-      <td>${r.ram_mb?r.ram_mb+" MB":"—"}</td><td class="mono" style="font-size:12px">${Array.isArray(r.ports)&&r.ports.length?esc(r.ports.join(", ")):"—"}</td><td>${pill(r.status)}</td>
+      <td>${r.ram_mb?r.ram_mb+" MB":"—"}</td>
+      <td class="mono" style="font-size:12px">${r.replicas??"—"}</td>
+      <td>${r.min_replicas!=null&&r.max_replicas?`<span class="autoscale-badge">${r.min_replicas}→${r.max_replicas}</span>`:"-"}</td>
+      <td>${pill(r.status)}</td>
       <td style="text-align:right;white-space:nowrap">${r.status!=="deleted"
         ?`${r.status==="stopped"?`<button class="ghost sm" onclick="svPower('${esc(r.ref_id)}','start',this)" title="Arrancar servicio">▶</button>`
           :r.status==="running"?`<button class="ghost sm" onclick="svPower('${esc(r.ref_id)}','stop',this)" title="Detener servicio">⏸</button>`
@@ -1141,6 +1162,11 @@ async function openCreate(kind){
   }
   const m=document.createElement("div");m.id="createModal";m.className="modal show";
   m.innerHTML=`<div class="cbox" style="width:min(520px,92vw)">
+    <div class="wizard-steps" style="margin:-16px -18px 14px">
+      <div class="wizard-step done"><span class="num">✓</span><span>Tipo</span></div>
+      <div class="wizard-step active"><span class="num">2</span><span>Config</span></div>
+      <div class="wizard-step"><span class="num">3</span><span>Revisar</span></div>
+    </div>
     <h3>${isVm?"Crear VM":"Crear servicio (contenedor)"}</h3>
     <p class="muted" style="margin-top:0">${isVm
       ?"Ubuntu 24.04 · IP fija en tu LAN · hostname SSH público propio. Puede tardar ~1 min."
@@ -1192,6 +1218,16 @@ async function openCreate(kind){
         <div class="fld"><label>Cooldown (s)</label><input id="cCooldown" type="number" value="60" min="10"></div>
       </div>`}
     <div class="costbox" id="cCost" style="display:none"></div>
+    <div class="preview-box" id="cPreview" style="display:none">
+      <div class="label">🔮 Preview</div>
+      <div class="preview-visual">
+        <div class="preview-icon">🌐</div>
+        <span style="color:var(--mut)">→</span>
+        <div class="preview-icon">🛡️</div>
+        <span style="color:var(--mut)">→</span>
+        <div class="preview-replicas" id="cPreviewReps"></div>
+      </div>
+    </div>
     <div class="msg" id="cMsg"></div>
     <div class="cbtns">
       <button class="ghost" onclick="closeCreate()">Cancelar</button>
@@ -1212,15 +1248,25 @@ async function attachCostEstimator(m,kind){
     rates=(r&&(r.rates_per_hour||r.rates))||null;credits=(c&&typeof c.credits==="number")?c.credits:null;}catch(e){}
   if(!rates){box.style.display="none";return;} // sin tasas: ocultar sin romper el modal
   const num=el=>Math.max(0,parseFloat(el&&el.value)||0);
+  const previewBox=m.querySelector("#cPreview");
+  const previewReps=m.querySelector("#cPreviewReps");
   const recalc=()=>{
     let cost=0;
     if(kind==="vm"){
       const cpu=num(m.querySelector("#cCpu")),ram=num(m.querySelector("#cRam")),disk=num(m.querySelector("#cDisk"));
       cost=cpu*(rates.cpu||0)+ram*(rates.ram_gb||0)+disk*(rates.disk_gb||0)
         +((m.querySelector("#cGpu")&&m.querySelector("#cGpu").value)?(rates.gpu||0):0);
+      if(previewBox)previewBox.style.display="none";
     }else{
       const cpu=num(m.querySelector("#cCpu")),ram=num(m.querySelector("#cRam")),rep=num(m.querySelector("#cRep"));
+      const minRep=num(m.querySelector("#cMinRep")),maxRep=num(m.querySelector("#cMaxRep"));
       cost=(cpu*(rates.cpu||0)+ram/1024*(rates.ram_gb||0))*rep;
+      // Update preview
+      if(previewBox&&previewReps){
+        previewBox.style.display="";
+        const n=Math.min(rep||1,8);
+        previewReps.innerHTML=Array.from({length:n},(_,i)=>`<div class="preview-replica">#${i+1}</div>`).join("");
+      }
     }
     let html=`<div class="ck">Costo estimado</div><div class="cv">${fmtCr(cost)} créditos/hora</div>`;
     if(credits!==null){

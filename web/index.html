@@ -531,7 +531,7 @@ body.has-nav #contentWrap{margin-left:var(--nav-w);transition:margin-left .18s e
 let session=null;      // {role, token, clientId?}
 let brand={name:"nubecita",domain:"nubecita.surus.lat"};
 let adminTab="overview";
-let clientFilter="active";
+let clientFilter="all";
 const $=s=>document.querySelector(s);
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 // F-021 (08/12): escape para valores DENTRO de strings JS de atributos
@@ -711,7 +711,7 @@ const ICO={
 };
 const CLIENT_NAV=[
   {k:"res",lbl:"Resumen",icon:"dash",hint:"Cuota, uso y saldo"},
-  {k:"vms",lbl:"VMs y servicios",icon:"vm",hint:"Creá y operá tus máquinas"},
+  {k:"vms",lbl:"VMs y servicios",icon:"vm",hint:"Creá y gestioná tus recursos"},
   {k:"credits",lbl:"Costos y créditos",icon:"coin",hint:"Consumo de los últimos 30 días"},
   {k:"api",lbl:"API y tokens",icon:"api",hint:"Integración y credenciales"},
   {k:"cfg",lbl:"Cuenta",icon:"user",hint:"SSH y claves"},
@@ -1031,6 +1031,16 @@ function clientHtml(){
       </div>
       <div class="filt" id="vmFilt"></div>
       <div id="vms" data-err="vms"></div>
+
+      <div class="main-topbar" style="margin-top:24px">
+        <h2>Servicios</h2>
+        <div class="topbar-actions">
+          <input id="svSearch" class="srch" placeholder="Buscar..." oninput="clientSearch('sv')" style="width:200px">
+          <button onclick="openCreate('sv')">+ Crear servicio</button>
+        </div>
+      </div>
+      <div class="filt" id="svFilt"></div>
+      <div id="svcs" data-err="svcs"></div>
     </div>
     <div id="clCreditsPane" style="display:none"></div>
     <div id="clCfgPane" style="display:none"></div>
@@ -1041,6 +1051,8 @@ function clientHtml(){
 function skelTable(){return `<nc-skel-table rows="3" cols="6"></nc-skel-table>`;}
 let clientDataLoaded=false;
 async function clientData(){
+  // Check if private key is loaded (for SSH button state)
+  try{const pk=await cachedApi("/me/ssh-private-key",60000).catch(()=>({has:false}));hasPrivateKey=!!pk.has;}catch(e){hasPrivateKey=false;}
   if(!clientDataLoaded){ // primera carga: skeletons mientras llegan los datos
     const v=$("#vms"),s=$("#svcs");
     if(v)v.innerHTML=skelTable();
@@ -1096,7 +1108,7 @@ async function clientData(){
             ${r.status==="running"?`<button class="ghost sm" onclick="${isVm?`vmPower('${esc(r.ref_id)}','stop',this)`:`svPower('${esc(r.ref_id)}','stop',this)`}">⏸ Detener</button>`
               :r.status==="stopped"?`<button class="ghost sm" onclick="${isVm?`vmPower('${esc(r.ref_id)}','start',this)`:`svPower('${esc(r.ref_id)}','start',this)`}">▶ Arrancar</button>`
               :`<span class="muted" style="font-size:12px">preparando...</span>`}
-            ${isVm?`<button class="ghost sm" onclick="openSsh('${esc(r.ref_id)}','${esc(r.name)}')">🖥 SSH</button>`:`<button class="ghost sm" onclick="openSvLogs('${esc(r.ref_id)}','${esc(r.name)}')">📄 Logs</button>`}
+            ${isVm?(hasPrivateKey?`<button class="ghost sm" onclick="openSsh('${esc(r.ref_id)}','${esc(r.name)}')">🖥 SSH</button>`:`<button class="ghost sm" disabled title="Cargá tu clave privada en Cuenta para usar SSH en navegador">🖥 SSH</button>`):`<button class="ghost sm" onclick="openSvLogs('${esc(r.ref_id)}','${esc(r.name)}')">📄 Logs</button>`}
             <button class="danger sm" style="margin-left:auto" onclick="${isVm?`delVm('${esc(r.ref_id)}','${esc(r.name)}',this)`:`delSv('${esc(r.ref_id)}','${esc(r.name)}',this)`}">✕</button>
           </div>
         </div>`;
@@ -1330,7 +1342,7 @@ function drawVms(vms){
         ?`${r.status==="stopped"?`<button class="ghost sm" onclick="vmPower('${esc(r.ref_id)}','start',this)" title="Arrancar VM">▶</button>`
           :r.status==="running"?`<button class="ghost sm" onclick="vmPower('${esc(r.ref_id)}','stop',this)" title="Detener VM">⏸</button>`
           :`<span style="color:var(--mut);font-size:12px" title="En preparación — aún no se puede arrancar/detener">—</span>`}
-          <button class="ghost sm" onclick="openSsh('${esc(r.ref_id)}','${esc(r.name)}')" title="Terminal SSH en el navegador">🖥</button>
+          ${hasPrivateKey?`<button class="ghost sm" onclick="openSsh('${esc(r.ref_id)}','${esc(r.name)}')" title="Terminal SSH en el navegador">🖥</button>`:`<button class="ghost sm" disabled title="Cargá tu clave privada en Cuenta para SSH">🖥</button>`}
           <button class="ghost sm" onclick="copyText('ssh ${esc(r.host_id)}@${esc(sshDom())}',this)" title="Copiar comando SSH">📋</button>
           <button class="ghost sm" onclick="refreshKeys('${esc(r.ref_id)}','${esc(r.name)}')" title="Reinyectar mis claves SSH en esta VM">🔑</button>
           <button class="danger sm" onclick="delVm('${esc(r.ref_id)}','${esc(r.name)}',this)">✕</button>`:""}</td></tr>`).join("")}
@@ -1671,7 +1683,7 @@ async function openVmDetail(refId){
       <div class="v mono" style="font-size:13px">${ip!=="—"&&ip?esc(ip):"—"}<br>${row.host_id?esc(row.host_id+"@"+sshDom()):"—"}</div></div>
     ${cost!==null?`<div class="sec"><div class="k">Costo estimado</div><div class="v">${fmtCr(cost)} cr/h</div></div>`:""}
     <div class="dacts">${powerBtn}
-      <button class="ghost" onclick="openSsh('${esc(row.ref_id)}','${esc(row.name)}')">🖥 Terminal SSH</button>
+      ${hasPrivateKey?`<button class="ghost" onclick="openSsh('${esc(row.ref_id)}','${esc(row.name)}')">🖥 Terminal SSH</button>`:`<button class="ghost" disabled title="Cargá tu clave privada en Cuenta → Mis claves SSH">🖥 SSH (sin clave)</button>`}
       <button class="ghost" onclick="copyText('ssh ${esc(row.host_id)}@${esc(sshDom())}',this)">📋 Copiar SSH</button>
       <button class="ghost" onclick="refreshKeys('${esc(row.ref_id)}','${esc(row.name)}')">🔑 Reinyectar claves</button>
       <button class="danger" onclick="delVm('${esc(row.ref_id)}','${esc(row.name)}',this)">✕ Borrar</button></div>`;

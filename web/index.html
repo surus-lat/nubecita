@@ -1608,7 +1608,11 @@ async function submitCreate(kind,btn){
   try{
     if(isVm){
       const gpuModel=$("#cGpu").value||"";
-      const r=await api("/vm","POST",{name:$("#cName").value.trim()||null,
+      const vmName=$("#cName").value.trim();
+      // F-030: el backend exige name — validar acá también para dar el error
+      // en el modal en vez de un 422 tardío.
+      if(!vmName){errT("Poné un nombre para la VM (campo obligatorio)");const f=$("#cName");if(f)f.focus();unbusy(btn);return;}
+      const r=await api("/vm","POST",{name:vmName,
         cpu:+$("#cCpu").value,ram_gb:+$("#cRam").value,disk_gb:+$("#cDisk").value,
         gpu:!!gpuModel,gpu_model:gpuModel,
         interruptible:!!$("#cInterruptible")?.checked});
@@ -1621,7 +1625,9 @@ async function submitCreate(kind,btn){
         disk_gb:r.disk_gb,status:"provisioning",host_id:r.host_id||null,
         subnet:ip?parseInt(ip.split(".")[2]):null,
         gpu_mapping:r.gpu?r.gpu_model||"gpu":null,gpu_model:r.gpu_model||null});
-      okT(`VM en preparación${r.gpu?` · GPU ${r.gpu_model||""}`.trim():""} · ${r.name}${r.ip?` · ${r.ip}`:""} — aparece como «provisioning» y pasa a running en ~1 min${r.gpu?" (2-3 min con GPU)":""}.`);
+      okT(r.duplicate
+        ? `Ya existe una VM con ese nombre (${r.name} · ${r.vmid}) — no se creó otra (doble envío detectado).`
+        : `VM en preparación${r.gpu?` · GPU ${r.gpu_model||""}`.trim():``} · ${r.name}${r.ip?` · ${r.ip}`:""} — aparece como «provisioning» y pasa a running en ~1 min${r.gpu?" (2-3 min con GPU)":""}.`);
       closeCreate();
       cacheBust("/me/");cacheBust("/quota");cacheBust("/vm");
       await clientData();

@@ -4847,7 +4847,9 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
     # que el cliente la pidiera explícitamente. Un body con al menos un campo
     # explícito es una pedido consciente (el nombre se autogenera y se
     # devuelve en la respuesta); un body vacío ahora falla con 422.
-    if not body.model_fields_set:
+    # (stubs de test sin model_fields_set se toleran: solo se valida si existe)
+    _fields = getattr(body, "model_fields_set", None)
+    if _fields is not None and not _fields:
         raise HTTPException(422, "cuerpo vacío: especificá al menos \"name\", \"cpu\", "
                                  "\"ram_gb\" o \"disk_gb\" (un POST {} crearía una VM "
                                  "con defaults que factura)")

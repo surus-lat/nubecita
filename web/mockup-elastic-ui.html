@@ -3,69 +3,57 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>nubeCITA — UI Redesign Mockup</title>
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<title>nubeCITA — UI Mejorada (Estética Original)</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wght@600;700;800&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
 <style>
 /* ═══════════════════════════════════════════════════════════════════════════
-   nubeCITA UI Redesign — Dark mode, glassmorphism, micro-interactions
-   Inspirado en: Vercel, Linear, Raycast
+   nubeCITA UI Mejorada — Mantiene estética light/crema original
+   Agrega: wizard por pasos, dashboard métricas, config avanzada, preview
    ═══════════════════════════════════════════════════════════════════════════ */
 
 :root {
-  /* Dark palette */
-  --bg-0: #0a0a0b;
-  --bg-1: #111113;
-  --bg-2: #18181b;
-  --bg-3: #232326;
-  --bg-hover: #27272a;
-  
-  /* Borders & Lines */
-  --border: rgba(255,255,255,0.08);
-  --border-hover: rgba(255,255,255,0.15);
-  
-  /* Text */
-  --text-0: #fafafa;
-  --text-1: #a1a1aa;
-  --text-2: #71717a;
-  
-  /* Accent — Electric violet */
-  --accent: #8b5cf6;
-  --accent-dim: rgba(139,92,246,0.15);
-  --accent-glow: rgba(139,92,246,0.4);
-  
-  /* Status */
-  --success: #22c55e;
-  --success-dim: rgba(34,197,94,0.15);
-  --warning: #f59e0b;
-  --warning-dim: rgba(245,158,11,0.15);
-  --error: #ef4444;
-  --error-dim: rgba(239,68,68,0.15);
-  --info: #3b82f6;
-  --info-dim: rgba(59,130,246,0.15);
+  /* Paleta original nubecita */
+  --bg: #f6efe4;
+  --panel: #fbf6ec;
+  --panel2: #efe6d6;
+  --panel3: #e7dcc8;
+  --line: #d9cdb8;
+  --line2: #e6dcc9;
+  --txt: #241a3a;
+  --mut: #675b79;
+  --acc: #a62868;
+  --acc-dim: #f3dbe7;
+  --warm: #7f5d20;
+  --ok: #1a6b65;
+  --ok-dim: #d9ebe6;
+  --warn: #7e5a16;
+  --warn-dim: #f4e6c6;
+  --bad: #ad3e29;
+  --bad-dim: #f3ddd5;
   
   /* Typography */
-  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+  --disp: "Archivo", system-ui, sans-serif;
+  --body: "IBM Plex Sans", system-ui, sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, monospace;
   
-  /* Sizing */
+  /* Effects */
+  --shadow: 0 8px 24px rgba(36,26,58,.12);
+  --shadow-sm: 0 2px 8px rgba(36,26,58,.08);
   --radius-sm: 6px;
   --radius-md: 10px;
   --radius-lg: 14px;
-  --radius-xl: 20px;
-  
-  /* Shadows */
-  --shadow-sm: 0 1px 2px rgba(0,0,0,0.3);
-  --shadow-md: 0 4px 12px rgba(0,0,0,0.4);
-  --shadow-lg: 0 8px 30px rgba(0,0,0,0.5);
-  --shadow-glow: 0 0 40px var(--accent-glow);
 }
 
 * { box-sizing: border-box; margin: 0; padding: 0; }
-html { font-size: 14px; }
+html { font-size: 14px; color-scheme: light; }
 body {
-  font-family: var(--font-sans);
-  background: var(--bg-0);
-  color: var(--text-0);
+  font-family: var(--body);
+  background-color: var(--bg);
+  background-image: radial-gradient(rgba(36,26,58,.10) 1px, transparent 1px);
+  background-size: 24px 24px;
+  background-position: -1px -1px;
+  color: var(--txt);
   line-height: 1.5;
   min-height: 100vh;
 }
@@ -73,14 +61,14 @@ body {
 /* ─── Layout ─────────────────────────────────────────────────────────────── */
 .app {
   display: grid;
-  grid-template-columns: 240px 1fr;
+  grid-template-columns: 220px 1fr;
   min-height: 100vh;
 }
 
 /* ─── Sidebar ────────────────────────────────────────────────────────────── */
 .sidebar {
-  background: var(--bg-1);
-  border-right: 1px solid var(--border);
+  background: var(--panel);
+  border-right: 1px solid var(--line);
   display: flex;
   flex-direction: column;
   position: sticky;
@@ -89,39 +77,49 @@ body {
 }
 
 .sidebar-brand {
-  padding: 20px;
-  border-bottom: 1px solid var(--border);
+  padding: 16px 18px;
+  border-bottom: 1px solid var(--line2);
+  display: flex;
+  align-items: center;
+  gap: 10px;
 }
-
-.sidebar-brand h1 {
-  font-size: 18px;
-  font-weight: 700;
+.sidebar-brand svg { display: block; }
+.sidebar-brand .name {
+  font: 700 18px/1 var(--disp);
   letter-spacing: -0.02em;
 }
-.sidebar-brand h1 span { color: var(--accent); }
-.sidebar-brand p {
+.sidebar-brand .name b { color: var(--acc); font-weight: 700; }
+.sidebar-brand .sub {
   font-size: 11px;
-  color: var(--text-2);
+  color: var(--mut);
   margin-top: 2px;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
 }
 
 .sidebar-nav {
   flex: 1;
-  padding: 12px;
+  padding: 10px;
   display: flex;
   flex-direction: column;
   gap: 2px;
+  overflow-y: auto;
+}
+
+.nav-section {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--mut);
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  padding: 14px 10px 6px;
 }
 
 .nav-item {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 10px 12px;
-  border-radius: var(--radius-md);
-  color: var(--text-1);
+  padding: 9px 12px;
+  border-radius: 8px;
+  color: var(--mut);
   text-decoration: none;
   font-size: 13px;
   font-weight: 500;
@@ -133,66 +131,58 @@ body {
   text-align: left;
 }
 .nav-item:hover {
-  background: var(--bg-hover);
-  color: var(--text-0);
+  background: var(--panel2);
+  color: var(--txt);
 }
 .nav-item.active {
-  background: var(--accent-dim);
-  color: var(--accent);
+  background: var(--panel2);
+  color: var(--txt);
+  box-shadow: inset 3px 0 0 var(--acc);
+  font-weight: 600;
 }
 .nav-item svg {
   width: 18px;
   height: 18px;
-  opacity: 0.7;
+  opacity: 0.6;
 }
 .nav-item.active svg { opacity: 1; }
 
-.nav-section {
-  font-size: 10px;
-  font-weight: 600;
-  color: var(--text-2);
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
-  padding: 16px 12px 6px;
-}
-
 .sidebar-footer {
   padding: 12px;
-  border-top: 1px solid var(--border);
+  border-top: 1px solid var(--line2);
 }
 
 .user-badge {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 8px 10px;
-  border-radius: var(--radius-md);
-  background: var(--bg-2);
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--panel2);
+  border: 1px solid var(--line);
 }
 .user-avatar {
-  width: 32px;
-  height: 32px;
+  width: 34px;
+  height: 34px;
   border-radius: 50%;
-  background: linear-gradient(135deg, var(--accent), #ec4899);
+  background: linear-gradient(135deg, var(--acc), #c73e7a);
   display: flex;
   align-items: center;
   justify-content: center;
   font-weight: 600;
   font-size: 12px;
+  color: white;
 }
 .user-info { flex: 1; min-width: 0; }
 .user-info .name {
   font-size: 13px;
   font-weight: 600;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 .user-info .credits {
   font-size: 11px;
-  color: var(--text-2);
+  color: var(--mut);
 }
-.user-info .credits b { color: var(--success); font-weight: 600; }
+.user-info .credits b { color: var(--ok); font-weight: 600; }
 
 /* ─── Main Content ───────────────────────────────────────────────────────── */
 .main {
@@ -204,18 +194,17 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 16px 24px;
-  border-bottom: 1px solid var(--border);
-  background: rgba(17,17,19,0.8);
-  backdrop-filter: blur(12px);
+  padding: 14px 24px;
+  border-bottom: 1px solid var(--line);
+  background: rgba(251,246,236,.94);
+  backdrop-filter: blur(6px);
   position: sticky;
   top: 0;
   z-index: 10;
 }
 
 .topbar h2 {
-  font-size: 16px;
-  font-weight: 600;
+  font: 600 16px/1.3 var(--disp);
 }
 
 .topbar-actions {
@@ -230,52 +219,50 @@ body {
   justify-content: center;
   gap: 6px;
   padding: 8px 14px;
-  border-radius: var(--radius-md);
-  font-size: 13px;
-  font-weight: 500;
+  border-radius: 8px;
+  font: 600 13px var(--body);
   cursor: pointer;
   transition: all 0.15s ease;
   border: none;
-  font-family: inherit;
 }
 
 .btn-primary {
-  background: var(--accent);
+  background: var(--acc);
   color: white;
 }
 .btn-primary:hover {
-  background: #9d6ffa;
-  box-shadow: var(--shadow-glow);
+  filter: brightness(1.1);
 }
 
 .btn-secondary {
-  background: var(--bg-3);
-  color: var(--text-0);
-  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--mut);
+  border: 1px solid var(--line);
 }
 .btn-secondary:hover {
-  background: var(--bg-hover);
-  border-color: var(--border-hover);
+  color: var(--txt);
+  border-color: var(--mut);
 }
 
 .btn-ghost {
   background: transparent;
-  color: var(--text-1);
+  color: var(--mut);
+  font-weight: 500;
 }
 .btn-ghost:hover {
-  background: var(--bg-hover);
-  color: var(--text-0);
+  color: var(--txt);
+  background: var(--panel2);
 }
 
 .btn svg {
-  width: 16px;
-  height: 16px;
+  width: 15px;
+  height: 15px;
 }
 
 /* ─── Content Area ───────────────────────────────────────────────────────── */
 .content {
   flex: 1;
-  padding: 24px;
+  padding: 20px 24px;
   overflow-y: auto;
 }
 
@@ -283,110 +270,215 @@ body {
 .stats-row {
   display: grid;
   grid-template-columns: repeat(4, 1fr);
-  gap: 16px;
-  margin-bottom: 24px;
+  gap: 14px;
+  margin-bottom: 20px;
 }
 
 .stat-card {
-  background: var(--bg-1);
-  border: 1px solid var(--border);
+  background: var(--panel);
+  border: 1px solid var(--line);
   border-radius: var(--radius-lg);
-  padding: 20px;
-  position: relative;
-  overflow: hidden;
+  padding: 16px 18px;
 }
-.stat-card::before {
-  content: "";
-  position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  height: 2px;
-  background: linear-gradient(90deg, var(--accent), transparent);
-  opacity: 0;
-  transition: opacity 0.2s;
+.stat-card:hover {
+  box-shadow: var(--shadow-sm);
 }
-.stat-card:hover::before { opacity: 1; }
 
 .stat-label {
-  font-size: 12px;
-  color: var(--text-2);
+  font-size: 11px;
+  color: var(--mut);
   text-transform: uppercase;
-  letter-spacing: 0.05em;
-  margin-bottom: 8px;
+  letter-spacing: 0.06em;
+  margin-bottom: 6px;
 }
 .stat-value {
-  font-size: 28px;
-  font-weight: 700;
+  font: 700 26px/1.1 var(--disp);
   letter-spacing: -0.02em;
 }
 .stat-value small {
-  font-size: 14px;
-  color: var(--text-2);
-  font-weight: 400;
+  font: 500 13px var(--body);
+  color: var(--mut);
 }
 .stat-change {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  font-size: 12px;
-  margin-top: 8px;
+  font-size: 11px;
+  font-weight: 600;
+  margin-top: 6px;
   padding: 2px 8px;
   border-radius: 99px;
 }
-.stat-change.up { background: var(--success-dim); color: var(--success); }
-.stat-change.down { background: var(--error-dim); color: var(--error); }
+.stat-change.up { background: var(--ok-dim); color: var(--ok); }
+.stat-change.down { background: var(--bad-dim); color: var(--bad); }
+.stat-change.neutral { background: var(--panel2); color: var(--mut); }
 
-/* ─── Resource Cards Grid ────────────────────────────────────────────────── */
+/* ─── Metrics Grid ───────────────────────────────────────────────────────── */
+.metrics-grid {
+  display: grid;
+  grid-template-columns: 2fr 1fr;
+  gap: 14px;
+  margin-bottom: 20px;
+}
+
+.chart-card {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  padding: 18px;
+}
+.chart-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 14px;
+}
+.chart-header h4 {
+  font: 500 13px var(--body);
+  color: var(--txt);
+}
+.chart-tabs {
+  display: flex;
+  gap: 4px;
+}
+.chart-tab {
+  padding: 4px 10px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--mut);
+  cursor: pointer;
+  border: none;
+  background: none;
+  transition: all 0.15s;
+}
+.chart-tab:hover {
+  color: var(--txt);
+  background: var(--panel2);
+}
+.chart-tab.active {
+  background: var(--acc-dim);
+  color: var(--acc);
+}
+
+.chart-placeholder {
+  height: 160px;
+  background: var(--panel2);
+  border-radius: var(--radius-sm);
+  position: relative;
+  overflow: hidden;
+}
+.chart-line {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  height: 100%;
+  background: linear-gradient(180deg, var(--acc-dim) 0%, transparent 100%);
+  clip-path: polygon(0% 70%, 10% 60%, 20% 75%, 30% 50%, 40% 60%, 50% 35%, 60% 50%, 70% 30%, 80% 45%, 90% 25%, 100% 40%, 100% 100%, 0% 100%);
+}
+.chart-line::after {
+  content: "";
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: var(--acc);
+  clip-path: polygon(0% 0%, 10% 0%, 10% 100%, 20% 100%, 20% 0%, 30% 0%, 30% 100%, 40% 100%, 40% 0%, 50% 0%, 50% 100%, 60% 100%, 60% 0%, 70% 0%, 70% 100%, 80% 100%, 80% 0%, 90% 0%, 90% 100%, 100% 100%, 100% 0%);
+  transform: translateY(-30px);
+}
+
+.activity-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.activity-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  transition: background 0.15s;
+}
+.activity-item:hover {
+  background: var(--panel2);
+}
+.activity-icon {
+  width: 32px;
+  height: 32px;
+  border-radius: var(--radius-sm);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.activity-icon.scale { background: var(--acc-dim); color: var(--acc); }
+.activity-icon.create { background: var(--ok-dim); color: var(--ok); }
+.activity-icon.delete { background: var(--bad-dim); color: var(--bad); }
+.activity-icon svg {
+  width: 16px;
+  height: 16px;
+}
+.activity-info { flex: 1; min-width: 0; }
+.activity-info .title {
+  font-size: 13px;
+  font-weight: 500;
+}
+.activity-info .time {
+  font-size: 11px;
+  color: var(--mut);
+}
+
+/* ─── Section Headers ────────────────────────────────────────────────────── */
 .section-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-bottom: 16px;
+  margin-bottom: 14px;
 }
 .section-header h3 {
-  font-size: 14px;
-  font-weight: 600;
-  color: var(--text-1);
+  font: 500 12px var(--body);
+  color: var(--mut);
   text-transform: uppercase;
-  letter-spacing: 0.05em;
+  letter-spacing: 0.06em;
 }
 
+/* ─── Resource Cards ─────────────────────────────────────────────────────── */
 .resources-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
-  gap: 16px;
+  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  gap: 14px;
 }
 
 .resource-card {
-  background: var(--bg-1);
-  border: 1px solid var(--border);
+  background: var(--panel);
+  border: 1px solid var(--line);
   border-radius: var(--radius-lg);
-  padding: 20px;
+  padding: 18px;
   transition: all 0.2s ease;
   cursor: pointer;
 }
 .resource-card:hover {
-  border-color: var(--border-hover);
+  border-color: var(--line);
+  box-shadow: var(--shadow);
   transform: translateY(-2px);
-  box-shadow: var(--shadow-md);
 }
 
 .resource-header {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  margin-bottom: 16px;
+  margin-bottom: 14px;
 }
 .resource-info h4 {
-  font-size: 15px;
-  font-weight: 600;
-  margin-bottom: 4px;
+  font: 600 15px/1.3 var(--disp);
+  margin-bottom: 3px;
 }
 .resource-info .type {
   font-size: 12px;
-  color: var(--text-2);
-  font-family: var(--font-mono);
+  color: var(--mut);
+  font-family: var(--mono);
 }
 
 /* Status Pills */
@@ -394,12 +486,10 @@ body {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 4px 10px;
+  padding: 3px 10px;
   border-radius: 99px;
   font-size: 11px;
   font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.03em;
 }
 .pill::before {
   content: "";
@@ -408,16 +498,16 @@ body {
   border-radius: 50%;
   background: currentColor;
 }
-.pill.running { background: var(--success-dim); color: var(--success); }
-.pill.stopped { background: var(--warning-dim); color: var(--warning); }
+.pill.running { background: var(--ok-dim); color: var(--ok); }
+.pill.stopped { background: var(--warn-dim); color: var(--warn); }
 .pill.provisioning { 
-  background: var(--accent-dim); 
-  color: var(--accent);
+  background: var(--acc-dim); 
+  color: var(--acc);
   animation: pulse 1.5s ease-in-out infinite;
 }
 .pill.scaling {
-  background: var(--info-dim);
-  color: var(--info);
+  background: var(--acc-dim);
+  color: var(--acc);
   animation: pulse 1.5s ease-in-out infinite;
 }
 @keyframes pulse {
@@ -428,30 +518,28 @@ body {
 .resource-metrics {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
-  gap: 12px;
-  margin-bottom: 16px;
+  gap: 10px;
+  margin-bottom: 14px;
 }
 
 .metric {
-  background: var(--bg-2);
+  background: var(--panel2);
   border-radius: var(--radius-sm);
   padding: 10px;
 }
 .metric-label {
   font-size: 10px;
-  color: var(--text-2);
+  color: var(--mut);
   text-transform: uppercase;
   letter-spacing: 0.05em;
   margin-bottom: 4px;
 }
 .metric-value {
-  font-size: 16px;
-  font-weight: 600;
-  font-family: var(--font-mono);
+  font: 600 15px var(--mono);
 }
 .metric-bar {
-  height: 3px;
-  background: var(--bg-3);
+  height: 4px;
+  background: var(--panel3);
   border-radius: 2px;
   margin-top: 6px;
   overflow: hidden;
@@ -461,32 +549,33 @@ body {
   border-radius: 2px;
   transition: width 0.3s ease;
 }
-.metric-bar-fill.low { background: var(--success); }
-.metric-bar-fill.medium { background: var(--warning); }
-.metric-bar-fill.high { background: var(--error); }
+.metric-bar-fill.low { background: var(--ok); }
+.metric-bar-fill.medium { background: var(--warn); }
+.metric-bar-fill.high { background: var(--bad); }
 
-/* Autoscaling indicator */
+/* Autoscaling badge */
 .autoscale-badge {
   display: flex;
   align-items: center;
   gap: 8px;
   padding: 8px 12px;
-  background: var(--bg-2);
+  background: var(--panel2);
   border-radius: var(--radius-sm);
   font-size: 12px;
+  border: 1px solid var(--line2);
 }
 .autoscale-badge .icon {
   width: 16px;
   height: 16px;
-  color: var(--accent);
+  color: var(--acc);
 }
 .autoscale-badge .range {
-  color: var(--text-2);
+  color: var(--mut);
 }
 .autoscale-badge .current {
   font-weight: 600;
-  color: var(--text-0);
-  font-family: var(--font-mono);
+  color: var(--txt);
+  font-family: var(--mono);
 }
 
 .resource-actions {
@@ -494,14 +583,14 @@ body {
   gap: 8px;
   margin-top: 12px;
   padding-top: 12px;
-  border-top: 1px solid var(--border);
+  border-top: 1px solid var(--line2);
 }
 
-/* ─── Creation Wizard (Multi-step) ───────────────────────────────────────── */
+/* ─── Creation Wizard ────────────────────────────────────────────────────── */
 .wizard-overlay {
   position: fixed;
   inset: 0;
-  background: rgba(0,0,0,0.8);
+  background: rgba(36,26,58,0.5);
   backdrop-filter: blur(4px);
   display: flex;
   align-items: center;
@@ -515,40 +604,39 @@ body {
 }
 
 .wizard {
-  background: var(--bg-1);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-xl);
-  width: min(680px, 95vw);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  width: min(640px, 95vw);
   max-height: 90vh;
   overflow: hidden;
   display: flex;
   flex-direction: column;
-  box-shadow: var(--shadow-lg);
-  animation: slideUp 0.3s ease;
+  box-shadow: var(--shadow);
+  animation: slideUp 0.25s ease;
 }
 @keyframes slideUp {
-  from { transform: translateY(20px); opacity: 0; }
+  from { transform: translateY(16px); opacity: 0; }
   to { transform: translateY(0); opacity: 1; }
 }
 
 .wizard-header {
-  padding: 20px 24px;
-  border-bottom: 1px solid var(--border);
+  padding: 18px 22px;
+  border-bottom: 1px solid var(--line);
   display: flex;
   align-items: center;
   justify-content: space-between;
 }
 .wizard-header h2 {
-  font-size: 18px;
-  font-weight: 600;
+  font: 600 17px var(--disp);
 }
 .wizard-close {
-  width: 32px;
-  height: 32px;
-  border-radius: var(--radius-sm);
+  width: 30px;
+  height: 30px;
+  border-radius: 6px;
   background: none;
   border: none;
-  color: var(--text-2);
+  color: var(--mut);
   cursor: pointer;
   display: flex;
   align-items: center;
@@ -556,34 +644,34 @@ body {
   transition: all 0.15s;
 }
 .wizard-close:hover {
-  background: var(--bg-hover);
-  color: var(--text-0);
+  background: var(--panel2);
+  color: var(--txt);
 }
 
 /* Step indicator */
 .wizard-steps {
   display: flex;
-  padding: 16px 24px;
+  padding: 14px 22px;
   gap: 8px;
-  border-bottom: 1px solid var(--border);
-  background: var(--bg-2);
+  border-bottom: 1px solid var(--line2);
+  background: var(--panel2);
 }
 .wizard-step {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 8px 16px;
+  padding: 6px 14px;
   border-radius: 99px;
   font-size: 12px;
   font-weight: 500;
-  color: var(--text-2);
+  color: var(--mut);
   transition: all 0.2s;
 }
 .wizard-step .num {
   width: 20px;
   height: 20px;
   border-radius: 50%;
-  background: var(--bg-3);
+  background: var(--panel3);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -591,25 +679,25 @@ body {
   font-weight: 600;
 }
 .wizard-step.active {
-  background: var(--accent-dim);
-  color: var(--accent);
+  background: var(--acc-dim);
+  color: var(--acc);
 }
 .wizard-step.active .num {
-  background: var(--accent);
+  background: var(--acc);
   color: white;
 }
 .wizard-step.done {
-  color: var(--success);
+  color: var(--ok);
 }
 .wizard-step.done .num {
-  background: var(--success);
+  background: var(--ok);
   color: white;
 }
 
 .wizard-body {
   flex: 1;
   overflow-y: auto;
-  padding: 24px;
+  padding: 22px;
 }
 
 /* Type selector */
@@ -617,27 +705,26 @@ body {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 12px;
-  margin-bottom: 24px;
+  margin-bottom: 22px;
 }
 .type-option {
-  padding: 20px;
-  background: var(--bg-2);
-  border: 2px solid var(--border);
-  border-radius: var(--radius-lg);
+  padding: 18px;
+  background: var(--panel2);
+  border: 2px solid var(--line);
+  border-radius: var(--radius-md);
   cursor: pointer;
   transition: all 0.2s;
   text-align: left;
 }
 .type-option:hover {
-  border-color: var(--border-hover);
+  border-color: var(--mut);
 }
 .type-option.selected {
-  border-color: var(--accent);
-  background: var(--accent-dim);
+  border-color: var(--acc);
+  background: var(--acc-dim);
 }
 .type-option h4 {
-  font-size: 15px;
-  font-weight: 600;
+  font: 600 14px var(--disp);
   margin-bottom: 4px;
   display: flex;
   align-items: center;
@@ -645,127 +732,118 @@ body {
 }
 .type-option p {
   font-size: 12px;
-  color: var(--text-2);
+  color: var(--mut);
   line-height: 1.4;
 }
 .type-option .icon {
-  width: 20px;
-  height: 20px;
-  color: var(--accent);
+  width: 18px;
+  height: 18px;
+  color: var(--acc);
 }
 
-/* Preset cards */
+/* Presets */
 .presets-grid {
   display: grid;
   grid-template-columns: repeat(4, 1fr);
   gap: 10px;
-  margin-bottom: 24px;
+  margin-bottom: 22px;
 }
 .preset-card {
   padding: 14px;
-  background: var(--bg-2);
-  border: 2px solid var(--border);
+  background: var(--panel2);
+  border: 2px solid var(--line);
   border-radius: var(--radius-md);
   cursor: pointer;
   transition: all 0.2s;
   text-align: center;
 }
 .preset-card:hover {
-  border-color: var(--border-hover);
-  transform: translateY(-2px);
+  border-color: var(--mut);
 }
 .preset-card.selected {
-  border-color: var(--accent);
-  background: var(--accent-dim);
+  border-color: var(--acc);
+  background: var(--acc-dim);
 }
 .preset-card h5 {
-  font-size: 13px;
-  font-weight: 600;
+  font: 600 13px var(--disp);
   margin-bottom: 6px;
 }
 .preset-card .specs {
   font-size: 11px;
-  color: var(--text-2);
+  color: var(--mut);
   line-height: 1.4;
 }
 .preset-card .price {
   font-size: 12px;
-  color: var(--accent);
+  color: var(--acc);
   font-weight: 600;
   margin-top: 8px;
 }
 
 /* Form fields */
 .form-group {
-  margin-bottom: 20px;
+  margin-bottom: 16px;
 }
 .form-label {
   display: block;
   font-size: 12px;
   font-weight: 500;
-  color: var(--text-1);
+  color: var(--txt);
   margin-bottom: 6px;
 }
 .form-label .optional {
-  color: var(--text-2);
+  color: var(--mut);
   font-weight: 400;
 }
 .form-input {
   width: 100%;
-  padding: 10px 14px;
-  background: var(--bg-2);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  color: var(--text-0);
-  font-size: 14px;
-  font-family: inherit;
+  padding: 10px 12px;
+  background: var(--panel2);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  color: var(--txt);
+  font: 14px var(--body);
   transition: all 0.15s;
 }
 .form-input:focus {
   outline: none;
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-dim);
+  border-color: var(--acc);
+  box-shadow: 0 0 0 3px var(--acc-dim);
 }
 .form-input::placeholder {
-  color: var(--text-2);
+  color: var(--mut);
 }
 .form-hint {
   font-size: 11px;
-  color: var(--text-2);
-  margin-top: 6px;
+  color: var(--mut);
+  margin-top: 5px;
 }
 
 .form-row {
   display: grid;
   grid-template-columns: repeat(2, 1fr);
-  gap: 16px;
-}
-.form-row-3 {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 16px;
+  gap: 14px;
 }
 .form-row-4 {
   display: grid;
   grid-template-columns: repeat(4, 1fr);
-  gap: 16px;
+  gap: 14px;
 }
 
-/* Collapsible advanced section */
+/* Advanced section */
 .advanced-section {
-  margin-top: 24px;
-  border: 1px solid var(--border);
+  margin-top: 22px;
+  border: 1px solid var(--line);
   border-radius: var(--radius-md);
   overflow: hidden;
 }
 .advanced-toggle {
   width: 100%;
-  padding: 14px 16px;
-  background: var(--bg-2);
+  padding: 12px 14px;
+  background: var(--panel2);
   border: none;
-  color: var(--text-1);
-  font-size: 13px;
-  font-weight: 500;
+  color: var(--mut);
+  font: 500 13px var(--body);
   cursor: pointer;
   display: flex;
   align-items: center;
@@ -773,8 +851,8 @@ body {
   transition: all 0.15s;
 }
 .advanced-toggle:hover {
-  background: var(--bg-hover);
-  color: var(--text-0);
+  background: var(--panel3);
+  color: var(--txt);
 }
 .advanced-toggle svg {
   width: 16px;
@@ -787,6 +865,7 @@ body {
 .advanced-content {
   padding: 16px;
   display: none;
+  border-top: 1px solid var(--line2);
 }
 .advanced-content.show {
   display: block;
@@ -794,7 +873,8 @@ body {
 
 /* Autoscaling config */
 .autoscale-config {
-  background: var(--bg-2);
+  background: var(--panel2);
+  border: 1px solid var(--line);
   border-radius: var(--radius-md);
   padding: 16px;
   margin-top: 16px;
@@ -803,11 +883,10 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-bottom: 16px;
+  margin-bottom: 14px;
 }
 .autoscale-header h4 {
-  font-size: 13px;
-  font-weight: 600;
+  font: 500 13px var(--body);
   display: flex;
   align-items: center;
   gap: 8px;
@@ -815,33 +894,36 @@ body {
 .autoscale-header h4 svg {
   width: 16px;
   height: 16px;
-  color: var(--accent);
+  color: var(--acc);
 }
 .toggle-switch {
   position: relative;
-  width: 44px;
+  width: 42px;
   height: 24px;
-  background: var(--bg-3);
+  background: var(--panel3);
   border-radius: 12px;
   cursor: pointer;
   transition: background 0.2s;
+  border: 1px solid var(--line);
 }
 .toggle-switch.on {
-  background: var(--accent);
+  background: var(--acc);
+  border-color: var(--acc);
 }
 .toggle-switch::after {
   content: "";
   position: absolute;
   top: 2px;
   left: 2px;
-  width: 20px;
-  height: 20px;
+  width: 18px;
+  height: 18px;
   background: white;
   border-radius: 50%;
   transition: transform 0.2s;
+  box-shadow: 0 1px 3px rgba(0,0,0,0.2);
 }
 .toggle-switch.on::after {
-  transform: translateX(20px);
+  transform: translateX(18px);
 }
 
 .scale-visual {
@@ -849,107 +931,95 @@ body {
   align-items: center;
   gap: 12px;
   padding: 12px;
-  background: var(--bg-1);
+  background: var(--panel);
   border-radius: var(--radius-sm);
-  margin-bottom: 16px;
+  margin-bottom: 14px;
+  border: 1px solid var(--line2);
 }
 .scale-visual .bar {
   flex: 1;
   height: 8px;
-  background: var(--bg-3);
+  background: var(--panel3);
   border-radius: 4px;
   position: relative;
 }
 .scale-visual .bar-fill {
   position: absolute;
-  left: 0;
+  left: 10%;
   top: 0;
   height: 100%;
-  background: linear-gradient(90deg, var(--accent), var(--success));
+  background: linear-gradient(90deg, var(--acc), var(--ok));
   border-radius: 4px;
-  width: 30%;
-}
-.scale-visual .markers {
-  position: absolute;
-  top: -18px;
-  left: 0;
-  right: 0;
-  display: flex;
-  justify-content: space-between;
-}
-.scale-visual .marker {
-  font-size: 10px;
-  color: var(--text-2);
+  width: 40%;
 }
 .scale-visual .label {
   font-size: 11px;
-  color: var(--text-2);
+  color: var(--mut);
   white-space: nowrap;
 }
 
-/* Cost estimator */
+/* Cost card */
 .cost-card {
-  background: linear-gradient(135deg, var(--bg-2), var(--bg-3));
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  padding: 20px;
-  margin-top: 24px;
+  background: var(--panel2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  padding: 18px;
+  margin-top: 20px;
 }
 .cost-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-bottom: 12px;
+  margin-bottom: 10px;
 }
 .cost-header h4 {
-  font-size: 12px;
-  color: var(--text-2);
+  font-size: 11px;
+  color: var(--mut);
   text-transform: uppercase;
-  letter-spacing: 0.05em;
+  letter-spacing: 0.06em;
 }
 .cost-value {
-  font-size: 32px;
-  font-weight: 700;
+  font: 700 28px var(--disp);
+  color: var(--acc);
   letter-spacing: -0.02em;
 }
 .cost-value small {
-  font-size: 14px;
-  color: var(--text-2);
-  font-weight: 400;
+  font: 500 13px var(--body);
+  color: var(--mut);
 }
 .cost-breakdown {
   display: flex;
   flex-wrap: wrap;
-  gap: 16px;
-  margin-top: 12px;
-  padding-top: 12px;
-  border-top: 1px solid var(--border);
+  gap: 14px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line2);
 }
 .cost-item {
   font-size: 12px;
-  color: var(--text-2);
+  color: var(--mut);
 }
 .cost-item b {
-  color: var(--text-1);
+  color: var(--txt);
 }
 
 /* Preview card */
 .preview-card {
-  background: var(--bg-2);
-  border: 1px dashed var(--border);
-  border-radius: var(--radius-lg);
-  padding: 20px;
-  margin-top: 24px;
+  background: var(--panel2);
+  border: 1px dashed var(--line);
+  border-radius: var(--radius-md);
+  padding: 18px;
+  margin-top: 20px;
 }
 .preview-header {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin-bottom: 16px;
-  font-size: 12px;
-  color: var(--text-2);
+  margin-bottom: 14px;
+  font-size: 11px;
+  color: var(--mut);
   text-transform: uppercase;
-  letter-spacing: 0.05em;
+  letter-spacing: 0.06em;
 }
 .preview-header svg {
   width: 14px;
@@ -960,8 +1030,7 @@ body {
   align-items: center;
   justify-content: center;
   gap: 20px;
-  padding: 20px;
-  min-height: 100px;
+  padding: 16px;
 }
 .preview-box {
   display: flex;
@@ -970,183 +1039,56 @@ body {
   gap: 8px;
 }
 .preview-icon {
-  width: 48px;
-  height: 48px;
-  background: var(--bg-3);
-  border-radius: var(--radius-md);
+  width: 44px;
+  height: 44px;
+  background: var(--panel3);
+  border-radius: var(--radius-sm);
   display: flex;
   align-items: center;
   justify-content: center;
+  border: 1px solid var(--line);
 }
 .preview-icon svg {
-  width: 24px;
-  height: 24px;
-  color: var(--accent);
+  width: 22px;
+  height: 22px;
+  color: var(--acc);
 }
 .preview-label {
   font-size: 11px;
-  color: var(--text-2);
+  color: var(--mut);
 }
 .preview-arrow {
-  color: var(--text-2);
+  color: var(--mut);
+  font-size: 18px;
 }
 .preview-replicas {
   display: flex;
   gap: 6px;
 }
 .preview-replica {
-  width: 36px;
-  height: 36px;
-  background: var(--success-dim);
-  border: 1px solid var(--success);
+  width: 34px;
+  height: 34px;
+  background: var(--ok-dim);
+  border: 1px solid var(--ok);
   border-radius: var(--radius-sm);
   display: flex;
   align-items: center;
   justify-content: center;
   font-size: 10px;
   font-weight: 600;
-  color: var(--success);
+  color: var(--ok);
 }
 
 .wizard-footer {
-  padding: 16px 24px;
-  border-top: 1px solid var(--border);
+  padding: 14px 22px;
+  border-top: 1px solid var(--line);
   display: flex;
   justify-content: space-between;
-  background: var(--bg-2);
+  background: var(--panel2);
 }
 .wizard-footer .left {
   display: flex;
   gap: 8px;
-}
-
-/* ─── Metrics Dashboard ──────────────────────────────────────────────────── */
-.metrics-grid {
-  display: grid;
-  grid-template-columns: 2fr 1fr;
-  gap: 16px;
-  margin-top: 16px;
-}
-
-.chart-card {
-  background: var(--bg-1);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  padding: 20px;
-}
-.chart-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-bottom: 16px;
-}
-.chart-header h4 {
-  font-size: 13px;
-  font-weight: 600;
-}
-.chart-tabs {
-  display: flex;
-  gap: 4px;
-}
-.chart-tab {
-  padding: 4px 10px;
-  border-radius: 6px;
-  font-size: 11px;
-  font-weight: 500;
-  color: var(--text-2);
-  cursor: pointer;
-  border: none;
-  background: none;
-  transition: all 0.15s;
-}
-.chart-tab:hover {
-  color: var(--text-0);
-  background: var(--bg-hover);
-}
-.chart-tab.active {
-  background: var(--accent-dim);
-  color: var(--accent);
-}
-
-/* Fake chart visualization */
-.chart-placeholder {
-  height: 200px;
-  background: 
-    linear-gradient(90deg, transparent 0%, var(--accent-dim) 50%, transparent 100%),
-    repeating-linear-gradient(
-      90deg,
-      var(--bg-2) 0px,
-      var(--bg-2) 1px,
-      transparent 1px,
-      transparent 40px
-    ),
-    repeating-linear-gradient(
-      0deg,
-      var(--bg-2) 0px,
-      var(--bg-2) 1px,
-      transparent 1px,
-      transparent 40px
-    );
-  border-radius: var(--radius-sm);
-  position: relative;
-  overflow: hidden;
-}
-.chart-line {
-  position: absolute;
-  bottom: 20%;
-  left: 0;
-  right: 0;
-  height: 2px;
-  background: var(--accent);
-  clip-path: polygon(0% 60%, 10% 50%, 20% 70%, 30% 40%, 40% 55%, 50% 30%, 60% 45%, 70% 25%, 80% 40%, 90% 20%, 100% 35%, 100% 100%, 0% 100%);
-}
-.chart-line::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  background: linear-gradient(180deg, var(--accent-dim), transparent);
-  opacity: 0.5;
-}
-
-.activity-list {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-.activity-item {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 12px;
-  border-radius: var(--radius-sm);
-  transition: background 0.15s;
-}
-.activity-item:hover {
-  background: var(--bg-2);
-}
-.activity-icon {
-  width: 32px;
-  height: 32px;
-  border-radius: var(--radius-sm);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-.activity-icon.scale { background: var(--info-dim); color: var(--info); }
-.activity-icon.create { background: var(--success-dim); color: var(--success); }
-.activity-icon.delete { background: var(--error-dim); color: var(--error); }
-.activity-icon svg {
-  width: 16px;
-  height: 16px;
-}
-.activity-info { flex: 1; min-width: 0; }
-.activity-info .title {
-  font-size: 13px;
-  font-weight: 500;
-}
-.activity-info .time {
-  font-size: 11px;
-  color: var(--text-2);
 }
 
 /* ─── Responsive ─────────────────────────────────────────────────────────── */
@@ -1155,13 +1097,7 @@ body {
     grid-template-columns: 1fr;
   }
   .sidebar {
-    position: fixed;
-    left: -260px;
-    transition: left 0.3s;
-    z-index: 50;
-  }
-  .sidebar.open {
-    left: 0;
+    display: none;
   }
   .stats-row {
     grid-template-columns: repeat(2, 1fr);
@@ -1181,8 +1117,14 @@ body {
   <!-- Sidebar -->
   <aside class="sidebar">
     <div class="sidebar-brand">
-      <h1>nube<span>CITA</span></h1>
-      <p>Cluster SURUS</p>
+      <svg width="28" height="28" viewBox="0 0 32 32" fill="none">
+        <rect width="32" height="32" rx="8" fill="#a62868"/>
+        <path d="M8 12h16M8 16h12M8 20h8" stroke="white" stroke-width="2.5" stroke-linecap="round"/>
+      </svg>
+      <div>
+        <div class="name">nube<b>CITA</b></div>
+        <div class="sub">Cluster SURUS</div>
+      </div>
     </div>
     
     <nav class="sidebar-nav">
@@ -1216,11 +1158,11 @@ body {
       
       <div class="nav-section">Cuenta</div>
       <button class="nav-item">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42"/></svg>
         <span>Configuración</span>
       </button>
       <button class="nav-item">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
         <span>API & Tokens</span>
       </button>
     </nav>
@@ -1242,11 +1184,11 @@ body {
       <h2>Dashboard</h2>
       <div class="topbar-actions">
         <button class="btn btn-secondary">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17,8 12,3 7,8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17,8 12,3 7,8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
           Importar
         </button>
         <button class="btn btn-primary" onclick="document.getElementById(wizard).style.display=flex">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
           Crear Recurso
         </button>
       </div>
@@ -1263,12 +1205,12 @@ body {
         <div class="stat-card">
           <div class="stat-label">Servicios</div>
           <div class="stat-value">8 <small>/ 23 réplicas</small></div>
-          <div class="stat-change up">↑ 5 réplicas (autoscale)</div>
+          <div class="stat-change up">↑ 5 (autoscale)</div>
         </div>
         <div class="stat-card">
           <div class="stat-label">AI Endpoints</div>
           <div class="stat-value">3</div>
-          <div class="stat-change">2 GPU, 1 CPU</div>
+          <div class="stat-change neutral">2 GPU · 1 CPU</div>
         </div>
         <div class="stat-card">
           <div class="stat-label">Consumo / hora</div>
@@ -1277,7 +1219,7 @@ body {
         </div>
       </div>
       
-      <!-- Metrics Dashboard -->
+      <!-- Metrics -->
       <div class="metrics-grid">
         <div class="chart-card">
           <div class="chart-header">
@@ -1301,7 +1243,7 @@ body {
           <div class="activity-list">
             <div class="activity-item">
               <div class="activity-icon scale">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8"/><polyline points="7.5,4.21 12,6.81 16.5,4.21"/><polyline points="7.5,19.79 7.5,14.6 3,12"/><polyline points="21,12 16.5,14.6 16.5,19.79"/></svg>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8l-7-4-7 4v8l7 4 7-4z"/></svg>
               </div>
               <div class="activity-info">
                 <div class="title">api-prod escaló 2→4 réplicas</div>
@@ -1319,7 +1261,7 @@ body {
             </div>
             <div class="activity-item">
               <div class="activity-icon scale">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8"/></svg>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8l-7-4-7 4v8l7 4 7-4z"/></svg>
               </div>
               <div class="activity-info">
                 <div class="title">worker-bg escaló 0→1 (wake)</div>
@@ -1330,14 +1272,13 @@ body {
         </div>
       </div>
       
-      <!-- Services Section -->
-      <div class="section-header" style="margin-top: 24px">
+      <!-- Services -->
+      <div class="section-header">
         <h3>Servicios</h3>
         <button class="btn btn-ghost">Ver todos →</button>
       </div>
       
       <div class="resources-grid">
-        <!-- Service Card 1 -->
         <div class="resource-card">
           <div class="resource-header">
             <div class="resource-info">
@@ -1365,20 +1306,19 @@ body {
           </div>
           
           <div class="autoscale-badge">
-            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8l-7-4-7 4v8l7 4 7-4z"/></svg>
             <span class="range">Autoscale:</span>
             <span class="current">2 → 4 → 8</span>
-            <span style="color: var(--success); font-size: 11px; margin-left: auto;">● 70% threshold</span>
+            <span style="color: var(--ok); font-size: 11px; margin-left: auto;">● 70%</span>
           </div>
           
           <div class="resource-actions">
-            <button class="btn btn-ghost btn-sm">Logs</button>
-            <button class="btn btn-ghost btn-sm">Escalar</button>
-            <button class="btn btn-secondary btn-sm" style="margin-left: auto;">Configurar</button>
+            <button class="btn btn-ghost">Logs</button>
+            <button class="btn btn-ghost">Escalar</button>
+            <button class="btn btn-secondary" style="margin-left: auto;">Configurar</button>
           </div>
         </div>
         
-        <!-- Service Card 2 - Scaling -->
         <div class="resource-card">
           <div class="resource-header">
             <div class="resource-info">
@@ -1406,28 +1346,29 @@ body {
           </div>
           
           <div class="autoscale-badge">
-            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8l-7-4-7 4v8l7 4 7-4z"/></svg>
             <span class="range">Scale-to-zero:</span>
             <span class="current">0 → 1 → 3</span>
-            <span style="color: var(--info); font-size: 11px; margin-left: auto;">↑ escalando a 2...</span>
+            <span style="color: var(--acc); font-size: 11px; margin-left: auto;">↑ escalando...</span>
           </div>
           
           <div class="resource-actions">
-            <button class="btn btn-ghost btn-sm">Logs</button>
-            <button class="btn btn-ghost btn-sm">Escalar</button>
-            <button class="btn btn-secondary btn-sm" style="margin-left: auto;">Configurar</button>
+            <button class="btn btn-ghost">Logs</button>
+            <button class="btn btn-ghost">Escalar</button>
+            <button class="btn btn-secondary" style="margin-left: auto;">Configurar</button>
           </div>
         </div>
         
-        <!-- Service Card 3 -->
         <div class="resource-card">
-          <div class="resource-info">
-            <h4>redis-cache</h4>
-            <div class="type">redis:7-alpine · 1 réplica</div>
+          <div class="resource-header">
+            <div class="resource-info">
+              <h4>redis-cache</h4>
+              <div class="type">redis:7-alpine · 1 réplica</div>
+            </div>
+            <span class="pill running">Running</span>
           </div>
-          <span class="pill running" style="position: absolute; top: 20px; right: 20px;">Running</span>
           
-          <div class="resource-metrics" style="margin-top: 32px;">
+          <div class="resource-metrics">
             <div class="metric">
               <div class="metric-label">CPU</div>
               <div class="metric-value">12%</div>
@@ -1445,8 +1386,8 @@ body {
           </div>
           
           <div class="resource-actions">
-            <button class="btn btn-ghost btn-sm">Logs</button>
-            <button class="btn btn-secondary btn-sm" style="margin-left: auto;">Configurar</button>
+            <button class="btn btn-ghost">Logs</button>
+            <button class="btn btn-secondary" style="margin-left: auto;">Configurar</button>
           </div>
         </div>
       </div>
@@ -1454,243 +1395,113 @@ body {
   </main>
 </div>
 
-<!-- Creation Wizard Modal -->
+<!-- Wizard Modal -->
 <div class="wizard-overlay" id="wizard" style="display: none;" onclick="if(event.target===this)this.style.display=none">
   <div class="wizard">
     <div class="wizard-header">
       <h2>Crear nuevo recurso</h2>
       <button class="wizard-close" onclick="document.getElementById(wizard).style.display=none">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="20" height="20"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
       </button>
     </div>
     
     <div class="wizard-steps">
-      <div class="wizard-step done">
-        <span class="num">✓</span>
-        <span>Tipo</span>
-      </div>
-      <div class="wizard-step active">
-        <span class="num">2</span>
-        <span>Configuración</span>
-      </div>
-      <div class="wizard-step">
-        <span class="num">3</span>
-        <span>Avanzado</span>
-      </div>
-      <div class="wizard-step">
-        <span class="num">4</span>
-        <span>Revisar</span>
-      </div>
+      <div class="wizard-step done"><span class="num">✓</span><span>Tipo</span></div>
+      <div class="wizard-step active"><span class="num">2</span><span>Configuración</span></div>
+      <div class="wizard-step"><span class="num">3</span><span>Avanzado</span></div>
+      <div class="wizard-step"><span class="num">4</span><span>Revisar</span></div>
     </div>
     
     <div class="wizard-body">
-      <!-- Type Selection (Step 1) -->
       <div class="type-selector">
         <div class="type-option">
-          <h4>
-            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
-            Máquina Virtual
-          </h4>
-          <p>Ubuntu/Debian con IP propia, SSH público, GPU opcional. Ideal para dev, training, servicios pesados.</p>
+          <h4><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg> Máquina Virtual</h4>
+          <p>Ubuntu/Debian con IP propia, SSH público, GPU opcional.</p>
         </div>
         <div class="type-option selected">
-          <h4>
-            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>
-            Servicio (Contenedor)
-          </h4>
-          <p>Docker con autoscaling, scale-to-zero, rolling deploys. Ideal para APIs, workers, microservicios.</p>
+          <h4><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8l-7-4-7 4v8l7 4 7-4z"/></svg> Servicio (Contenedor)</h4>
+          <p>Docker con autoscaling, scale-to-zero, rolling deploys.</p>
         </div>
       </div>
       
-      <!-- Presets -->
       <div class="form-label">Elige un punto de partida</div>
       <div class="presets-grid">
-        <div class="preset-card">
-          <h5>Tiny</h5>
-          <div class="specs">1 CPU · 512 MB<br>1 réplica</div>
-          <div class="price">~0.15 cr/h</div>
-        </div>
-        <div class="preset-card selected">
-          <h5>Small</h5>
-          <div class="specs">2 CPU · 1 GB<br>2 réplicas</div>
-          <div class="price">~0.45 cr/h</div>
-        </div>
-        <div class="preset-card">
-          <h5>Medium</h5>
-          <div class="specs">4 CPU · 4 GB<br>2 réplicas</div>
-          <div class="price">~1.20 cr/h</div>
-        </div>
-        <div class="preset-card">
-          <h5>Large</h5>
-          <div class="specs">8 CPU · 8 GB<br>3 réplicas</div>
-          <div class="price">~2.80 cr/h</div>
-        </div>
+        <div class="preset-card"><h5>Tiny</h5><div class="specs">1 CPU · 512 MB</div><div class="price">~0.15 cr/h</div></div>
+        <div class="preset-card selected"><h5>Small</h5><div class="specs">2 CPU · 1 GB</div><div class="price">~0.45 cr/h</div></div>
+        <div class="preset-card"><h5>Medium</h5><div class="specs">4 CPU · 4 GB</div><div class="price">~1.20 cr/h</div></div>
+        <div class="preset-card"><h5>Large</h5><div class="specs">8 CPU · 8 GB</div><div class="price">~2.80 cr/h</div></div>
       </div>
       
-      <!-- Basic Config -->
-      <div class="form-row" style="margin-top: 20px;">
-        <div class="form-group">
-          <label class="form-label">Nombre del servicio</label>
-          <input type="text" class="form-input" placeholder="mi-api" value="api-prod">
-        </div>
-        <div class="form-group">
-          <label class="form-label">Imagen</label>
-          <input type="text" class="form-input" placeholder="nginx:alpine" value="node:20-alpine">
-        </div>
+      <div class="form-row">
+        <div class="form-group"><label class="form-label">Nombre</label><input type="text" class="form-input" value="api-prod"></div>
+        <div class="form-group"><label class="form-label">Imagen</label><input type="text" class="form-input" value="node:20-alpine"></div>
       </div>
       
       <div class="form-row-4">
-        <div class="form-group">
-          <label class="form-label">CPU (cores)</label>
-          <input type="number" class="form-input" value="2" min="1">
-        </div>
-        <div class="form-group">
-          <label class="form-label">RAM (MB)</label>
-          <input type="number" class="form-input" value="1024" min="128">
-        </div>
-        <div class="form-group">
-          <label class="form-label">Réplicas</label>
-          <input type="number" class="form-input" value="2" min="1">
-        </div>
-        <div class="form-group">
-          <label class="form-label">Puerto</label>
-          <input type="number" class="form-input" value="3000">
-        </div>
+        <div class="form-group"><label class="form-label">CPU</label><input type="number" class="form-input" value="2"></div>
+        <div class="form-group"><label class="form-label">RAM (MB)</label><input type="number" class="form-input" value="1024"></div>
+        <div class="form-group"><label class="form-label">Réplicas</label><input type="number" class="form-input" value="2"></div>
+        <div class="form-group"><label class="form-label">Puerto</label><input type="number" class="form-input" value="3000"></div>
       </div>
       
-      <!-- Autoscaling Config -->
       <div class="autoscale-config">
         <div class="autoscale-header">
-          <h4>
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>
-            Autoscaling
-          </h4>
+          <h4><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8l-7-4-7 4v8l7 4 7-4z"/></svg> Autoscaling</h4>
           <div class="toggle-switch on"></div>
         </div>
-        
         <div class="scale-visual">
-          <span class="label">0 (zero)</span>
-          <div class="bar">
-            <div class="bar-fill" style="left: 10%; width: 40%;"></div>
-            <div class="markers">
-              <span class="marker">min: 1</span>
-              <span class="marker" style="position: absolute; left: 50%;">actual: 2</span>
-              <span class="marker" style="position: absolute; right: 0;">max: 8</span>
-            </div>
-          </div>
-          <span class="label">8 réplicas</span>
+          <span class="label">0</span>
+          <div class="bar"><div class="bar-fill"></div></div>
+          <span class="label">8 max</span>
         </div>
-        
         <div class="form-row-4">
-          <div class="form-group">
-            <label class="form-label">Min réplicas</label>
-            <input type="number" class="form-input" value="1" min="0">
-            <div class="form-hint">0 = scale-to-zero</div>
-          </div>
-          <div class="form-group">
-            <label class="form-label">Max réplicas</label>
-            <input type="number" class="form-input" value="8" min="1">
-          </div>
-          <div class="form-group">
-            <label class="form-label">CPU threshold</label>
-            <input type="number" class="form-input" value="70" min="10" max="95">
-            <div class="form-hint">% para scale up</div>
-          </div>
-          <div class="form-group">
-            <label class="form-label">Cooldown</label>
-            <input type="number" class="form-input" value="60" min="10">
-            <div class="form-hint">segundos</div>
-          </div>
+          <div class="form-group"><label class="form-label">Min</label><input type="number" class="form-input" value="1"><div class="form-hint">0 = scale-to-zero</div></div>
+          <div class="form-group"><label class="form-label">Max</label><input type="number" class="form-input" value="8"></div>
+          <div class="form-group"><label class="form-label">CPU %</label><input type="number" class="form-input" value="70"></div>
+          <div class="form-group"><label class="form-label">Cooldown</label><input type="number" class="form-input" value="60"></div>
         </div>
       </div>
       
-      <!-- Advanced Section (Collapsible) -->
       <div class="advanced-section">
         <button class="advanced-toggle" onclick="this.classList.toggle(open);this.nextElementSibling.classList.toggle(show)">
           <span>Configuración avanzada</span>
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6,9 12,15 18,9"/></svg>
         </button>
         <div class="advanced-content">
-          <div class="form-group">
-            <label class="form-label">Variables de entorno <span class="optional">(opcional)</span></label>
-            <textarea class="form-input" rows="3" placeholder="NODE_ENV=production&#10;API_KEY=xxx"></textarea>
-            <div class="form-hint">Una por línea: KEY=value</div>
-          </div>
-          
+          <div class="form-group"><label class="form-label">Variables de entorno <span class="optional">(opcional)</span></label><textarea class="form-input" rows="2" placeholder="NODE_ENV=production"></textarea></div>
           <div class="form-row">
-            <div class="form-group">
-              <label class="form-label">Comando <span class="optional">(opcional)</span></label>
-              <input type="text" class="form-input" placeholder="npm start">
-            </div>
-            <div class="form-group">
-              <label class="form-label">Healthcheck path</label>
-              <input type="text" class="form-input" placeholder="/health" value="/health">
-            </div>
-          </div>
-          
-          <div class="form-group">
-            <label class="form-label">Registry privado <span class="optional">(opcional)</span></label>
-            <input type="text" class="form-input" placeholder="ghcr.io/tu-org">
-            <div class="form-hint">Requiere configurar credenciales en Configuración → Registries</div>
+            <div class="form-group"><label class="form-label">Comando</label><input type="text" class="form-input" placeholder="npm start"></div>
+            <div class="form-group"><label class="form-label">Healthcheck</label><input type="text" class="form-input" value="/health"></div>
           </div>
         </div>
       </div>
       
-      <!-- Cost Estimator -->
       <div class="cost-card">
-        <div class="cost-header">
-          <h4>Costo estimado</h4>
-          <span style="color: var(--success); font-size: 12px;">● Saldo suficiente</span>
-        </div>
-        <div class="cost-value">0.45 <small>créditos/hora</small></div>
+        <div class="cost-header"><h4>Costo estimado</h4><span style="color: var(--ok); font-size: 12px;">● Saldo OK</span></div>
+        <div class="cost-value">0.45 <small>cr/hora</small></div>
         <div class="cost-breakdown">
-          <div class="cost-item">CPU: <b>2 × 0.10</b> = 0.20</div>
-          <div class="cost-item">RAM: <b>1GB × 0.05</b> = 0.05</div>
+          <div class="cost-item">CPU: <b>0.20</b></div>
+          <div class="cost-item">RAM: <b>0.05</b></div>
           <div class="cost-item">× <b>2 réplicas</b></div>
-          <div class="cost-item" style="margin-left: auto; color: var(--text-0);">≈ <b>2,770 h</b> con tu saldo</div>
+          <div class="cost-item" style="margin-left: auto;">≈ <b>2,770 h</b> con tu saldo</div>
         </div>
       </div>
       
-      <!-- Preview -->
       <div class="preview-card">
-        <div class="preview-header">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
-          Preview de arquitectura
-        </div>
+        <div class="preview-header"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42"/></svg> Preview</div>
         <div class="preview-visual">
-          <div class="preview-box">
-            <div class="preview-icon">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
-            </div>
-            <div class="preview-label">Tráfico</div>
-          </div>
+          <div class="preview-box"><div class="preview-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/></svg></div><div class="preview-label">Tráfico</div></div>
           <div class="preview-arrow">→</div>
-          <div class="preview-box">
-            <div class="preview-icon">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-            </div>
-            <div class="preview-label">Proxy L7</div>
-          </div>
+          <div class="preview-box"><div class="preview-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg></div><div class="preview-label">Proxy</div></div>
           <div class="preview-arrow">→</div>
-          <div class="preview-box">
-            <div class="preview-replicas">
-              <div class="preview-replica">#1</div>
-              <div class="preview-replica">#2</div>
-            </div>
-            <div class="preview-label">api-prod (2 réplicas)</div>
-          </div>
+          <div class="preview-box"><div class="preview-replicas"><div class="preview-replica">#1</div><div class="preview-replica">#2</div></div><div class="preview-label">api-prod</div></div>
         </div>
       </div>
     </div>
     
     <div class="wizard-footer">
-      <div class="left">
-        <button class="btn btn-ghost">← Anterior</button>
-      </div>
-      <div>
-        <button class="btn btn-secondary" onclick="document.getElementById(wizard).style.display=none">Cancelar</button>
-        <button class="btn btn-primary">Crear servicio →</button>
-      </div>
+      <div class="left"><button class="btn btn-ghost">← Anterior</button></div>
+      <div><button class="btn btn-secondary" onclick="document.getElementById(wizard).style.display=none">Cancelar</button> <button class="btn btn-primary">Crear servicio →</button></div>
     </div>
   </div>
 </div>

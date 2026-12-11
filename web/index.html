@@ -531,7 +531,7 @@ body.has-nav #contentWrap{margin-left:var(--nav-w);transition:margin-left .18s e
 let session=null;      // {role, token, clientId?}
 let brand={name:"nubecita",domain:"nubecita.surus.lat"};
 let adminTab="overview";
-let clientFilter="active";
+let clientFilter="all";
 const $=s=>document.querySelector(s);
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 // F-021 (08/12): escape para valores DENTRO de strings JS de atributos
@@ -711,7 +711,7 @@ const ICO={
 };
 const CLIENT_NAV=[
   {k:"res",lbl:"Resumen",icon:"dash",hint:"Cuota, uso y saldo"},
-  {k:"vms",lbl:"VMs y servicios",icon:"vm",hint:"Creá y operá tus máquinas"},
+  {k:"vms",lbl:"VMs y servicios",icon:"vm",hint:"Creá y gestioná tus recursos"},
   {k:"credits",lbl:"Costos y créditos",icon:"coin",hint:"Consumo de los últimos 30 días"},
   {k:"api",lbl:"API y tokens",icon:"api",hint:"Integración y credenciales"},
   {k:"cfg",lbl:"Cuenta",icon:"user",hint:"SSH y claves"},
@@ -1031,6 +1031,16 @@ function clientHtml(){
       </div>
       <div class="filt" id="vmFilt"></div>
       <div id="vms" data-err="vms"></div>
+
+      <div class="main-topbar" style="margin-top:24px">
+        <h2>Servicios</h2>
+        <div class="topbar-actions">
+          <input id="svSearch" class="srch" placeholder="Buscar..." oninput="clientSearch('sv')" style="width:200px">
+          <button onclick="openCreate('sv')">+ Crear servicio</button>
+        </div>
+      </div>
+      <div class="filt" id="svFilt"></div>
+      <div id="svcs" data-err="svcs"></div>
     </div>
     <div id="clCreditsPane" style="display:none"></div>
     <div id="clCfgPane" style="display:none"></div>
@@ -1419,7 +1429,7 @@ function openCreate(kind){
     <h3>${isVm?"Crear VM":"Crear servicio (contenedor)"}</h3>
     <p class="muted" style="margin-top:0">${isVm
       ?"Ubuntu 24.04 · IP fija en tu LAN · hostname SSH público propio. Puede tardar ~1 min."
-      :"Nomad + docker en el cluster."}</p>
+      :"Contenedor con load balancer incluido (Caddy L7)."}</p>
     ${isVm?`
       <div class="fld"><label>Nombre</label><input id="cName" placeholder="mi-vm" style="margin-top:0" oninput="namePreview()"></div>
       <div id="cNameOut"></div>
@@ -1436,8 +1446,8 @@ function openCreate(kind){
         <div class="fld"><label>Disco (GB)</label><input id="cDisk" type="number" value="10" min="1"></div>
       </div>
       <div class="fld"><label>GPU (opcional)</label>
-        <select id="cGpu" style="margin-top:0"><option value="">Sin GPU (contenedor LXC)</option></select>
-        <p class="hint" style="margin:6px 0 0">Con GPU: VM QEMU passthrough, disco mínimo 8 GB. Puede tardar 2-3 min.</p>
+        <select id="cGpu" style="margin-top:0"><option value="">Sin GPU</option></select>
+        <p class="hint" style="margin:6px 0 0">Con GPU la creación puede tardar 2-3 min.</p>
       </div>
       <div class="fld" style="margin-top:14px">
         <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
@@ -1454,7 +1464,7 @@ function openCreate(kind){
         <button data-p="small" class="on" onclick="pickPreset('small',this)">Small 2c/1G/2rep</button>
         <button data-p="medium" onclick="pickPreset('medium',this)">Medium 4c/4G/2rep</button>
       </div>
-      <div class="fld"><label>Imagen</label><input id="cImg" value="nginx:alpine"></div>
+      <div class="fld"><label>Imagen</label><input id="cImg" value="nginx:alpine" placeholder="ej: ghcr.io/org/app:v1"><p class="hint" style="margin:4px 0 0">Docker Hub, GitHub (ghcr.io), GitLab, o cualquier registry.</p></div>
       <div class="row">
         <div class="fld"><label>Replicas</label><input id="cRep" type="number" value="2" min="1"></div>
         <div class="fld"><label>CPU (cores)</label><input id="cCpu" type="number" value="2" min="1"></div>
@@ -1539,7 +1549,7 @@ async function populateGpuOptions(m){
   const sel=m.querySelector("#cGpu"); if(!sel) return;
   try{
     const list=await cachedApi("/api/gpus",300000);
-    sel.innerHTML='<option value="">Sin GPU (contenedor LXC)</option>'+
+    sel.innerHTML='<option value="">Sin GPU</option>'+
       list.map(m=>`<option value="${esc(m)}">${esc(m)}</option>`).join("");
     sel.onchange=()=>{
       if(sel.value && m.querySelector("#cDisk")){

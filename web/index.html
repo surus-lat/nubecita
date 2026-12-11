@@ -122,30 +122,11 @@ tr.rowdead td:first-child b{font-weight:400;text-decoration:line-through}
    ═══════════════════════════════════════════════════════════════════════════ */
 
 /* App layout con sidebar */
-#clientRoot{display:grid;grid-template-columns:220px 1fr;min-height:calc(100vh - 60px);margin:-20px;margin-top:-10px}
-@media(max-width:900px){#clientRoot{grid-template-columns:1fr}}
+#clientRoot{min-height:calc(100vh - 100px)}
 
-/* Sidebar */
-.sidebar{background:var(--panel);border-right:1px solid var(--line);display:flex;flex-direction:column;position:sticky;top:60px;height:calc(100vh - 60px);overflow-y:auto}
-@media(max-width:900px){.sidebar{display:none}}
-.sidebar-brand{padding:16px 18px;border-bottom:1px solid var(--line2);display:flex;align-items:center;gap:10px}
-.sidebar-brand .name{font:700 18px/1 var(--disp);letter-spacing:-0.02em}
-.sidebar-brand .name b{color:var(--acc);font-weight:700}
-.sidebar-brand .sub{font-size:11px;color:var(--mut);margin-top:2px}
-.sidebar-nav{flex:1;padding:10px;display:flex;flex-direction:column;gap:2px;overflow-y:auto}
-.nav-section{font-size:10px;font-weight:600;color:var(--mut);text-transform:uppercase;letter-spacing:0.08em;padding:14px 10px 6px}
-.nav-item{display:flex;align-items:center;gap:10px;padding:9px 12px;border-radius:8px;color:var(--mut);text-decoration:none;font-size:13px;font-weight:500;transition:all 0.15s ease;cursor:pointer;border:none;background:none;width:100%;text-align:left}
-.nav-item:hover{background:var(--panel2);color:var(--txt)}
-.nav-item.active{background:var(--panel2);color:var(--txt);box-shadow:inset 3px 0 0 var(--acc);font-weight:600}
-.nav-item svg{width:18px;height:18px;opacity:0.6;flex-shrink:0}
-.nav-item.active svg{opacity:1}
-.sidebar-footer{padding:12px;border-top:1px solid var(--line2)}
-.user-badge{display:flex;align-items:center;gap:10px;padding:10px 12px;border-radius:10px;background:var(--panel2);border:1px solid var(--line)}
-.user-avatar{width:34px;height:34px;border-radius:50%;background:linear-gradient(135deg,var(--acc),#c73e7a);display:flex;align-items:center;justify-content:center;font-weight:600;font-size:12px;color:white;flex-shrink:0}
-.user-info{flex:1;min-width:0}
-.user-info .uname{font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.user-info .credits{font-size:11px;color:var(--mut)}
-.user-info .credits b{color:var(--ok);font-weight:600}
+/* Sidebar - using existing #sidebar nav, not this */
+.sidebar-new{display:none}
+/* Sidebar brand/nav/user styles - not used, existing #sidebar handles nav */
 
 /* Main content area */
 .main-content{padding:20px 24px;overflow-y:auto;min-height:0}
@@ -928,129 +909,71 @@ function setClientTab(t){
   renderNav();writeHash(t);
 }
 function clientHtml(){
-  const initials = (session?.user?.split("@")[0] || "U").slice(0,2).toUpperCase();
   return `
   <div id="clientRoot">
-    <!-- Sidebar -->
-    <aside class="sidebar">
-      <div class="sidebar-brand">
-        <svg width="28" height="28" viewBox="0 0 32 32" fill="none">
-          <rect width="32" height="32" rx="8" fill="#a62868"/>
-          <path d="M8 12h16M8 16h12M8 20h8" stroke="white" stroke-width="2.5" stroke-linecap="round"/>
-        </svg>
-        <div>
-          <div class="name">nube<b>CITA</b></div>
-          <div class="sub">Cluster SURUS</div>
+    <div id="clResPane">
+      <div class="main-topbar">
+        <h2>Dashboard</h2>
+        <div class="topbar-actions">
+          <button class="ghost" onclick="openCreate('vm')">+ Crear VM</button>
+          <button onclick="openCreate('sv')">+ Crear servicio</button>
         </div>
       </div>
-
-      <nav class="sidebar-nav">
-        <div class="nav-section">Principal</div>
-        <button class="nav-item${clientTab==="res"?" active":""}" onclick="setClientTab('res')">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
-          <span>Dashboard</span>
-        </button>
-        <button class="nav-item${clientTab==="vms"?" active":""}" onclick="setClientTab('vms')">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
-          <span>Máquinas Virtuales</span>
-        </button>
-
-        <div class="nav-section">Cuenta</div>
-        <button class="nav-item${clientTab==="credits"?" active":""}" onclick="setClientTab('credits')">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2v20M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg>
-          <span>Créditos</span>
-        </button>
-        <button class="nav-item${clientTab==="cfg"?" active":""}" onclick="setClientTab('cfg')">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42"/></svg>
-          <span>Configuración</span>
-        </button>
-        <button class="nav-item${clientTab==="api"?" active":""}" onclick="setClientTab('api')">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
-          <span>API & Tokens</span>
-        </button>
-        <button class="nav-item${clientTab==="bugs"?" active":""}" onclick="setClientTab('bugs')">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5"/></svg>
-          <span>Reportar Problema</span>
-        </button>
-      </nav>
-
-      <div class="sidebar-footer">
-        <div class="user-badge">
-          <div class="user-avatar">${initials}</div>
-          <div class="user-info">
-            <div class="uname">${esc(session?.user?.split("@")[0] || "Usuario")}</div>
-            <div class="credits" id="sidebarCredits">cargando...</div>
-          </div>
-        </div>
-      </div>
-    </aside>
-
-    <!-- Main Content -->
-    <div class="main-content">
-      <div id="clResPane">
-        <div class="main-topbar">
-          <h2>Dashboard</h2>
-          <div class="topbar-actions">
-            <button class="ghost" onclick="openCreate('vm')">+ Crear VM</button>
-            <button onclick="openCreate('sv')">+ Crear servicio</button>
-          </div>
-        </div>
-        <div class="stats-grid" id="dashStats"></div>
-        <div id="lowBal"></div>
-        <div class="metrics-grid">
-          <div class="chart-card">
-            <div class="chart-header">
-              <h4>Uso de recursos</h4>
-              <div class="chart-tabs">
-                <button class="chart-tab active">Ahora</button>
-                <button class="chart-tab">24h</button>
-                <button class="chart-tab">7d</button>
-              </div>
+      <div class="stats-grid" id="dashStats"></div>
+      <div id="lowBal"></div>
+      <div class="metrics-grid">
+        <div class="chart-card">
+          <div class="chart-header">
+            <h4>Uso de recursos</h4>
+            <div class="chart-tabs">
+              <button class="chart-tab active">Ahora</button>
+              <button class="chart-tab">24h</button>
+              <button class="chart-tab">7d</button>
             </div>
-            <div class="chart-placeholder"><div class="chart-line"></div></div>
           </div>
-          <div class="chart-card">
-            <div class="chart-header"><h4>Actividad reciente</h4></div>
-            <div class="activity-list" id="activityFeed">
-              <div class="activity-item">
-                <div class="activity-icon create">+</div>
-                <div class="activity-info">
-                  <div class="title">Cargando actividad...</div>
-                  <div class="time">—</div>
-                </div>
+          <div class="chart-placeholder"><div class="chart-line"></div></div>
+        </div>
+        <div class="chart-card">
+          <div class="chart-header"><h4>Actividad reciente</h4></div>
+          <div class="activity-list" id="activityFeed">
+            <div class="activity-item">
+              <div class="activity-icon create">+</div>
+              <div class="activity-info">
+                <div class="title">Cargando actividad...</div>
+                <div class="time">—</div>
               </div>
             </div>
           </div>
         </div>
-        <div class="section-header">
-          <h3>Mis Recursos</h3>
-          <div style="display:flex;gap:8px;align-items:center">
-            <input id="resSearch" class="srch" placeholder="Buscar..." oninput="clientSearch('all')" style="width:180px">
-            <select id="resFilter" onchange="refreshFilt()" style="padding:6px 10px;border-radius:8px;border:1px solid var(--line);background:var(--panel2);font-size:12px">
-              <option value="all">Todos</option>
-              <option value="running">Running</option>
-              <option value="stopped">Stopped</option>
-            </select>
-          </div>
-        </div>
-        <div class="resources-grid" id="resourceCards"></div>
       </div>
-      <div id="clVmsPane" style="display:none">
-        <div class="main-topbar">
-          <h2>Máquinas Virtuales</h2>
-          <div class="topbar-actions">
-            <input id="vmSearch" class="srch" placeholder="Buscar..." oninput="clientSearch('vm')" style="width:200px">
-            <button onclick="openCreate('vm')">+ Crear VM</button>
-          </div>
+      <div class="section-header">
+        <h3>Mis Recursos</h3>
+        <div style="display:flex;gap:8px;align-items:center">
+          <input id="resSearch" class="srch" placeholder="Buscar..." oninput="clientSearch('all')" style="width:180px">
+          <select id="resFilter" onchange="refreshFilt()" style="padding:6px 10px;border-radius:8px;border:1px solid var(--line);background:var(--panel2);font-size:12px">
+            <option value="all">Todos</option>
+            <option value="running">Running</option>
+            <option value="stopped">Stopped</option>
+          </select>
         </div>
-        <div class="filt" id="vmFilt"></div>
-        <div id="vms" data-err="vms"></div>
       </div>
-      <div id="clCreditsPane" style="display:none"></div>
-      <div id="clCfgPane" style="display:none"></div>
-      <div id="clApiPane" style="display:none"></div>
-      <div id="clBugsPane" style="display:none"></div>
+      <div class="resources-grid" id="resourceCards"></div>
     </div>
+    <div id="clVmsPane" style="display:none">
+      <div class="main-topbar">
+        <h2>Máquinas Virtuales</h2>
+        <div class="topbar-actions">
+          <input id="vmSearch" class="srch" placeholder="Buscar..." oninput="clientSearch('vm')" style="width:200px">
+          <button onclick="openCreate('vm')">+ Crear VM</button>
+        </div>
+      </div>
+      <div class="filt" id="vmFilt"></div>
+      <div id="vms" data-err="vms"></div>
+    </div>
+    <div id="clCreditsPane" style="display:none"></div>
+    <div id="clCfgPane" style="display:none"></div>
+    <div id="clApiPane" style="display:none"></div>
+    <div id="clBugsPane" style="display:none"></div>
   </div>`;}
 
 function skelTable(){return `<nc-skel-table rows="3" cols="6"></nc-skel-table>`;}
@@ -1081,9 +1004,7 @@ async function clientData(){
     statCard("Servicios",svcCount,`/ ${totalReplicas} réplicas`,svs.some(s=>s.min_replicas===0)?"scale-to-zero activo":"","neutral")+
     statCard("CPU Usado",u.vm_cpu+u.c_cpu,`/ ${qu.cpu} cores`,pct(u.vm_cpu+u.c_cpu,qu.cpu),"neutral")+
     statCard("Consumo",fmtCr(costH),"cr/hora",cr?.hours_left?`~${Math.round(cr.hours_left)}h restantes`:"","neutral");
-  // Update sidebar credits
-  const sidebarCr=$("#sidebarCredits");
-  if(sidebarCr&&cr)sidebarCr.innerHTML=`<b>${fmtCr(cr.credits)}</b> créditos`;
+  // Credits are shown in the stats grid now
   // Resource cards
   const resCardsEl=$("#resourceCards");
   if(resCardsEl){

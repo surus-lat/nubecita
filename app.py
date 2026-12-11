@@ -4842,6 +4842,17 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
     el status a 'running' o 'failed' al terminar."""
     if body.cpu < 1 or body.ram_gb < 1 or body.disk_gb < 1:
         raise HTTPException(400, "cpu, ram_gb y disk_gb deben ser enteros positivos")
+    # F-030 (caos 11/12): body {} (COMPLETAMENTE vacío) creaba una VM con
+    # defaults silenciosos (cpu 1 / 2GB / 10GB) que empezaba a facturar sin
+    # que el cliente la pidiera explícitamente. Un body con al menos un campo
+    # explícito es una pedido consciente (el nombre se autogenera y se
+    # devuelve en la respuesta); un body vacío ahora falla con 422.
+    # (stubs de test sin model_fields_set se toleran: solo se valida si existe)
+    _fields = getattr(body, "model_fields_set", None)
+    if _fields is not None and not _fields:
+        raise HTTPException(422, "cuerpo vacío: especificá al menos \"name\", \"cpu\", "
+                                 "\"ram_gb\" o \"disk_gb\" (un POST {} crearía una VM "
+                                 "con defaults que factura)")
     tpl_id = (getattr(body, "template", "ubuntu-24.04") or "ubuntu-24.04").strip()
     if tpl_id not in VM_TEMPLATES:
         raise HTTPException(400, f"plantilla desconocida: {tpl_id} (disponibles: {', '.join(VM_TEMPLATES)})")
@@ -4906,6 +4917,7 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
                             min_compute_cap=getattr(body, "min_compute_cap", "") or "",
                             client_id=client["id"])
     vmid = host_id = name = ip = None
+    dup_row = None  # F-029: fila existente devuelta cuando el POST es un retry/doble-click
 
     # GPU: reservar AHORA (síncrono) para que el 409 se vea de inmediato.
     # Si no queda GPU libre, NO se inserta fila ni se consume vmid.
@@ -4979,6 +4991,24 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
                     quota_error = f"créditos insuficientes ({user_credits:.2f} < {total_cost:.2f} cr/h necesarios para todas tus VMs)"
                     c.execute("ROLLBACK")
                 else:
+                    # F-029 (caos 11/12): idempotencia de POST /vm. Doble-click /
+                    # retry con backoff del cliente creaba VMs DOBLES (ambas 200
+                    # + facturando). Dedupe por (client, name) en ventana corta:
+                    # si ya existe una VM viva con el mismo nombre creada hace
+                    # <120s, se DEVUELVE esa (duplicate:true) en vez de insertar
+                    # otra. BEGIN IMMEDIATE serializa los POST concurrentes, así
+                    # que el segundo siempre ve la fila del primero.
+                    dup = c.execute(
+                        "SELECT ref_id, name, cpu, ram_mb, disk_gb, status, host_id, gpu_model "
+                        "FROM resources WHERE client_id=? AND kind='vm' AND name=? "
+                        "AND status IN ('running','provisioning') "
+                        "AND created_at >= datetime('now','-120 seconds') "
+                        "ORDER BY id DESC LIMIT 1", (client["id"], name)).fetchone()
+                    if dup:
+                        c.execute("ROLLBACK")
+                        dup_row = dup
+                        inserted = True
+                        break
                     # A-4: INSERT atómico (también verifica vmid único)
                     # W6: incluye columna interruptible
                     cur = c.execute(
@@ -5034,6 +5064,20 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
         await asyncio.sleep(0.5)
     else:
         raise HTTPException(409, "no se pudo reservar un vmid libre (concurrencia alta)")
+    # F-029: retry/doble-click detectado — la GPU reservada antes del loop se
+    # libera (no se crea VM nueva) y se devuelve la existente como respuesta
+    # idempotente (mismo shape + duplicate:true).
+    if dup_row is not None:
+        if mapping_id:
+            await _release_gpu(mapping_id, node_id=node["id"])
+        dup_vmid = int(dup_row["ref_id"])
+        return {"name": dup_row["name"], "cpu": dup_row["cpu"],
+                "ram_gb": (dup_row["ram_mb"] or 0) // 1024, "disk_gb": dup_row["disk_gb"],
+                "ip": f"{VM_NET_PREFIX}.{dup_vmid - VM_ID_BASE + 2}",
+                "status": dup_row["status"], "host_id": dup_row["host_id"],
+                "ssh_url": None, "gpu": bool(dup_row["gpu_model"]),
+                "gpu_model": dup_row["gpu_model"], "vmid": dup_vmid,
+                "duplicate": True}
     # W3: despertar al worker en lugar de asyncio.create_task
     _wake_provision_worker()
     return {"name": name, "cpu": body.cpu, "ram_gb": body.ram_gb,

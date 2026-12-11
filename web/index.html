@@ -281,7 +281,7 @@ footer.colab{padding:26px 20px 30px;text-align:center}
 .buildline{display:block;margin-top:10px;font:400 11px/1.4 var(--disp);letter-spacing:.02em;color:var(--mut);}
 
 /* ── modal ── */
-.modal{position:fixed;inset:0;background:rgba(0,12,14,.72);z-index:50;display:none;animation:fadein .15s ease-out}
+.modal{position:fixed;inset:0;background:rgba(0,12,14,.72);z-index:50;display:none;animation:fadein .1s ease-out}
 .modal.show{display:block}
 .modal .box{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);
   width:min(920px,94vw);height:min(580px,86vh);background:var(--panel);
@@ -297,6 +297,8 @@ footer.colab{padding:26px 20px 30px;text-align:center}
 .modal .cbox p{margin:0 0 16px;color:var(--mut);font-size:13px}
 .modal .cbox .cbtns{display:flex;gap:10px;justify-content:flex-end}
 @keyframes fadein{from{opacity:0}to{opacity:1}}
+.modal .cbox{animation:slideup .12s ease-out}
+@keyframes slideup{from{transform:translate(-50%,-48%);opacity:0}to{transform:translate(-50%,-50%);opacity:1}}
 
 /* ── filters ── */
 .filt{display:flex;gap:4px;margin-bottom:10px}
@@ -806,6 +808,9 @@ $("#logoutBtn").onclick=()=>{
 };
 
 async function enterApp(){
+  // Preload common data for faster modal opening
+  cachedApi("/me/rates",300000).catch(()=>{});
+  cachedApi("/api/gpus",300000).catch(()=>{});
   $("#login").style.display="none";$("#app").style.display="";
   $("#logoutBtn").style.display="";
   $("#who").textContent=session.role==="admin"?"admin · "+brand.domain:session.clientId+" · "+brand.domain;
@@ -901,9 +906,12 @@ function applyResourceEvent(d){
       if(row)row.status=d.status;
       drawSvcs(svcsCache.l); // re-dibuja solo la tabla de servicios
     }
-    // Also update resource cards if visible
-    const resCards=$("#resourceCards");
-    if(resCards&&clientTab==="res")clientData();
+    // Debounce resource cards update to avoid excessive re-renders
+    clearTimeout(window._resCardsDebounce);
+    window._resCardsDebounce=setTimeout(()=>{
+      const resCards=$("#resourceCards");
+      if(resCards&&clientTab==="res")clientData();
+    },500);
   }else if(session.role==="admin"){
     // admin: re-dibuja solo la pestaña de recursos si está visible
     if(adminBundleP&&adminTab==="resources"&&$("#resList"))renderResources();
@@ -1397,16 +1405,10 @@ function pickPreset(name,btn){
   if(row)row.querySelectorAll("button").forEach(b=>b.classList.remove("on"));
   if(btn)btn.classList.add("on");
 }
-async function openCreate(kind){
+function openCreate(kind){
   closeCreate();
   const isVm=kind==="vm";
-  if(isVm){
-    // Camino moderno: si la isla React está (o se puede cargar), el wizard
-    // React Query toma el modal de VM. Cualquier falla → fallback vanilla.
-    try{
-      if(await ensureIsland()){await openCreateVmIsland();return;}
-    }catch(e){/* fallback vanilla */}
-  }
+  // Show modal immediately - no blocking awaits
   const m=document.createElement("div");m.id="createModal";m.className="modal show";
   m.innerHTML=`<div class="cbox" style="width:min(520px,92vw)">
     <div class="wizard-steps" style="margin:-16px -18px 14px">
@@ -1482,9 +1484,13 @@ async function openCreate(kind){
     </div></div>`;
   m.addEventListener("click",e=>{if(e.target===m)closeCreate();});
   document.body.appendChild(m);
-  if(isVm)populateGpuOptions(m);
-  attachCostEstimator(m,kind);
-  setTimeout(()=>{const f=m.querySelector("#cName");if(f)f.focus();},60);
+  // Focus immediately, load data async without blocking render
+  requestAnimationFrame(()=>{
+    const f=m.querySelector("#cName");if(f)f.focus();
+    // Load GPU options and cost estimator in background
+    if(isVm)populateGpuOptions(m);
+    attachCostEstimator(m,kind);
+  });
 }
 async function attachCostEstimator(m,kind){
   const box=m.querySelector("#cCost"); if(!box) return;

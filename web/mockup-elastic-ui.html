@@ -1,0 +1,1510 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>nubeCITA — UI Mejorada (Estética Original)</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wght@600;700;800&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+/* ═══════════════════════════════════════════════════════════════════════════
+   nubeCITA UI Mejorada — Mantiene estética light/crema original
+   Agrega: wizard por pasos, dashboard métricas, config avanzada, preview
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+:root {
+  /* Paleta original nubecita */
+  --bg: #f6efe4;
+  --panel: #fbf6ec;
+  --panel2: #efe6d6;
+  --panel3: #e7dcc8;
+  --line: #d9cdb8;
+  --line2: #e6dcc9;
+  --txt: #241a3a;
+  --mut: #675b79;
+  --acc: #a62868;
+  --acc-dim: #f3dbe7;
+  --warm: #7f5d20;
+  --ok: #1a6b65;
+  --ok-dim: #d9ebe6;
+  --warn: #7e5a16;
+  --warn-dim: #f4e6c6;
+  --bad: #ad3e29;
+  --bad-dim: #f3ddd5;
+  
+  /* Typography */
+  --disp: "Archivo", system-ui, sans-serif;
+  --body: "IBM Plex Sans", system-ui, sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, monospace;
+  
+  /* Effects */
+  --shadow: 0 8px 24px rgba(36,26,58,.12);
+  --shadow-sm: 0 2px 8px rgba(36,26,58,.08);
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html { font-size: 14px; color-scheme: light; }
+body {
+  font-family: var(--body);
+  background-color: var(--bg);
+  background-image: radial-gradient(rgba(36,26,58,.10) 1px, transparent 1px);
+  background-size: 24px 24px;
+  background-position: -1px -1px;
+  color: var(--txt);
+  line-height: 1.5;
+  min-height: 100vh;
+}
+
+/* ─── Layout ─────────────────────────────────────────────────────────────── */
+.app {
+  display: grid;
+  grid-template-columns: 220px 1fr;
+  min-height: 100vh;
+}
+
+/* ─── Sidebar ────────────────────────────────────────────────────────────── */
+.sidebar {
+  background: var(--panel);
+  border-right: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  position: sticky;
+  top: 0;
+  height: 100vh;
+}
+
+.sidebar-brand {
+  padding: 16px 18px;
+  border-bottom: 1px solid var(--line2);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.sidebar-brand svg { display: block; }
+.sidebar-brand .name {
+  font: 700 18px/1 var(--disp);
+  letter-spacing: -0.02em;
+}
+.sidebar-brand .name b { color: var(--acc); font-weight: 700; }
+.sidebar-brand .sub {
+  font-size: 11px;
+  color: var(--mut);
+  margin-top: 2px;
+}
+
+.sidebar-nav {
+  flex: 1;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  overflow-y: auto;
+}
+
+.nav-section {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--mut);
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  padding: 14px 10px 6px;
+}
+
+.nav-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  color: var(--mut);
+  text-decoration: none;
+  font-size: 13px;
+  font-weight: 500;
+  transition: all 0.15s ease;
+  cursor: pointer;
+  border: none;
+  background: none;
+  width: 100%;
+  text-align: left;
+}
+.nav-item:hover {
+  background: var(--panel2);
+  color: var(--txt);
+}
+.nav-item.active {
+  background: var(--panel2);
+  color: var(--txt);
+  box-shadow: inset 3px 0 0 var(--acc);
+  font-weight: 600;
+}
+.nav-item svg {
+  width: 18px;
+  height: 18px;
+  opacity: 0.6;
+}
+.nav-item.active svg { opacity: 1; }
+
+.sidebar-footer {
+  padding: 12px;
+  border-top: 1px solid var(--line2);
+}
+
+.user-badge {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--panel2);
+  border: 1px solid var(--line);
+}
+.user-avatar {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  background: linear-gradient(135deg, var(--acc), #c73e7a);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 600;
+  font-size: 12px;
+  color: white;
+}
+.user-info { flex: 1; min-width: 0; }
+.user-info .name {
+  font-size: 13px;
+  font-weight: 600;
+}
+.user-info .credits {
+  font-size: 11px;
+  color: var(--mut);
+}
+.user-info .credits b { color: var(--ok); font-weight: 600; }
+
+/* ─── Main Content ───────────────────────────────────────────────────────── */
+.main {
+  display: flex;
+  flex-direction: column;
+}
+
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 24px;
+  border-bottom: 1px solid var(--line);
+  background: rgba(251,246,236,.94);
+  backdrop-filter: blur(6px);
+  position: sticky;
+  top: 0;
+  z-index: 10;
+}
+
+.topbar h2 {
+  font: 600 16px/1.3 var(--disp);
+}
+
+.topbar-actions {
+  display: flex;
+  gap: 10px;
+}
+
+/* ─── Buttons ────────────────────────────────────────────────────────────── */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 8px 14px;
+  border-radius: 8px;
+  font: 600 13px var(--body);
+  cursor: pointer;
+  transition: all 0.15s ease;
+  border: none;
+}
+
+.btn-primary {
+  background: var(--acc);
+  color: white;
+}
+.btn-primary:hover {
+  filter: brightness(1.1);
+}
+
+.btn-secondary {
+  background: transparent;
+  color: var(--mut);
+  border: 1px solid var(--line);
+}
+.btn-secondary:hover {
+  color: var(--txt);
+  border-color: var(--mut);
+}
+
+.btn-ghost {
+  background: transparent;
+  color: var(--mut);
+  font-weight: 500;
+}
+.btn-ghost:hover {
+  color: var(--txt);
+  background: var(--panel2);
+}
+
+.btn svg {
+  width: 15px;
+  height: 15px;
+}
+
+/* ─── Content Area ───────────────────────────────────────────────────────── */
+.content {
+  flex: 1;
+  padding: 20px 24px;
+  overflow-y: auto;
+}
+
+/* ─── Stats Row ──────────────────────────────────────────────────────────── */
+.stats-row {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 14px;
+  margin-bottom: 20px;
+}
+
+.stat-card {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  padding: 16px 18px;
+}
+.stat-card:hover {
+  box-shadow: var(--shadow-sm);
+}
+
+.stat-label {
+  font-size: 11px;
+  color: var(--mut);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  margin-bottom: 6px;
+}
+.stat-value {
+  font: 700 26px/1.1 var(--disp);
+  letter-spacing: -0.02em;
+}
+.stat-value small {
+  font: 500 13px var(--body);
+  color: var(--mut);
+}
+.stat-change {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  margin-top: 6px;
+  padding: 2px 8px;
+  border-radius: 99px;
+}
+.stat-change.up { background: var(--ok-dim); color: var(--ok); }
+.stat-change.down { background: var(--bad-dim); color: var(--bad); }
+.stat-change.neutral { background: var(--panel2); color: var(--mut); }
+
+/* ─── Metrics Grid ───────────────────────────────────────────────────────── */
+.metrics-grid {
+  display: grid;
+  grid-template-columns: 2fr 1fr;
+  gap: 14px;
+  margin-bottom: 20px;
+}
+
+.chart-card {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  padding: 18px;
+}
+.chart-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 14px;
+}
+.chart-header h4 {
+  font: 500 13px var(--body);
+  color: var(--txt);
+}
+.chart-tabs {
+  display: flex;
+  gap: 4px;
+}
+.chart-tab {
+  padding: 4px 10px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--mut);
+  cursor: pointer;
+  border: none;
+  background: none;
+  transition: all 0.15s;
+}
+.chart-tab:hover {
+  color: var(--txt);
+  background: var(--panel2);
+}
+.chart-tab.active {
+  background: var(--acc-dim);
+  color: var(--acc);
+}
+
+.chart-placeholder {
+  height: 160px;
+  background: var(--panel2);
+  border-radius: var(--radius-sm);
+  position: relative;
+  overflow: hidden;
+}
+.chart-line {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  height: 100%;
+  background: linear-gradient(180deg, var(--acc-dim) 0%, transparent 100%);
+  clip-path: polygon(0% 70%, 10% 60%, 20% 75%, 30% 50%, 40% 60%, 50% 35%, 60% 50%, 70% 30%, 80% 45%, 90% 25%, 100% 40%, 100% 100%, 0% 100%);
+}
+.chart-line::after {
+  content: "";
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: var(--acc);
+  clip-path: polygon(0% 0%, 10% 0%, 10% 100%, 20% 100%, 20% 0%, 30% 0%, 30% 100%, 40% 100%, 40% 0%, 50% 0%, 50% 100%, 60% 100%, 60% 0%, 70% 0%, 70% 100%, 80% 100%, 80% 0%, 90% 0%, 90% 100%, 100% 100%, 100% 0%);
+  transform: translateY(-30px);
+}
+
+.activity-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.activity-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  transition: background 0.15s;
+}
+.activity-item:hover {
+  background: var(--panel2);
+}
+.activity-icon {
+  width: 32px;
+  height: 32px;
+  border-radius: var(--radius-sm);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.activity-icon.scale { background: var(--acc-dim); color: var(--acc); }
+.activity-icon.create { background: var(--ok-dim); color: var(--ok); }
+.activity-icon.delete { background: var(--bad-dim); color: var(--bad); }
+.activity-icon svg {
+  width: 16px;
+  height: 16px;
+}
+.activity-info { flex: 1; min-width: 0; }
+.activity-info .title {
+  font-size: 13px;
+  font-weight: 500;
+}
+.activity-info .time {
+  font-size: 11px;
+  color: var(--mut);
+}
+
+/* ─── Section Headers ────────────────────────────────────────────────────── */
+.section-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 14px;
+}
+.section-header h3 {
+  font: 500 12px var(--body);
+  color: var(--mut);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+/* ─── Resource Cards ─────────────────────────────────────────────────────── */
+.resources-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  gap: 14px;
+}
+
+.resource-card {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  padding: 18px;
+  transition: all 0.2s ease;
+  cursor: pointer;
+}
+.resource-card:hover {
+  border-color: var(--line);
+  box-shadow: var(--shadow);
+  transform: translateY(-2px);
+}
+
+.resource-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  margin-bottom: 14px;
+}
+.resource-info h4 {
+  font: 600 15px/1.3 var(--disp);
+  margin-bottom: 3px;
+}
+.resource-info .type {
+  font-size: 12px;
+  color: var(--mut);
+  font-family: var(--mono);
+}
+
+/* Status Pills */
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: 99px;
+  font-size: 11px;
+  font-weight: 600;
+}
+.pill::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.pill.running { background: var(--ok-dim); color: var(--ok); }
+.pill.stopped { background: var(--warn-dim); color: var(--warn); }
+.pill.provisioning { 
+  background: var(--acc-dim); 
+  color: var(--acc);
+  animation: pulse 1.5s ease-in-out infinite;
+}
+.pill.scaling {
+  background: var(--acc-dim);
+  color: var(--acc);
+  animation: pulse 1.5s ease-in-out infinite;
+}
+@keyframes pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.5; }
+}
+
+.resource-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.metric {
+  background: var(--panel2);
+  border-radius: var(--radius-sm);
+  padding: 10px;
+}
+.metric-label {
+  font-size: 10px;
+  color: var(--mut);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  margin-bottom: 4px;
+}
+.metric-value {
+  font: 600 15px var(--mono);
+}
+.metric-bar {
+  height: 4px;
+  background: var(--panel3);
+  border-radius: 2px;
+  margin-top: 6px;
+  overflow: hidden;
+}
+.metric-bar-fill {
+  height: 100%;
+  border-radius: 2px;
+  transition: width 0.3s ease;
+}
+.metric-bar-fill.low { background: var(--ok); }
+.metric-bar-fill.medium { background: var(--warn); }
+.metric-bar-fill.high { background: var(--bad); }
+
+/* Autoscaling badge */
+.autoscale-badge {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--panel2);
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  border: 1px solid var(--line2);
+}
+.autoscale-badge .icon {
+  width: 16px;
+  height: 16px;
+  color: var(--acc);
+}
+.autoscale-badge .range {
+  color: var(--mut);
+}
+.autoscale-badge .current {
+  font-weight: 600;
+  color: var(--txt);
+  font-family: var(--mono);
+}
+
+.resource-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line2);
+}
+
+/* ─── Creation Wizard ────────────────────────────────────────────────────── */
+.wizard-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(36,26,58,0.5);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 100;
+  animation: fadeIn 0.2s ease;
+}
+@keyframes fadeIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+.wizard {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  width: min(640px, 95vw);
+  max-height: 90vh;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  box-shadow: var(--shadow);
+  animation: slideUp 0.25s ease;
+}
+@keyframes slideUp {
+  from { transform: translateY(16px); opacity: 0; }
+  to { transform: translateY(0); opacity: 1; }
+}
+
+.wizard-header {
+  padding: 18px 22px;
+  border-bottom: 1px solid var(--line);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.wizard-header h2 {
+  font: 600 17px var(--disp);
+}
+.wizard-close {
+  width: 30px;
+  height: 30px;
+  border-radius: 6px;
+  background: none;
+  border: none;
+  color: var(--mut);
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: all 0.15s;
+}
+.wizard-close:hover {
+  background: var(--panel2);
+  color: var(--txt);
+}
+
+/* Step indicator */
+.wizard-steps {
+  display: flex;
+  padding: 14px 22px;
+  gap: 8px;
+  border-bottom: 1px solid var(--line2);
+  background: var(--panel2);
+}
+.wizard-step {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 14px;
+  border-radius: 99px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--mut);
+  transition: all 0.2s;
+}
+.wizard-step .num {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: var(--panel3);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 600;
+}
+.wizard-step.active {
+  background: var(--acc-dim);
+  color: var(--acc);
+}
+.wizard-step.active .num {
+  background: var(--acc);
+  color: white;
+}
+.wizard-step.done {
+  color: var(--ok);
+}
+.wizard-step.done .num {
+  background: var(--ok);
+  color: white;
+}
+
+.wizard-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 22px;
+}
+
+/* Type selector */
+.type-selector {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+  margin-bottom: 22px;
+}
+.type-option {
+  padding: 18px;
+  background: var(--panel2);
+  border: 2px solid var(--line);
+  border-radius: var(--radius-md);
+  cursor: pointer;
+  transition: all 0.2s;
+  text-align: left;
+}
+.type-option:hover {
+  border-color: var(--mut);
+}
+.type-option.selected {
+  border-color: var(--acc);
+  background: var(--acc-dim);
+}
+.type-option h4 {
+  font: 600 14px var(--disp);
+  margin-bottom: 4px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.type-option p {
+  font-size: 12px;
+  color: var(--mut);
+  line-height: 1.4;
+}
+.type-option .icon {
+  width: 18px;
+  height: 18px;
+  color: var(--acc);
+}
+
+/* Presets */
+.presets-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 10px;
+  margin-bottom: 22px;
+}
+.preset-card {
+  padding: 14px;
+  background: var(--panel2);
+  border: 2px solid var(--line);
+  border-radius: var(--radius-md);
+  cursor: pointer;
+  transition: all 0.2s;
+  text-align: center;
+}
+.preset-card:hover {
+  border-color: var(--mut);
+}
+.preset-card.selected {
+  border-color: var(--acc);
+  background: var(--acc-dim);
+}
+.preset-card h5 {
+  font: 600 13px var(--disp);
+  margin-bottom: 6px;
+}
+.preset-card .specs {
+  font-size: 11px;
+  color: var(--mut);
+  line-height: 1.4;
+}
+.preset-card .price {
+  font-size: 12px;
+  color: var(--acc);
+  font-weight: 600;
+  margin-top: 8px;
+}
+
+/* Form fields */
+.form-group {
+  margin-bottom: 16px;
+}
+.form-label {
+  display: block;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--txt);
+  margin-bottom: 6px;
+}
+.form-label .optional {
+  color: var(--mut);
+  font-weight: 400;
+}
+.form-input {
+  width: 100%;
+  padding: 10px 12px;
+  background: var(--panel2);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  color: var(--txt);
+  font: 14px var(--body);
+  transition: all 0.15s;
+}
+.form-input:focus {
+  outline: none;
+  border-color: var(--acc);
+  box-shadow: 0 0 0 3px var(--acc-dim);
+}
+.form-input::placeholder {
+  color: var(--mut);
+}
+.form-hint {
+  font-size: 11px;
+  color: var(--mut);
+  margin-top: 5px;
+}
+
+.form-row {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 14px;
+}
+.form-row-4 {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 14px;
+}
+
+/* Advanced section */
+.advanced-section {
+  margin-top: 22px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+}
+.advanced-toggle {
+  width: 100%;
+  padding: 12px 14px;
+  background: var(--panel2);
+  border: none;
+  color: var(--mut);
+  font: 500 13px var(--body);
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  transition: all 0.15s;
+}
+.advanced-toggle:hover {
+  background: var(--panel3);
+  color: var(--txt);
+}
+.advanced-toggle svg {
+  width: 16px;
+  height: 16px;
+  transition: transform 0.2s;
+}
+.advanced-toggle.open svg {
+  transform: rotate(180deg);
+}
+.advanced-content {
+  padding: 16px;
+  display: none;
+  border-top: 1px solid var(--line2);
+}
+.advanced-content.show {
+  display: block;
+}
+
+/* Autoscaling config */
+.autoscale-config {
+  background: var(--panel2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  padding: 16px;
+  margin-top: 16px;
+}
+.autoscale-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 14px;
+}
+.autoscale-header h4 {
+  font: 500 13px var(--body);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.autoscale-header h4 svg {
+  width: 16px;
+  height: 16px;
+  color: var(--acc);
+}
+.toggle-switch {
+  position: relative;
+  width: 42px;
+  height: 24px;
+  background: var(--panel3);
+  border-radius: 12px;
+  cursor: pointer;
+  transition: background 0.2s;
+  border: 1px solid var(--line);
+}
+.toggle-switch.on {
+  background: var(--acc);
+  border-color: var(--acc);
+}
+.toggle-switch::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 18px;
+  height: 18px;
+  background: white;
+  border-radius: 50%;
+  transition: transform 0.2s;
+  box-shadow: 0 1px 3px rgba(0,0,0,0.2);
+}
+.toggle-switch.on::after {
+  transform: translateX(18px);
+}
+
+.scale-visual {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px;
+  background: var(--panel);
+  border-radius: var(--radius-sm);
+  margin-bottom: 14px;
+  border: 1px solid var(--line2);
+}
+.scale-visual .bar {
+  flex: 1;
+  height: 8px;
+  background: var(--panel3);
+  border-radius: 4px;
+  position: relative;
+}
+.scale-visual .bar-fill {
+  position: absolute;
+  left: 10%;
+  top: 0;
+  height: 100%;
+  background: linear-gradient(90deg, var(--acc), var(--ok));
+  border-radius: 4px;
+  width: 40%;
+}
+.scale-visual .label {
+  font-size: 11px;
+  color: var(--mut);
+  white-space: nowrap;
+}
+
+/* Cost card */
+.cost-card {
+  background: var(--panel2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  padding: 18px;
+  margin-top: 20px;
+}
+.cost-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 10px;
+}
+.cost-header h4 {
+  font-size: 11px;
+  color: var(--mut);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+.cost-value {
+  font: 700 28px var(--disp);
+  color: var(--acc);
+  letter-spacing: -0.02em;
+}
+.cost-value small {
+  font: 500 13px var(--body);
+  color: var(--mut);
+}
+.cost-breakdown {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line2);
+}
+.cost-item {
+  font-size: 12px;
+  color: var(--mut);
+}
+.cost-item b {
+  color: var(--txt);
+}
+
+/* Preview card */
+.preview-card {
+  background: var(--panel2);
+  border: 1px dashed var(--line);
+  border-radius: var(--radius-md);
+  padding: 18px;
+  margin-top: 20px;
+}
+.preview-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 14px;
+  font-size: 11px;
+  color: var(--mut);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+.preview-header svg {
+  width: 14px;
+  height: 14px;
+}
+.preview-visual {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 20px;
+  padding: 16px;
+}
+.preview-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+.preview-icon {
+  width: 44px;
+  height: 44px;
+  background: var(--panel3);
+  border-radius: var(--radius-sm);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--line);
+}
+.preview-icon svg {
+  width: 22px;
+  height: 22px;
+  color: var(--acc);
+}
+.preview-label {
+  font-size: 11px;
+  color: var(--mut);
+}
+.preview-arrow {
+  color: var(--mut);
+  font-size: 18px;
+}
+.preview-replicas {
+  display: flex;
+  gap: 6px;
+}
+.preview-replica {
+  width: 34px;
+  height: 34px;
+  background: var(--ok-dim);
+  border: 1px solid var(--ok);
+  border-radius: var(--radius-sm);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--ok);
+}
+
+.wizard-footer {
+  padding: 14px 22px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  justify-content: space-between;
+  background: var(--panel2);
+}
+.wizard-footer .left {
+  display: flex;
+  gap: 8px;
+}
+
+/* ─── Responsive ─────────────────────────────────────────────────────────── */
+@media (max-width: 900px) {
+  .app {
+    grid-template-columns: 1fr;
+  }
+  .sidebar {
+    display: none;
+  }
+  .stats-row {
+    grid-template-columns: repeat(2, 1fr);
+  }
+  .presets-grid {
+    grid-template-columns: repeat(2, 1fr);
+  }
+  .metrics-grid {
+    grid-template-columns: 1fr;
+  }
+}
+</style>
+</head>
+<body>
+
+<div class="app">
+  <!-- Sidebar -->
+  <aside class="sidebar">
+    <div class="sidebar-brand">
+      <svg width="28" height="28" viewBox="0 0 32 32" fill="none">
+        <rect width="32" height="32" rx="8" fill="#a62868"/>
+        <path d="M8 12h16M8 16h12M8 20h8" stroke="white" stroke-width="2.5" stroke-linecap="round"/>
+      </svg>
+      <div>
+        <div class="name">nube<b>CITA</b></div>
+        <div class="sub">Cluster SURUS</div>
+      </div>
+    </div>
+    
+    <nav class="sidebar-nav">
+      <div class="nav-section">Principal</div>
+      <button class="nav-item active">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+        <span>Dashboard</span>
+      </button>
+      <button class="nav-item">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+        <span>Máquinas Virtuales</span>
+      </button>
+      <button class="nav-item">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>
+        <span>Servicios</span>
+      </button>
+      <button class="nav-item">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
+        <span>AI Endpoints</span>
+      </button>
+      
+      <div class="nav-section">Monitoreo</div>
+      <button class="nav-item">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3v18h18"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/></svg>
+        <span>Métricas</span>
+      </button>
+      <button class="nav-item">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14,2 14,8 20,8"/></svg>
+        <span>Logs</span>
+      </button>
+      
+      <div class="nav-section">Cuenta</div>
+      <button class="nav-item">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42"/></svg>
+        <span>Configuración</span>
+      </button>
+      <button class="nav-item">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+        <span>API & Tokens</span>
+      </button>
+    </nav>
+    
+    <div class="sidebar-footer">
+      <div class="user-badge">
+        <div class="user-avatar">FH</div>
+        <div class="user-info">
+          <div class="name">Francis</div>
+          <div class="credits"><b>1,247.50</b> créditos</div>
+        </div>
+      </div>
+    </div>
+  </aside>
+  
+  <!-- Main Content -->
+  <main class="main">
+    <header class="topbar">
+      <h2>Dashboard</h2>
+      <div class="topbar-actions">
+        <button class="btn btn-secondary">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17,8 12,3 7,8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+          Importar
+        </button>
+        <button class="btn btn-primary" onclick="document.getElementById(wizard).style.display=flex">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+          Crear Recurso
+        </button>
+      </div>
+    </header>
+    
+    <div class="content">
+      <!-- Stats -->
+      <div class="stats-row">
+        <div class="stat-card">
+          <div class="stat-label">VMs Activas</div>
+          <div class="stat-value">12</div>
+          <div class="stat-change up">↑ 2 esta semana</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">Servicios</div>
+          <div class="stat-value">8 <small>/ 23 réplicas</small></div>
+          <div class="stat-change up">↑ 5 (autoscale)</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">AI Endpoints</div>
+          <div class="stat-value">3</div>
+          <div class="stat-change neutral">2 GPU · 1 CPU</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">Consumo / hora</div>
+          <div class="stat-value">4.82 <small>cr/h</small></div>
+          <div class="stat-change down">↓ 12% vs ayer</div>
+        </div>
+      </div>
+      
+      <!-- Metrics -->
+      <div class="metrics-grid">
+        <div class="chart-card">
+          <div class="chart-header">
+            <h4>Uso de recursos</h4>
+            <div class="chart-tabs">
+              <button class="chart-tab active">1h</button>
+              <button class="chart-tab">6h</button>
+              <button class="chart-tab">24h</button>
+              <button class="chart-tab">7d</button>
+            </div>
+          </div>
+          <div class="chart-placeholder">
+            <div class="chart-line"></div>
+          </div>
+        </div>
+        
+        <div class="chart-card">
+          <div class="chart-header">
+            <h4>Actividad reciente</h4>
+          </div>
+          <div class="activity-list">
+            <div class="activity-item">
+              <div class="activity-icon scale">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8l-7-4-7 4v8l7 4 7-4z"/></svg>
+              </div>
+              <div class="activity-info">
+                <div class="title">api-prod escaló 2→4 réplicas</div>
+                <div class="time">hace 3 min · autoscaler</div>
+              </div>
+            </div>
+            <div class="activity-item">
+              <div class="activity-icon create">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+              </div>
+              <div class="activity-info">
+                <div class="title">VM gpu-training creada</div>
+                <div class="time">hace 15 min · manual</div>
+              </div>
+            </div>
+            <div class="activity-item">
+              <div class="activity-icon scale">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8l-7-4-7 4v8l7 4 7-4z"/></svg>
+              </div>
+              <div class="activity-info">
+                <div class="title">worker-bg escaló 0→1 (wake)</div>
+                <div class="time">hace 1h · scale-to-zero</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      
+      <!-- Services -->
+      <div class="section-header">
+        <h3>Servicios</h3>
+        <button class="btn btn-ghost">Ver todos →</button>
+      </div>
+      
+      <div class="resources-grid">
+        <div class="resource-card">
+          <div class="resource-header">
+            <div class="resource-info">
+              <h4>api-prod</h4>
+              <div class="type">node:20-alpine · 4 réplicas</div>
+            </div>
+            <span class="pill running">Running</span>
+          </div>
+          
+          <div class="resource-metrics">
+            <div class="metric">
+              <div class="metric-label">CPU</div>
+              <div class="metric-value">67%</div>
+              <div class="metric-bar"><div class="metric-bar-fill medium" style="width: 67%"></div></div>
+            </div>
+            <div class="metric">
+              <div class="metric-label">RAM</div>
+              <div class="metric-value">1.2G</div>
+              <div class="metric-bar"><div class="metric-bar-fill low" style="width: 45%"></div></div>
+            </div>
+            <div class="metric">
+              <div class="metric-label">RPS</div>
+              <div class="metric-value">847</div>
+            </div>
+          </div>
+          
+          <div class="autoscale-badge">
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8l-7-4-7 4v8l7 4 7-4z"/></svg>
+            <span class="range">Autoscale:</span>
+            <span class="current">2 → 4 → 8</span>
+            <span style="color: var(--ok); font-size: 11px; margin-left: auto;">● 70%</span>
+          </div>
+          
+          <div class="resource-actions">
+            <button class="btn btn-ghost">Logs</button>
+            <button class="btn btn-ghost">Escalar</button>
+            <button class="btn btn-secondary" style="margin-left: auto;">Configurar</button>
+          </div>
+        </div>
+        
+        <div class="resource-card">
+          <div class="resource-header">
+            <div class="resource-info">
+              <h4>worker-bg</h4>
+              <div class="type">python:3.12 · 1 réplica</div>
+            </div>
+            <span class="pill scaling">Scaling</span>
+          </div>
+          
+          <div class="resource-metrics">
+            <div class="metric">
+              <div class="metric-label">CPU</div>
+              <div class="metric-value">89%</div>
+              <div class="metric-bar"><div class="metric-bar-fill high" style="width: 89%"></div></div>
+            </div>
+            <div class="metric">
+              <div class="metric-label">RAM</div>
+              <div class="metric-value">890M</div>
+              <div class="metric-bar"><div class="metric-bar-fill medium" style="width: 55%"></div></div>
+            </div>
+            <div class="metric">
+              <div class="metric-label">Queue</div>
+              <div class="metric-value">1.2k</div>
+            </div>
+          </div>
+          
+          <div class="autoscale-badge">
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8l-7-4-7 4v8l7 4 7-4z"/></svg>
+            <span class="range">Scale-to-zero:</span>
+            <span class="current">0 → 1 → 3</span>
+            <span style="color: var(--acc); font-size: 11px; margin-left: auto;">↑ escalando...</span>
+          </div>
+          
+          <div class="resource-actions">
+            <button class="btn btn-ghost">Logs</button>
+            <button class="btn btn-ghost">Escalar</button>
+            <button class="btn btn-secondary" style="margin-left: auto;">Configurar</button>
+          </div>
+        </div>
+        
+        <div class="resource-card">
+          <div class="resource-header">
+            <div class="resource-info">
+              <h4>redis-cache</h4>
+              <div class="type">redis:7-alpine · 1 réplica</div>
+            </div>
+            <span class="pill running">Running</span>
+          </div>
+          
+          <div class="resource-metrics">
+            <div class="metric">
+              <div class="metric-label">CPU</div>
+              <div class="metric-value">12%</div>
+              <div class="metric-bar"><div class="metric-bar-fill low" style="width: 12%"></div></div>
+            </div>
+            <div class="metric">
+              <div class="metric-label">RAM</div>
+              <div class="metric-value">256M</div>
+              <div class="metric-bar"><div class="metric-bar-fill low" style="width: 25%"></div></div>
+            </div>
+            <div class="metric">
+              <div class="metric-label">Keys</div>
+              <div class="metric-value">45k</div>
+            </div>
+          </div>
+          
+          <div class="resource-actions">
+            <button class="btn btn-ghost">Logs</button>
+            <button class="btn btn-secondary" style="margin-left: auto;">Configurar</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </main>
+</div>
+
+<!-- Wizard Modal -->
+<div class="wizard-overlay" id="wizard" style="display: none;" onclick="if(event.target===this)this.style.display=none">
+  <div class="wizard">
+    <div class="wizard-header">
+      <h2>Crear nuevo recurso</h2>
+      <button class="wizard-close" onclick="document.getElementById(wizard).style.display=none">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+      </button>
+    </div>
+    
+    <div class="wizard-steps">
+      <div class="wizard-step done"><span class="num">✓</span><span>Tipo</span></div>
+      <div class="wizard-step active"><span class="num">2</span><span>Configuración</span></div>
+      <div class="wizard-step"><span class="num">3</span><span>Avanzado</span></div>
+      <div class="wizard-step"><span class="num">4</span><span>Revisar</span></div>
+    </div>
+    
+    <div class="wizard-body">
+      <div class="type-selector">
+        <div class="type-option">
+          <h4><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg> Máquina Virtual</h4>
+          <p>Ubuntu/Debian con IP propia, SSH público, GPU opcional.</p>
+        </div>
+        <div class="type-option selected">
+          <h4><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8l-7-4-7 4v8l7 4 7-4z"/></svg> Servicio (Contenedor)</h4>
+          <p>Docker con autoscaling, scale-to-zero, rolling deploys.</p>
+        </div>
+      </div>
+      
+      <div class="form-label">Elige un punto de partida</div>
+      <div class="presets-grid">
+        <div class="preset-card"><h5>Tiny</h5><div class="specs">1 CPU · 512 MB</div><div class="price">~0.15 cr/h</div></div>
+        <div class="preset-card selected"><h5>Small</h5><div class="specs">2 CPU · 1 GB</div><div class="price">~0.45 cr/h</div></div>
+        <div class="preset-card"><h5>Medium</h5><div class="specs">4 CPU · 4 GB</div><div class="price">~1.20 cr/h</div></div>
+        <div class="preset-card"><h5>Large</h5><div class="specs">8 CPU · 8 GB</div><div class="price">~2.80 cr/h</div></div>
+      </div>
+      
+      <div class="form-row">
+        <div class="form-group"><label class="form-label">Nombre</label><input type="text" class="form-input" value="api-prod"></div>
+        <div class="form-group"><label class="form-label">Imagen</label><input type="text" class="form-input" value="node:20-alpine"></div>
+      </div>
+      
+      <div class="form-row-4">
+        <div class="form-group"><label class="form-label">CPU</label><input type="number" class="form-input" value="2"></div>
+        <div class="form-group"><label class="form-label">RAM (MB)</label><input type="number" class="form-input" value="1024"></div>
+        <div class="form-group"><label class="form-label">Réplicas</label><input type="number" class="form-input" value="2"></div>
+        <div class="form-group"><label class="form-label">Puerto</label><input type="number" class="form-input" value="3000"></div>
+      </div>
+      
+      <div class="autoscale-config">
+        <div class="autoscale-header">
+          <h4><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8l-7-4-7 4v8l7 4 7-4z"/></svg> Autoscaling</h4>
+          <div class="toggle-switch on"></div>
+        </div>
+        <div class="scale-visual">
+          <span class="label">0</span>
+          <div class="bar"><div class="bar-fill"></div></div>
+          <span class="label">8 max</span>
+        </div>
+        <div class="form-row-4">
+          <div class="form-group"><label class="form-label">Min</label><input type="number" class="form-input" value="1"><div class="form-hint">0 = scale-to-zero</div></div>
+          <div class="form-group"><label class="form-label">Max</label><input type="number" class="form-input" value="8"></div>
+          <div class="form-group"><label class="form-label">CPU %</label><input type="number" class="form-input" value="70"></div>
+          <div class="form-group"><label class="form-label">Cooldown</label><input type="number" class="form-input" value="60"></div>
+        </div>
+      </div>
+      
+      <div class="advanced-section">
+        <button class="advanced-toggle" onclick="this.classList.toggle(open);this.nextElementSibling.classList.toggle(show)">
+          <span>Configuración avanzada</span>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6,9 12,15 18,9"/></svg>
+        </button>
+        <div class="advanced-content">
+          <div class="form-group"><label class="form-label">Variables de entorno <span class="optional">(opcional)</span></label><textarea class="form-input" rows="2" placeholder="NODE_ENV=production"></textarea></div>
+          <div class="form-row">
+            <div class="form-group"><label class="form-label">Comando</label><input type="text" class="form-input" placeholder="npm start"></div>
+            <div class="form-group"><label class="form-label">Healthcheck</label><input type="text" class="form-input" value="/health"></div>
+          </div>
+        </div>
+      </div>
+      
+      <div class="cost-card">
+        <div class="cost-header"><h4>Costo estimado</h4><span style="color: var(--ok); font-size: 12px;">● Saldo OK</span></div>
+        <div class="cost-value">0.45 <small>cr/hora</small></div>
+        <div class="cost-breakdown">
+          <div class="cost-item">CPU: <b>0.20</b></div>
+          <div class="cost-item">RAM: <b>0.05</b></div>
+          <div class="cost-item">× <b>2 réplicas</b></div>
+          <div class="cost-item" style="margin-left: auto;">≈ <b>2,770 h</b> con tu saldo</div>
+        </div>
+      </div>
+      
+      <div class="preview-card">
+        <div class="preview-header"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42"/></svg> Preview</div>
+        <div class="preview-visual">
+          <div class="preview-box"><div class="preview-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/></svg></div><div class="preview-label">Tráfico</div></div>
+          <div class="preview-arrow">→</div>
+          <div class="preview-box"><div class="preview-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg></div><div class="preview-label">Proxy</div></div>
+          <div class="preview-arrow">→</div>
+          <div class="preview-box"><div class="preview-replicas"><div class="preview-replica">#1</div><div class="preview-replica">#2</div></div><div class="preview-label">api-prod</div></div>
+        </div>
+      </div>
+    </div>
+    
+    <div class="wizard-footer">
+      <div class="left"><button class="btn btn-ghost">← Anterior</button></div>
+      <div><button class="btn btn-secondary" onclick="document.getElementById(wizard).style.display=none">Cancelar</button> <button class="btn btn-primary">Crear servicio →</button></div>
+    </div>
+  </div>
+</div>
+
+</body>
+</html>

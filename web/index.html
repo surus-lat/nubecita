@@ -158,6 +158,14 @@ tr.rowdead td:first-child b{font-weight:400;text-decoration:line-through}
 .chart-tab.active{background:var(--acc-dim);color:var(--acc)}
 .chart-placeholder{height:160px;background:var(--panel2);border-radius:8px;position:relative;overflow:hidden}
 .chart-line{position:absolute;bottom:0;left:0;right:0;height:100%;background:linear-gradient(180deg,var(--acc-dim) 0%,transparent 100%);clip-path:polygon(0% 70%,10% 60%,20% 75%,30% 50%,40% 60%,50% 35%,60% 50%,70% 30%,80% 45%,90% 25%,100% 40%,100% 100%,0% 100%)}
+.usage-bars{display:flex;flex-direction:column;gap:12px}
+.usage-row{display:flex;align-items:center;gap:10px}
+.usage-row .ulabel{width:60px;font-size:12px;color:var(--mut);text-align:right}
+.usage-row .ubar{flex:1;height:8px;background:var(--panel3);border-radius:4px;overflow:hidden}
+.usage-row .ufill{height:100%;background:var(--acc);border-radius:4px;transition:width 0.5s ease,background 0.3s}
+.usage-row .ufill.warn{background:var(--warn)}
+.usage-row .ufill.danger{background:var(--bad)}
+.usage-row .upct{width:40px;font-size:12px;font-family:var(--mono);color:var(--mut)}
 
 /* Activity list */
 .activity-list{display:flex;flex-direction:column;gap:2px}
@@ -167,6 +175,8 @@ tr.rowdead td:first-child b{font-weight:400;text-decoration:line-through}
 .activity-icon.scale{background:var(--acc-dim);color:var(--acc)}
 .activity-icon.create{background:var(--ok-dim,#d9ebe6);color:var(--ok)}
 .activity-icon.delete{background:var(--bad-dim,#f3ddd5);color:var(--bad)}
+.activity-icon.start{background:var(--ok-dim,#d9ebe6);color:var(--ok)}
+.activity-icon.stop{background:var(--warn-dim,#f4e6c6);color:var(--warn)}
 .activity-info{flex:1;min-width:0}
 .activity-info .title{font-size:13px;font-weight:500}
 .activity-info .time{font-size:11px;color:var(--mut)}
@@ -837,10 +847,51 @@ function connectEvents(){
   ws.onclose=()=>{evWsAlive=false;evWs=null;setSyncDot();setTimeout(connectEvents,10000);};
   ws.onerror=()=>{try{ws.close()}catch(err){}};
 }
+// Activity feed for dashboard
+const activityLog=[];
+function addActivity(type,title,time){
+  activityLog.unshift({type,title,time:time||new Date()});
+  if(activityLog.length>10)activityLog.pop();
+  renderActivityFeed();
+}
+function renderActivityFeed(){
+  const el=$("#activityFeed");if(!el)return;
+  if(!activityLog.length){
+    el.innerHTML=`<div class="activity-item"><div class="activity-icon create">—</div><div class="activity-info"><div class="title">Sin actividad reciente</div><div class="time">Los eventos aparecen aquí</div></div></div>`;
+    return;
+  }
+  el.innerHTML=activityLog.slice(0,5).map(a=>{
+    const icon=a.type==="create"?"+":(a.type==="delete"?"✕":(a.type==="scale"?"⚡":"●"));
+    const ago=timeAgo(a.time);
+    return `<div class="activity-item"><div class="activity-icon ${a.type}">${icon}</div><div class="activity-info"><div class="title">${esc(a.title)}</div><div class="time">${ago}</div></div></div>`;
+  }).join("");
+}
+function timeAgo(date){
+  const s=Math.floor((Date.now()-new Date(date).getTime())/1000);
+  if(s<60)return "hace "+s+"s";
+  if(s<3600)return "hace "+Math.floor(s/60)+"m";
+  if(s<86400)return "hace "+Math.floor(s/3600)+"h";
+  return "hace "+Math.floor(s/86400)+"d";
+}
+
 function applyResourceEvent(d){
   // kind del evento: 'vm' | 'svc' (ref = vmid o job_id)
   if(session.role==="client"){
     if(d.client_id!==session.clientId)return; // solo mi rol
+    // Track activity
+    const name=d.name||d.ref;
+    const isVm=d.kind==="vm";
+    if(d.status==="running"&&d.prev_status==="provisioning"){
+      addActivity("create",`${isVm?"VM":"Servicio"} ${name} creado`);
+    }else if(d.status==="running"&&d.prev_status==="stopped"){
+      addActivity("start",`${isVm?"VM":"Servicio"} ${name} arrancado`);
+    }else if(d.status==="stopped"&&d.prev_status==="running"){
+      addActivity("stop",`${isVm?"VM":"Servicio"} ${name} detenido`);
+    }else if(d.status==="deleted"){
+      addActivity("delete",`${isVm?"VM":"Servicio"} ${name} eliminado`);
+    }else if(d.replicas_changed){
+      addActivity("scale",`${name} escaló a ${d.replicas} réplicas`);
+    }
     if(d.kind==="vm"){
       const row=vmsCache.l.find(x=>String(x.ref_id)===String(d.ref));
       if(row)row.status=d.status;
@@ -850,6 +901,9 @@ function applyResourceEvent(d){
       if(row)row.status=d.status;
       drawSvcs(svcsCache.l); // re-dibuja solo la tabla de servicios
     }
+    // Also update resource cards if visible
+    const resCards=$("#resourceCards");
+    if(resCards&&clientTab==="res")clientData();
   }else if(session.role==="admin"){
     // admin: re-dibuja solo la pestaña de recursos si está visible
     if(adminBundleP&&adminTab==="resources"&&$("#resList"))renderResources();
@@ -937,10 +991,10 @@ function clientHtml(){
           <div class="chart-header"><h4>Actividad reciente</h4></div>
           <div class="activity-list" id="activityFeed">
             <div class="activity-item">
-              <div class="activity-icon create">+</div>
+              <div class="activity-icon create">—</div>
               <div class="activity-info">
-                <div class="title">Cargando actividad...</div>
-                <div class="time">—</div>
+                <div class="title">Sin actividad reciente</div>
+                <div class="time">Los eventos aparecen aquí en tiempo real</div>
               </div>
             </div>
           </div>
@@ -1041,6 +1095,22 @@ async function clientData(){
       }).join("");
     }
   }
+  // Update usage bars
+  const setBar=(id,used,total)=>{
+    const bar=$("#"+id+"Bar"),pct=$("#"+id+"Pct");
+    if(!bar||!pct||!total)return;
+    const p=Math.round(used/total*100);
+    bar.style.width=p+"%";
+    bar.classList.remove("warn","danger");
+    if(p>80)bar.classList.add("danger");
+    else if(p>60)bar.classList.add("warn");
+    pct.textContent=p+"%";
+  };
+  setBar("cpu",u.vm_cpu+u.c_cpu,qu.cpu);
+  setBar("ram",(u.vm_ram+u.c_ram)/1024,qu.ram_mb/1024);
+  setBar("disk",u.vm_disk+u.c_disk,qu.disk_gb);
+  setBar("vms",u.vms,qu.max_vms);
+  setBar("svcs",u.containers,qu.max_containers);
   // Keep old stats for backward compat (hidden)
   const used=(k,uk,qq,unit="")=>`<div class="stat"><span class="k">${k}</span>
     <span class="v">${uk}<small> / ${qq}${unit}</small></span>${bar(uk,qq)}
@@ -1519,10 +1589,12 @@ function closeCreate(){const m=$("#createModal");if(m)m.remove();}
 function insertVmRow(r){
   vmsCache.l=[...vmsCache.l.filter(x=>x.ref_id!==r.ref_id),r];
   drawVms(vmsCache.l);
+  if(r.status==="provisioning")addActivity("create",`VM ${r.name||r.ref_id} en creación`);
 }
 function insertSvcRow(r){
   svcsCache.l=[...svcsCache.l.filter(x=>x.ref_id!==r.ref_id),r];
   drawSvcs(svcsCache.l);
+  addActivity("create",`Servicio ${r.name||r.ref_id} creado`);
 }
 async function submitCreate(kind,btn){
   const isVm=kind==="vm";

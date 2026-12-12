@@ -2047,7 +2047,7 @@ def cf_del_ssh_host(host_id: str) -> None:
     if not res.get("success"):
         raise HTTPException(502, f"CF del: {res.get('errors')}")
 
-@app.get("/internal/gw-user/{host_id}")
+@app.get("/internal/gw-user/{host_id}", include_in_schema=False)  # F-033: endpoint interno (solo 127.0.0.1), fuera del schema publico
 async def gw_user(host_id: str, request: Request):
     """Para el gateway SSH unico: host_id -> (vmid, ip, claves publicas del cliente).
     Llamado localmente por sshkeycmd/sshgw-dispatch (solo desde 127.0.0.1).

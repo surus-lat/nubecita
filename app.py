@@ -35,6 +35,7 @@ from typing import Optional
 import threading
 import httpx
 from fastapi import FastAPI, HTTPException, Depends, Header, WebSocket, WebSocketDisconnect, Request
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from pydantic import BaseModel, StrictInt
 
@@ -1245,11 +1246,28 @@ def _migrate_federation():
 _migrate_federation()
 
 
+def _migrate_wal():
+    """F-032/F-017 (12/12): pasa la DB a modo WAL (one-shot; journal_mode es
+    persistente en el archivo). Con WAL los lectores NO se bloquean detrás
+    de un escritor: elimina los picos de 5-13s en /quota y /api/brand (F-017)
+    y los 500 'database is locked' bajo escrituras concurrentes (F-032).
+    synchronous=NORMAL es el pairing seguro con WAL (se pone por conexión en db())."""
+    conn = sqlite3.connect(DB)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+    finally:
+        conn.close()
+
+
+_migrate_wal()
+
+
 @contextmanager
 def db():
     conn = sqlite3.connect(DB)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout=8000")
+    conn.execute("PRAGMA busy_timeout=15000")
+    conn.execute("PRAGMA synchronous=NORMAL")  # F-032: pairing seguro con WAL
     try:
         yield conn
         conn.commit()
@@ -2029,7 +2047,7 @@ def cf_del_ssh_host(host_id: str) -> None:
     if not res.get("success"):
         raise HTTPException(502, f"CF del: {res.get('errors')}")
 
-@app.get("/internal/gw-user/{host_id}")
+@app.get("/internal/gw-user/{host_id}", include_in_schema=False)  # F-033: endpoint interno (solo 127.0.0.1), fuera del schema publico
 async def gw_user(host_id: str, request: Request):
     """Para el gateway SSH unico: host_id -> (vmid, ip, claves publicas del cliente).
     Llamado localmente por sshkeycmd/sshgw-dispatch (solo desde 127.0.0.1).
@@ -2379,8 +2397,14 @@ class AdminCreateClient(BaseModel):
 # ─── Admin ─────────────────────────────────────────────────────────────
 ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "change-me")
 
-def admin_auth(authorization: str = Header(default="")):
-    if authorization != f"Bearer {ADMIN_TOKEN}":
+_admin_bearer = HTTPBearer(auto_error=False)
+
+
+def admin_auth(credentials: HTTPAuthorizationCredentials = Depends(_admin_bearer)):
+    # F-033 (red team 12/12): usar HTTPBearer (no Header crudo) para que
+    # OpenAPI declare el security scheme en las ~50 rutas admin. Mismo
+    # comportamiento: sin/invalido header => 403.
+    if credentials is None or credentials.credentials != ADMIN_TOKEN:
         raise HTTPException(403, "invalid admin token")
 
 # ─── Validación de claves públicas SSH (F-022/F-023, caos 09/12) ───────────
@@ -5338,6 +5362,49 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
         # NO escribimos nada - otro owner tomará el job
         return {"vmid": vmid, "status": "aborted", "ssh_url": None}
 
+    # F-032 (12/12): este bloque antes corría TODO bajo BEGIN IMMEDIATE,
+    # incluidas las llamadas lentas (_pve_ensure_gone hace polling PVE hasta
+    # ~70s, sshgw_down/cf_del_ssh_host son subprocess) => el lock de escritura
+    # quedaba tomado ese tiempo y los writers concurrentes reventaban con
+    # 'database is locked' (500). Ahora: (1) lectura corta del estado,
+    # (2) side effects lentos FUERA de cualquier transacción, (3) escritura
+    # final corta con fence W3.2 + CAS por rowid/expected (intacta).
+    # sync 02/12 (vmids reciclados): hay N filas 'deleted'/'failed' viejas del
+    # mismo ref_id; la de ESTE provisioning es la MAS NUEVA. Sin filtro de
+    # status (perderia el 'deleted' concurrente). Todas las transiciones van
+    # por rowid.
+    with db() as c:
+        cur = c.execute("SELECT rowid AS rid, status FROM resources WHERE client_id=? AND kind='vm' AND ref_id=?"
+                        " ORDER BY rowid DESC LIMIT 1",
+                        (client_id, str(vmid))).fetchone()
+    rid = cur["rid"] if cur else -1
+    cur_status = cur["status"] if cur else None
+
+    gone_ok = True
+    if cur_status in ("deleting", "deleted"):
+        # DELETE llegó en pleno provisioning (o ya cerró la fila): el bg task
+        # (dueño del ciclo) destruye en PVE y libera recursos — sin carrera con
+        # delete_vm. FIX caos 29/11: si la destrucción en PVE falla, la fila
+        # QUEDA en 'deleting' (no 'deleted') para que el sweep la reintente.
+        # FIX caos 01/12: no resucitar una fila ya 'deleted': forzar la
+        # destruccion real y liberar la GPU (antes quedaba viva en PVE huerfana).
+        try:
+            await _pve_ensure_gone("qemu" if is_gpu else "lxc", vmid, node_id=node["id"])
+        except Exception as e:
+            gone_ok = False
+            log.error(f"cleanup {cur_status} vm {vmid} en backend falló: {getattr(e, 'detail', e)}")
+        if is_gpu and mapping_id:
+            try:
+                # W4.2: usar el node_id del recurso
+                await _release_gpu(mapping_id, node_id=node["id"])
+            except Exception:
+                pass
+        try:
+            sshgw_down(vmid, host_id)
+            cf_del_ssh_host(host_id)
+        except Exception:
+            pass
+
     with db() as c:
         if can_commit is not None:
             # W3.2: fence dentro de la transaccion de escritura. BEGIN IMMEDIATE
@@ -5347,64 +5414,14 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
             if not can_commit(c):
                 log.warning(f"H1 fence (en transaccion): VM {vmid} no se escribe, lease perdido")
                 return {"vmid": vmid, "status": "aborted", "ssh_url": None}
-        # sync 02/12 (vmids reciclados): hay N filas 'deleted'/'failed' viejas del mismo ref_id;
-        # la de ESTE provisioning es la MAS NUEVA. Sin filtro de status (perderia el 'deleted'
-        # concurrente). Todas las transiciones de abajo van por rowid.
-        cur = c.execute("SELECT rowid AS rid, status FROM resources WHERE client_id=? AND kind='vm' AND ref_id=?"
-                        " ORDER BY rowid DESC LIMIT 1",
-                        (client_id, str(vmid))).fetchone()
-        rid = cur["rid"] if cur else -1
-        if cur and cur["status"] == "deleting":
-            # DELETE llegó en pleno provisioning: el bg task (dueño del ciclo)
-            # destruye en PVE y libera recursos — sin carrera con delete_vm.
-            # FIX caos 29/11: si la destrucción en PVE falla, la fila QUEDA en
-            # 'deleting' (no 'deleted') para que el sweep la reintente; antes
-            # quedaba 'deleted' con la VM viva en PVE (huérfano invisible).
-            gone_ok = True
-            try:
-                await _pve_ensure_gone("qemu" if is_gpu else "lxc", vmid, node_id=node["id"])
-            except Exception as e:
-                gone_ok = False
-                log.error(f"cleanup deleting vm {vmid} en backend falló: {getattr(e, 'detail', e)}")
+        if cur_status == "deleting":
             if gone_ok:
                 lifecycle.transition(c, client_id=client_id, kind="vm", ref_id=str(vmid),
                                      event="delete_complete", expected="deleting", rowid=rid,
                                      extra_set={"gpu_mapping": None})
             # Si no gone_ok, la fila ya está en deleting, no hacemos nada (sweep lo reintenta)
-            if is_gpu and mapping_id:
-                try:
-                    # W4.2: usar el node_id del recurso
-                    await _release_gpu(mapping_id, node_id=node["id"])
-                except Exception:
-                    pass
-            try:
-                sshgw_down(vmid, host_id)
-                cf_del_ssh_host(host_id)
-            except Exception:
-                pass
             final_status = "deleted"
-        elif cur and cur["status"] == "deleted":
-            # FIX caos 01/12: DELETE concurrente que ya cerro la fila ('deleted')
-            # mientras este bg anadia la VM en PVE -> no resucitar: forzar la
-            # destruccion real y liberar la GPU (antes quedaba viva en PVE sin
-            # fila viva = huerfano).
-            gone_ok = True
-            try:
-                await _pve_ensure_gone("qemu" if is_gpu else "lxc", vmid, node_id=node["id"])
-            except Exception as e:
-                gone_ok = False
-                log.error(f"cleanup deleted-while-provisioning vm {vmid} fallo: {getattr(e, 'detail', e)}")
-            if is_gpu and mapping_id:
-                try:
-                    # W4.2: usar el node_id del recurso
-                    await _release_gpu(mapping_id, node_id=node["id"])
-                except Exception:
-                    pass
-            try:
-                sshgw_down(vmid, host_id)
-                cf_del_ssh_host(host_id)
-            except Exception:
-                pass
+        elif cur_status == "deleted":
             final_status = "deleted" if gone_ok else "deleting"
             if not gone_ok:
                 lifecycle.transition(c, client_id=client_id, kind="vm", ref_id=str(vmid),

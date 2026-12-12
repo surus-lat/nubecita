@@ -1842,6 +1842,16 @@ function renderApi(){
   <div class="card mt"><h2>Ejemplo completo: crear → usar → borrar</h2>
     ${apiCurl("apiC1","# 1) Crear una VM (responde al instante; pasa de 'provisioning' a 'running' en ~15s)\ncurl -X POST ${base}/vm \\\n  -H 'Authorization: Bearer <TOKEN>' -H 'Content-Type: application/json' \\\n  -d '{\"name\":\"mi-vm\",\"cpu\":2,\"ram_gb\":4,\"disk_gb\":20}'\n\n# 2) Listar mis VMs (incluye host_id para SSH y estado)\ncurl ${base}/vm -H 'Authorization: Bearer <TOKEN>'\n\n# 3) Prender / apagar\ncurl -X POST ${base}/vm/6177/start -H 'Authorization: Bearer <TOKEN>'\ncurl -X POST ${base}/vm/6177/stop  -H 'Authorization: Bearer <TOKEN>'\n\n# 4) Destruir (borrado real en el cluster; libera recursos y créditos)\ncurl -X DELETE ${base}/vm/6177 -H 'Authorization: Bearer <TOKEN>'")}
   </div>
+  <div class="card mt"><h2>🤖 API para Agentes</h2>
+    <p class="muted" style="margin:0 0 8px">Endpoints de discovery y planning para integración programática sin leer docs.</p>
+    <div class="tblwrap"><table>
+      <tr><th>Método</th><th>Ruta</th><th>Qué hace</th></tr>
+      ${apiRow("GET","/.well-known/nubecita.json","Discovery: capabilities, rates, límites, contratos — un agente lee esto y sabe qué puede pedir")}
+      ${apiRow("GET","/llms.txt","Descripción plain-text para agentes LLM")}
+      ${apiRow("POST","/service/plan","Dry-run: costo estimado, quota check, URL del servicio — sin gastar créditos")}
+    </table></div>
+    <p class="muted" style="margin:8px 0 0;font-size:12px">Los errores 4xx incluyen <code>{"code", "detail", "next"}</code> con acción sugerida para que el agente se desbloquee solo.</p>
+  </div>
   <div class="card mt"><h2>Endpoints de cliente</h2>
     <div class="tblwrap"><table>
       <tr><th>Método</th><th>Ruta</th><th>Qué hace</th></tr>
@@ -1850,13 +1860,13 @@ function renderApi(){
       ${apiRow("GET","/me/credits","Saldo, costo por hora de tus VMs y horas restantes")}
       ${apiRow("GET","/me/rates","Tasas de crédito por recurso (vCPU, RAM, disco, GPU)")}
       ${apiRow("GET","/me/usage?days=30","Consumo diario de créditos y desglose por recurso")}
-      ${apiRow("POST","/vm","Crear VM. Body: name, cpu, ram_gb, disk_gb, gpu (bool), gpu_model (opcional). Async: responde con status 'provisioning'")}
+      ${apiRow("POST","/vm","Crear VM. Body: name, cpu, ram_gb, disk_gb, gpu, gpu_model, ssh_keys (opcional: string o array de pubkeys)")}
       ${apiRow("GET","/vm","Listar tus VMs (vmid, host_id, ip, estado, GPU)")}
       ${apiRow("POST","/vm/{id}/start","Encender VM")}
       ${apiRow("POST","/vm/{id}/stop","Apagar VM (deja de facturar)")}
       ${apiRow("DELETE","/vm/{id}","Destruir VM en el cluster y liberar recursos/créditos")}
       ${apiRow("PUT","/vm/{id}/ssh-keys","Reinyectar tus claves SSH en una VM existente")}
-      ${apiRow("POST","/service","Crear servicio contenedor: name, image, cpu, ram_mb, replicas, port")}
+      ${apiRow("POST","/service","Crear servicio: name, image, cpu, ram_mb, replicas, port, ssh_keys (opcional)")}
       ${apiRow("GET","/service","Listar tus servicios")}
       ${apiRow("DELETE","/service/{job_id}","Destruir servicio")}
       ${apiRow("POST","/service/job/start · /stop · /scale","Prender / apagar / escalar un servicio")}

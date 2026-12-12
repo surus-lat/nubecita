@@ -35,7 +35,7 @@ from typing import Optional
 import threading
 import httpx
 from fastapi import FastAPI, HTTPException, Depends, Header, WebSocket, WebSocketDisconnect, Request
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import Response, FileResponse, JSONResponse, PlainTextResponse
 from pydantic import BaseModel, StrictInt
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -2089,7 +2089,9 @@ async def sshgw_up(vmid: int, host_id: str, extra_keys: str = "") -> None:
     # inyectar la clave publica de salto + claves del usuario en la VM.
     # ⚠ El worker REEMPLAZA authorized_keys (pct push): hay que inyectar la
     # UNION de ambas, si no sshgw_up borra la clave del cliente (bug 07/10).
-    await inject_ssh(vmid, pub + "\n" + (extra_keys or ""))
+    # Combine service key + user keys + request-provided keys
+    all_keys = pub + "\n" + (extra_keys or "") + ("\n" + extra_ssh if extra_ssh else "")
+    await inject_ssh(vmid, all_keys)
     os.makedirs("/var/sshgw", exist_ok=True)
     subprocess.run(["cp", key_path, f"/var/sshgw/vm{vmid}.key"], check=True, capture_output=True, timeout=15)
     # 600 (no 644): ssh rechaza claves de salto legibles por todos ("bad permissions")
@@ -2345,6 +2347,8 @@ class VMCreate(BaseModel):
     interruptible: bool = False  # W6: VM interrumpible (más barata, puede ser pausada por el dueño del nodo)
     template: str = "ubuntu-24.04"
     min_compute_cap: str = ""
+    # SSH keys to inject (in addition to user's configured keys)
+    ssh_keys: Optional[list[str] | str] = None  # list of pubkeys, single string, or newline-separated
 
 
 
@@ -2366,6 +2370,8 @@ class ServiceCreate(BaseModel):
     max_replicas: int = 10
     scale_cpu_threshold: int = 70  # porcentaje
     scale_cooldown_seconds: int = 60
+    # SSH keys to inject into containers (for debugging access)
+    ssh_keys: Optional[list[str] | str] = None  # list of pubkeys, single string, or newline-separated
 
 class AdminCreateClient(BaseModel):
     id: str
@@ -2393,6 +2399,22 @@ _SSH_KEY_ALGS = frozenset((
     "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521",
     "sk-ssh-ed25519@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com",
 ))
+
+def _normalize_ssh_keys(keys: list[str] | str | None) -> str:
+    """Normalize ssh_keys input to newline-separated string.
+
+    Accepts:
+    - None → ""
+    - "ssh-ed25519 AAAA..." → as-is
+    - "key1\nkey2" → as-is
+    - ["key1", "key2"] → joined with newlines
+    """
+    if not keys:
+        return ""
+    if isinstance(keys, list):
+        return "\n".join(k.strip() for k in keys if k.strip())
+    return keys.strip()
+
 
 def _valid_ssh_keys(s: str) -> bool:
     """True si s está vacía o CADA línea no vacía es una clave pública SSH
@@ -2438,7 +2460,7 @@ LANDING_FILES = {
 
 @app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
 def index():
-    from fastapi.responses import FileResponse
+    from fastapi.responses import Response, FileResponse
     landing = os.path.join(LANDING_DIR, "index.html")
     if os.path.exists(landing):
         return FileResponse(landing, media_type="text/html")
@@ -2447,11 +2469,11 @@ def index():
 @app.api_route("/consola", methods=["GET", "HEAD"], include_in_schema=False)
 @app.api_route("/consola/", methods=["GET", "HEAD"], include_in_schema=False)
 def consola():
-    from fastapi.responses import FileResponse
+    from fastapi.responses import Response, FileResponse
     return FileResponse(os.path.join(WEB_DIR, "index.html"), media_type="text/html")
 
 def _landing_file(rel):
-    from fastapi.responses import FileResponse
+    from fastapi.responses import Response, FileResponse
     p = os.path.join(LANDING_DIR, rel)
     if rel not in LANDING_FILES or not os.path.exists(p):
         raise HTTPException(404, "not found")
@@ -2468,7 +2490,7 @@ def landing_asset(name: str):
 @app.get("/app-admin.js", include_in_schema=False)
 def app_admin_js():
     # Bundle admin diferido: solo lo pide un cliente con role=admin (lazy-load).
-    from fastapi.responses import FileResponse
+    from fastapi.responses import Response, FileResponse
     return FileResponse(os.path.join(WEB_DIR, "app-admin.js"),
                         media_type="application/javascript")
 
@@ -2477,7 +2499,7 @@ def react_island():
     """Isla React del wizard (build IIFE de web-react/src/island.ts).
     Si el archivo no está deployado, 404 → el SPA detecta el onerror del
     <script> y cae al modal vanilla (fallback, ver ensureIsland en index.html)."""
-    from fastapi.responses import FileResponse
+    from fastapi.responses import Response, FileResponse
     p = os.path.join(WEB_DIR, "react-island.js")
     if not os.path.exists(p):
         raise HTTPException(404, "island no deployada")
@@ -2508,6 +2530,238 @@ async def gpus_available():
     inv = await gpu_inventory()
     models = sorted({g["model"] for g in inv if g["model"] and not g.get("dead")})
     return models
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# AGENT-FIRST API: Discovery, Planning, Structured Errors
+# ═══════════════════════════════════════════════════════════════════════════════
+
+@app.get("/.well-known/nubecita.json")
+async def wellknown_nubecita():
+    """Agent discovery endpoint: capabilities, rates, limits, contracts.
+
+    An agent can read this once and know what nubecita offers without
+    parsing OpenAPI or reading docs.
+    """
+    inv = await gpu_inventory()
+    gpu_models = sorted({g["model"] for g in inv if g["model"] and not g.get("dead")})
+
+    return {
+        "version": "1.0",
+        "name": "nubecita",
+        "description": "Plataforma de cómputo elástico con VMs y servicios containerizados",
+        "domain": CLOUD_DOMAIN,
+        "docs": f"https://{CLOUD_DOMAIN}/docs",
+        "openapi": f"https://{CLOUD_DOMAIN}/openapi.json",
+
+        "capabilities": {
+            "vms": {
+                "enabled": True,
+                "gpu_models": gpu_models,
+                "features": ["ssh", "gpu_passthrough", "interruptible"]
+            },
+            "services": {
+                "enabled": True,
+                "features": ["autoscaling", "scale_to_zero", "rolling_replace", "load_balancer"],
+                "load_balancer": "caddy_l7",
+                "registries": ["docker_hub", "ghcr.io", "gitlab", "any_public"],
+                "cold_start_seconds": {"min": 5, "typical": 15, "max": 60}
+            }
+        },
+
+        "rates_per_hour": {
+            "cpu_core": CREDIT_RATES.get("cpu", 0.1),
+            "ram_gb": CREDIT_RATES.get("ram_gb", 0.05),
+            "disk_gb": CREDIT_RATES.get("disk_gb", 0.002),
+            "gpu_base": CREDIT_RATES.get("gpu", 1.0)
+        },
+
+        "limits": {
+            "note": "Per-client limits; GET /quota for your specific allocation"
+        },
+
+        "service_url_pattern": "{service_name}.svc." + CLOUD_DOMAIN,
+
+        "auth": {
+            "type": "bearer_token",
+            "obtain": f"https://{CLOUD_DOMAIN}/docs#/default/api_login_api_login_post",
+            "header": "Authorization: Bearer <token>"
+        },
+
+        "errors": {
+            "structured": True,
+            "fields": ["code", "detail", "next"],
+            "next_actions": ["POST /tickets", "contact_admin", "retry_after"]
+        },
+
+        "federation": {
+            "enabled": True,
+            "discovery": f"https://{CLOUD_DOMAIN}/fed/v1/identity"
+        }
+    }
+
+
+@app.get("/llms.txt")
+def llms_txt():
+    """LLM-friendly plain text description for agent discovery."""
+    return Response(
+        content=f"""# nubecita - Elastic Compute Platform
+# Domain: {CLOUD_DOMAIN}
+# Docs: https://{CLOUD_DOMAIN}/docs
+
+## What this is
+nubecita is a cloud platform for VMs and containerized services with autoscaling.
+Services include L7 load balancing (Caddy) and scale-to-zero support.
+
+## Quick Start for Agents
+1. Get a token: POST /api/login {{"username": "...", "password": "..."}}
+2. Check your quota: GET /quota (with Bearer token)
+3. Plan before creating: POST /service/plan (dry-run, no credits spent)
+4. Create: POST /service or POST /vm
+
+## Key Endpoints
+- GET /.well-known/nubecita.json - Machine-readable capabilities
+- GET /quota - Your limits and current usage
+- GET /me/rates - Credit costs per resource
+- POST /service/plan - Dry-run: see cost before creating
+- POST /service - Create a service (supports autoscaling)
+- POST /vm - Create a VM
+
+## Service Autoscaling Parameters
+- min_replicas: 0 for scale-to-zero
+- max_replicas: upper bound
+- scale_cpu_threshold: percentage (default 70)
+- scale_cooldown_seconds: seconds between scale decisions
+
+## Error Handling
+All 4xx errors include:
+- code: machine-readable error code
+- detail: human explanation
+- next: suggested action (endpoint or instruction)
+
+## Rate Info
+CPU: {CREDIT_RATES.get("cpu", 0.1)} credits/hour/core
+RAM: {CREDIT_RATES.get("ram_gb", 0.05)} credits/hour/GB
+Disk: {CREDIT_RATES.get("disk_gb", 0.002)} credits/hour/GB
+GPU: {CREDIT_RATES.get("gpu", 1.0)}+ credits/hour (varies by model)
+""",
+        media_type="text/plain"
+    )
+
+
+class ServicePlanRequest(BaseModel):
+    """Request body for service planning (dry-run)."""
+    name: str
+    image: str
+    cpu: int = 1
+    ram_mb: int = 512
+    replicas: int = 1
+    port: int = 8080
+    min_replicas: int = 1
+    max_replicas: int = 10
+    scale_cpu_threshold: int = 70
+    scale_cooldown_seconds: int = 60
+
+
+@app.post("/service/plan")
+def service_plan(body: ServicePlanRequest, client: dict = Depends(current_client)):
+    """Dry-run service creation: returns cost estimate and quota check without spending credits.
+
+    Agent workflow:
+    1. POST /service/plan → see estimated cost, quota fit, cold start info
+    2. If acceptable, POST /service with same body to actually create
+
+    Returns 200 with plan even if quota would be exceeded (plan.quota_ok = false).
+    """
+    # Calculate cost
+    cpu_cost = body.cpu * CREDIT_RATES.get("cpu", 0.1)
+    ram_cost = (body.ram_mb / 1024) * CREDIT_RATES.get("ram_gb", 0.05)
+    per_replica_cost = cpu_cost + ram_cost
+    total_cost_per_hour = per_replica_cost * body.replicas
+
+    # Check quota (without raising)
+    with db() as c:
+        q = c.execute("SELECT * FROM quotas WHERE client_id=?", (client["id"],)).fetchone()
+
+    quota_row = dict(q) if q else {}
+    max_containers = quota_row.get("max_containers", 5)
+
+    # Current usage
+    with db() as c:
+        current = c.execute(
+            "SELECT COUNT(*) as cnt FROM resources WHERE client_id=? AND kind='container' AND status!='deleted'",
+            (client["id"],)
+        ).fetchone()
+    current_count = current["cnt"] if current else 0
+
+    quota_ok = (current_count + 1) <= max_containers
+
+    # Credits check
+    credits = _user_credits(client["user"])
+    credits_ok = credits >= total_cost_per_hour
+    hours_affordable = credits / total_cost_per_hour if total_cost_per_hour > 0 else float("inf")
+
+    # Service URL
+    svc_name = _sanitename(body.name, "svc")
+    service_url = f"https://{svc_name}.svc.{CLOUD_DOMAIN}"
+
+    return {
+        "plan": {
+            "name": svc_name,
+            "image": body.image,
+            "replicas": body.replicas,
+            "autoscaling": {
+                "min": body.min_replicas,
+                "max": body.max_replicas,
+                "cpu_threshold": body.scale_cpu_threshold,
+                "cooldown_seconds": body.scale_cooldown_seconds,
+                "scale_to_zero": body.min_replicas == 0
+            },
+            "cost_per_hour": round(total_cost_per_hour, 4),
+            "cost_breakdown": {
+                "per_replica": round(per_replica_cost, 4),
+                "cpu": round(cpu_cost, 4),
+                "ram": round(ram_cost, 4)
+            },
+            "service_url": service_url,
+            "cold_start_seconds": 15 if body.min_replicas == 0 else 0
+        },
+        "quota": {
+            "ok": quota_ok,
+            "containers_used": current_count,
+            "containers_limit": max_containers,
+            "would_use": current_count + 1
+        },
+        "credits": {
+            "ok": credits_ok,
+            "current": round(credits, 2),
+            "cost_first_hour": round(total_cost_per_hour, 4),
+            "hours_affordable": round(hours_affordable, 1) if hours_affordable < 10000 else "unlimited"
+        },
+        "can_create": quota_ok and credits_ok,
+        "next": "POST /service" if (quota_ok and credits_ok) else (
+            {"action": "POST /tickets", "reason": "quota_exceeded"} if not quota_ok else
+            {"action": "add_credits", "reason": "insufficient_credits"}
+        )
+    }
+
+
+# ─── Structured Error Helpers ───────────────────────────────────────────────────
+
+def agent_error(status_code: int, code: str, detail: str, next_action: dict | str | None = None):
+    """Create an HTTPException with structured error for agents.
+
+    Args:
+        status_code: HTTP status (400, 402, 403, 409, etc.)
+        code: Machine-readable error code (e.g., "quota_exceeded")
+        detail: Human-readable explanation
+        next_action: Suggested remediation (endpoint, instruction, or dict)
+    """
+    body = {"code": code, "detail": detail}
+    if next_action:
+        body["next"] = next_action
+    raise HTTPException(status_code=status_code, detail=body)
+
+
 
 class LoginReq(BaseModel):
     username: str
@@ -3484,7 +3738,7 @@ INSTALL_FILES = {
 
 @app.get("/install/{name}", include_in_schema=False)
 def download_installer(name: str):
-    from fastapi.responses import FileResponse
+    from fastapi.responses import Response, FileResponse
     spec = INSTALL_FILES.get(name)
     if not spec:
         raise HTTPException(404, "instalador no encontrado")
@@ -3497,7 +3751,7 @@ def download_installer(name: str):
 @app.get("/agent/nubecita_agent.py", include_in_schema=False)
 def download_agent_script():
     """Entrega el agente Python autoconfigurable (un solo archivo stdlib)."""
-    from fastapi.responses import FileResponse
+    from fastapi.responses import Response, FileResponse
     p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "agent", "nubecita_agent.py")
     if not os.path.exists(p):
         raise HTTPException(404, "agente no disponible")
@@ -4900,7 +5154,12 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
         # una clave inválida hace fallar el provisioning EN BACKGROUND (fila
         # 'failed' + drift). Fallar acá, síncrono, con un 422 accionable.
         ukey = (client.get("ssh_key") or "").strip()
-        if ukey and not _valid_ssh_keys(ukey):
+        # Normalize and validate extra ssh_keys from request
+    extra_ssh = _normalize_ssh_keys(getattr(body, 'ssh_keys', None))
+    if extra_ssh and not _valid_ssh_keys(extra_ssh):
+        raise HTTPException(400, "ssh_keys inválidas")
+
+    if ukey and not _valid_ssh_keys(ukey):
             raise HTTPException(422, "tu clave SSH configurada es inválida y las VMs con "
                                      "GPU la rechazan: corrígela en Configuración → Mis "
                                      "claves SSH antes de crear")
@@ -7400,7 +7659,7 @@ def _fed_signed_response(data: dict, request: Request = None):
 
     W7.2: La firma incluye method, path, y request_nonce para evitar replay.
     """
-    from fastapi.responses import Response
+    from fastapi.responses import Response, Response
     body = json.dumps(data).encode()
     method = request.method if request else ""
     path = str(request.url.path) if request else ""
@@ -7710,7 +7969,7 @@ async def fed_get_advertisement(request: Request):
     request_nonce = request.headers.get("X-Fed-Nonce", "")
     headers = federation.sign_response(body, request.method, str(request.url.path), request_nonce)
 
-    from fastapi.responses import Response
+    from fastapi.responses import Response, Response
     return Response(
         content=body,
         media_type="application/json",

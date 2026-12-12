@@ -1239,15 +1239,22 @@ async function loadTokens(){
   catch(e){host.innerHTML=`<div class="msg err">${esc(e.message)}</div>`;return;}
   tokensCache=d.tokens;
   host.innerHTML=d.tokens.length
-    ?`<div class="tblwrap"><table><tr><th>Token</th><th>Creado</th><th>Último uso</th><th></th></tr>
-      ${d.tokens.map(t=>`<tr>
+    ?`<div class="tblwrap"><table><tr><th>Token</th><th>Permisos</th><th>Límite</th><th>Creado</th><th></th></tr>
+      ${d.tokens.map(t=>{
+        const scopesTxt = t.scopes ? t.scopes.join(", ") : "todos";
+        const limitTxt = t.spend_limit != null
+          ? `${(t.spent||0).toFixed(2)}/${t.spend_limit.toFixed(2)} cr`
+          : "∞";
+        const repTxt = t.max_replicas != null ? ` · max ${t.max_replicas} réplicas` : "";
+        return `<tr>
         <td class="mono" style="font-size:12px">${esc(t.label||"sin etiqueta")}${t.is_current?' <span class="pill other">este navegador</span>':""}</td>
+        <td class="muted" style="font-size:12px">${esc(scopesTxt)}</td>
+        <td class="muted" style="font-size:12px">${esc(limitTxt)}${esc(repTxt)}</td>
         <td class="muted" style="font-size:12px">${fdate(t.created_at)}</td>
-        <td class="muted" style="font-size:12px">${t.last_used_at?String(t.last_used_at).slice(0,16).replace("T"," ")+" UTC":"nunca"}</td>
         <td style="white-space:nowrap;text-align:right">
           <button class="ghost sm" onclick="renameToken('${esc(t.id)}',this)" title="Renombrar">✏️</button>
           ${t.is_current?"":`<button class="danger sm" onclick="revokeToken(${jsq(t.id)},${jsq(t.label||"sin etiqueta")},this)" title="Revocar">✕</button>`}
-        </td></tr>`).join("")}
+        </td></tr>`;}).join("")}
       </table></div>`
     :`<div class="empty">Sin tokens. Creá uno abajo para usar la API.</div>`;
   renderTokNew();
@@ -1255,16 +1262,30 @@ async function loadTokens(){
 function renderTokNew(){
   const box=$("#tokNew"); if(!box)return;
   if(!lastNewToken){box.innerHTML="";return;}
-  box.innerHTML=`<div class="msg ok" style="margin-top:12px">Token «${esc(lastNewToken.label)}» creado. <b>¡Cópialo ahora — no se puede volver a leer!</b></div>
+  const scopeInfo = lastNewToken.scopes ? `Permisos: ${lastNewToken.scopes.join(", ")}` : "Acceso completo";
+  const limitInfo = lastNewToken.spend_limit != null ? ` · Tope: ${lastNewToken.spend_limit} créditos` : "";
+  box.innerHTML=`<div class="msg ok" style="margin-top:12px">Token «${esc(lastNewToken.label)}» creado (${esc(scopeInfo)}${esc(limitInfo)}). <b>¡Cópialo ahora — no se puede volver a leer!</b></div>
     <pre class="codebox" style="margin:0 0 6px">${esc(lastNewToken.token)}<button class="copybtn" onclick="copyText(${JSON.stringify(lastNewToken.token)},this)">📋 copiar</button></pre>
     <div class="hint">Usalo así: <code>curl -H "Authorization: Bearer ${esc(lastNewToken.token)}" https://${esc(brand.domain)}/me/credits</code></div>`;
 }
 async function createToken(btn){
   busy(btn,"Creando…");
   try{
-    const r=await api("/me/tokens","POST",{label:$("#tokLabel").value.trim()});
-    lastNewToken={id:r.id,label:r.label,token:r.token};
+    const scopeVal = $("#tokScope")?.value;
+    const limitVal = $("#tokLimit")?.value;
+    const maxRepVal = $("#tokMaxRep")?.value;
+    const payload = {
+      label: $("#tokLabel").value.trim(),
+      scopes: scopeVal ? [scopeVal, "read"] : null,  // always include read if scoped
+      spend_limit: limitVal ? parseFloat(limitVal) : null,
+      max_replicas: maxRepVal ? parseInt(maxRepVal) : null
+    };
+    const r = await api("/me/tokens", "POST", payload);
+    lastNewToken = {id:r.id, label:r.label, token:r.token, scopes:r.scopes, spend_limit:r.spend_limit};
     const l=$("#tokLabel"); if(l)l.value="";
+    const s=$("#tokScope"); if(s)s.value="";
+    const lim=$("#tokLimit"); if(lim)lim.value="";
+    const rep=$("#tokMaxRep"); if(rep)rep.value="";
     okT("Token creado (el texto se muestra una sola vez)");
     await loadTokens();
   }catch(e){errT(e.message);}
@@ -1827,9 +1848,17 @@ function renderApi(){
     <p class="muted" style="margin:0 0 8px">Para usar el servicio por API: <code>Authorization: Bearer &lt;token&gt;</code> contra <code>https://${esc(brand.domain)}/</code> (ej. <code>GET /me/credits</code>, <code>GET /vm</code>).
     El texto de un token solo se muestra al crearlo — guardalo en un lugar seguro. Documentación interactiva (Swagger): <a href="/docs" target="_blank">/docs</a>.</p>
     <div id="tokensList" data-err="tokens"></div>
-    <div class="row" style="margin-top:12px;align-items:flex-end">
-      <div style="max-width:260px;flex:1"><label>Etiqueta</label><input id="tokLabel" placeholder="ej. notebook, CI, script…"></div>
-      <button onclick="createToken(this)" style="white-space:nowrap">+ Crear token</button>
+    <div style="margin-top:12px">
+      <div class="row" style="gap:12px;flex-wrap:wrap;align-items:flex-end">
+        <div style="flex:1;min-width:140px"><label>Etiqueta</label><input id="tokLabel" placeholder="ej. notebook, CI…"></div>
+        <div style="width:160px"><label>Permisos</label>
+          <select id="tokScope"><option value="">Todos (sin límite)</option><option value="read">Solo lectura</option><option value="service">Solo servicios</option><option value="vm">Solo VMs</option></select>
+        </div>
+        <div style="width:100px"><label>Tope créditos</label><input id="tokLimit" type="number" min="0" step="0.01" placeholder="∞"></div>
+        <div style="width:100px"><label>Max réplicas</label><input id="tokMaxRep" type="number" min="1" max="100" placeholder="∞"></div>
+        <button onclick="createToken(this)" style="white-space:nowrap">+ Crear token</button>
+      </div>
+      <p class="hint" style="margin:4px 0 0">Permisos: <b>read</b> = solo consultar, <b>service</b> = crear/manejar servicios, <b>vm</b> = crear/manejar VMs. Vacío = acceso total.</p>
     </div>
     <div id="tokNew"></div>
   </div>
@@ -1872,7 +1901,7 @@ function renderApi(){
       ${apiRow("POST","/service/job/start · /stop · /scale","Prender / apagar / escalar un servicio")}
       ${apiRow("GET","/service/job/logs?job=&lines=","Logs de un servicio")}
       ${apiRow("GET","/me/tokens","Listar tus tokens API (sin el texto)")}
-      ${apiRow("POST","/me/tokens","Crear token {label} — el texto se devuelve UNA vez")}
+      ${apiRow("POST","/me/tokens","Crear token {label, scopes?, spend_limit?, max_replicas?} — el texto se devuelve UNA vez")}
       ${apiRow("PATCH","/me/tokens/{id}","Renombrar token · DELETE para revocar")}
       ${apiRow("PUT","/me/ssh-keys","Guardar claves públicas SSH (una por línea), inyectadas al crear VMs")}
       ${apiRow("POST","/tickets","Abrir ticket {title, description, category} · GET /tickets para listar")}

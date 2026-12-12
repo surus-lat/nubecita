@@ -924,6 +924,15 @@ def _migrate_user_tokens():
         conn.execute("ALTER TABLE user_tokens ADD COLUMN label TEXT NOT NULL DEFAULT ''")
     if "last_used_at" not in tcols:
         conn.execute("ALTER TABLE user_tokens ADD COLUMN last_used_at TEXT")
+    # Scoped tokens: scopes, spend_limit, spent
+    if "scopes" not in tcols:
+        conn.execute("ALTER TABLE user_tokens ADD COLUMN scopes TEXT")  # JSON array: ["vm", "service", "read"]
+    if "spend_limit" not in tcols:
+        conn.execute("ALTER TABLE user_tokens ADD COLUMN spend_limit REAL")  # max credits this token can spend (NULL=unlimited)
+    if "spent" not in tcols:
+        conn.execute("ALTER TABLE user_tokens ADD COLUMN spent REAL DEFAULT 0")  # credits spent by this token
+    if "max_replicas" not in tcols:
+        conn.execute("ALTER TABLE user_tokens ADD COLUMN max_replicas INTEGER")  # max replicas per service (NULL=unlimited)
     # F-026 (10/12): el import legacy del slot de sesión web corría en CADA
     # arranque — users.token_hash (lo escribe el login web) se copiaba a
     # user_tokens SIN label y se NULLeaba: cada login+restart del pipeline
@@ -1274,22 +1283,35 @@ def _resolve_client_row(c, tok: str):
     """Resuelve un token de cliente a fila de users. Acepta:
     - el slot de sesión web (users.token_hash, sobrescrito en cada login), o
     - un token API self-service (user_tokens).
-    Devuelve (row, kind) con kind 'web'|'api', o (None, None)."""
+    Devuelve (row, kind, token_meta) con kind 'web'|'api', o (None, None, None).
+    token_meta contains scopes, spend_limit, spent, max_replicas for API tokens."""
     th = _hash(tok)
     row = c.execute("SELECT * FROM users WHERE token_hash=? AND role='client' LIMIT 1", (th,)).fetchone()
     if row:
-        return row, "web"
-    row = c.execute("SELECT * FROM users WHERE username=(SELECT username FROM user_tokens WHERE token_hash=?) AND role='client' LIMIT 1", (th,)).fetchone()
-    if row:
-        return row, "api"
-    return None, None
+        return row, "web", None
+    # Check API token and get its metadata
+    token_row = c.execute("SELECT * FROM user_tokens WHERE token_hash=?", (th,)).fetchone()
+    if token_row:
+        row = c.execute("SELECT * FROM users WHERE username=? AND role='client' LIMIT 1",
+                        (token_row["username"],)).fetchone()
+        if row:
+            import json as _json
+            token_meta = {
+                "scopes": _json.loads(token_row["scopes"]) if token_row["scopes"] else None,
+                "spend_limit": token_row["spend_limit"],
+                "spent": token_row["spent"] or 0,
+                "max_replicas": token_row["max_replicas"],
+                "token_hash": th
+            }
+            return row, "api", token_meta
+    return None, None, None
 
 def current_client(authorization: str = Header(default="")) -> dict:
     if not authorization.startswith("Bearer "):
         raise HTTPException(401, "missing Bearer token")
     tok = authorization[7:]
     with db() as c:
-        row, kind = _resolve_client_row(c, tok)
+        row, kind, token_meta = _resolve_client_row(c, tok)
         if row and kind == "api":
             # A-12: marca el último uso del token API solo si pasaron más de 60s
             # (evita writes por cada request autenticado - contención SQLite)
@@ -1303,7 +1325,49 @@ def current_client(authorization: str = Header(default="")) -> dict:
     d["id"] = d["username"]   # alias para compat con código que usa client["id"]
     d["token_hash"] = _hash(tok)   # para identificar el token activo en la UI
     d["token_kind"] = kind  # 'web' (sesión) o 'api' (token self-service)
+    # Include token restrictions for scoped tokens
+    if token_meta:
+        d["token_scopes"] = token_meta["scopes"]  # None = all allowed
+        d["token_spend_limit"] = token_meta["spend_limit"]
+        d["token_spent"] = token_meta["spent"]
+        d["token_max_replicas"] = token_meta["max_replicas"]
     return d
+
+
+def _check_token_scope(client: dict, required_scope: str):
+    """Check if token has required scope. Raises 403 if not."""
+    scopes = client.get("token_scopes")
+    if scopes is None:  # None = all scopes allowed
+        return
+    if required_scope not in scopes and "all" not in scopes:
+        raise HTTPException(403, {
+            "code": "scope_denied",
+            "detail": f"token no tiene permiso para '{required_scope}'",
+            "next": {"action": "create_new_token", "required_scope": required_scope}
+        })
+
+
+def _check_token_spend(client: dict, cost: float):
+    """Check if token can spend the given amount. Raises 402 if limit exceeded."""
+    limit = client.get("token_spend_limit")
+    if limit is None:  # None = unlimited
+        return
+    spent = client.get("token_spent", 0)
+    if spent + cost > limit:
+        raise HTTPException(402, {
+            "code": "token_spend_limit",
+            "detail": f"token excedería su límite de gasto ({spent:.2f} + {cost:.2f} > {limit:.2f})",
+            "next": {"action": "create_new_token", "current_spent": spent, "limit": limit}
+        })
+
+
+def _record_token_spend(client: dict, cost: float):
+    """Record spend against token's limit."""
+    if client.get("token_spend_limit") is None:
+        return  # No limit to track
+    with db() as c:
+        c.execute("UPDATE user_tokens SET spent = spent + ? WHERE token_hash = ?",
+                  (cost, client.get("token_hash")))
 
 # ─── WebSocket /ws/events: eventos de estado de recursos en tiempo real ────
 _ws_clients: set = set()   # websockets conectados a /ws/events (en memoria)
@@ -5094,6 +5158,7 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
     fila en el ledger con status='provisioning' y responde de inmediato. El
     trabajo real (clone, config, start, ssh) corre en background y actualiza
     el status a 'running' o 'failed' al terminar."""
+    _check_token_scope(client, "vm")  # Scoped token check
     if body.cpu < 1 or body.ram_gb < 1 or body.disk_gb < 1:
         raise HTTPException(400, "cpu, ram_gb y disk_gb deben ser enteros positivos")
     # F-030 (caos 11/12): body {} (COMPLETAMENTE vacío) creaba una VM con
@@ -5697,6 +5762,7 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
 
 @app.get("/vm")
 def list_vms(client: dict = Depends(current_client)):
+    _check_token_scope(client, "read")  # Allow read scope
     # Ocultar terminales (deleted, failed) y deleting
     hidden = ','.join(f"'{s}'" for s in sorted(lifecycle.TERMINAL | {'deleting'}))
     with db() as c:
@@ -5872,6 +5938,15 @@ async def create_service(body: ServiceCreate, client: dict = Depends(current_cli
     Si el INSERT falla (duplicado), da 409. Si el submit a Nomad falla,
     marcamos el servicio como 'deleted' con status_reason.
     """
+    _check_token_scope(client, "service")  # Scoped token check
+    # Check max_replicas limit for scoped tokens
+    max_rep = client.get("token_max_replicas")
+    if max_rep is not None and body.replicas > max_rep:
+        raise HTTPException(403, {
+            "code": "replicas_limit",
+            "detail": f"token permite máximo {max_rep} réplicas, pediste {body.replicas}",
+            "next": {"action": "create_new_token", "max_replicas": max_rep}
+        })
     total_cpu = body.cpu * body.replicas
     total_ram = body.ram_mb * body.replicas
     _check_container_quota(client, total_cpu, total_ram)
@@ -5969,6 +6044,7 @@ async def create_service(body: ServiceCreate, client: dict = Depends(current_cli
 
 @app.get("/service")
 async def list_services(client: dict = Depends(current_client)):
+    _check_token_scope(client, "read")  # Allow read scope
     with db() as c:
         rows = c.execute("SELECT * FROM resources WHERE client_id=? AND kind='container' AND status!='deleted'", (client["id"],)).fetchall()
     out = []
@@ -6602,11 +6678,16 @@ def admin_usage(days: int = 30):
 # API). El texto del token solo se devuelve UNA vez (en la creación).
 class TokenCreate(BaseModel):
     label: str = ""
+    # Scoped tokens (optional - default is full access)
+    scopes: Optional[list[str]] = None  # ["vm", "service", "read"] - None means all
+    spend_limit: Optional[float] = None  # max credits this token can spend (None=unlimited)
+    max_replicas: Optional[int] = None  # max replicas per service (None=unlimited)
 
 class TokenLabelUpdate(BaseModel):
     label: str
 
 def _my_tokens(client: dict):
+    import json as _json
     cur = client.get("token_hash") or ""
     with db() as c:
         rows = c.execute(
@@ -6618,6 +6699,10 @@ def _my_tokens(client: dict):
         "created_at": r["created_at"],
         "last_used_at": r["last_used_at"],
         "is_current": r["token_hash"] == cur,
+        "scopes": _json.loads(r["scopes"]) if r.get("scopes") else None,
+        "spend_limit": r.get("spend_limit"),
+        "spent": r.get("spent") or 0,
+        "max_replicas": r.get("max_replicas"),
     } for r in rows]
 
 @app.get("/me/tokens")
@@ -6633,9 +6718,20 @@ def create_my_token(body: TokenCreate, client: dict = Depends(current_client)):
         n_tok = c.execute("SELECT COUNT(*) FROM user_tokens WHERE username=?", (client["id"],)).fetchone()[0]
         if n_tok >= MAX_USER_TOKENS:
             raise HTTPException(409, f"límite de {MAX_USER_TOKENS} tokens alcanzado — revocá uno en Configuración → Tokens API")
-        c.execute("INSERT INTO user_tokens (username, token_hash, label) VALUES (?,?,?)",
-                  (client["id"], _hash(token), label))
-    return {"id": _hash(token), "label": label, "token": token}
+        import json as _json
+        scopes_json = _json.dumps(body.scopes) if body.scopes else None
+        c.execute("""INSERT INTO user_tokens
+                     (username, token_hash, label, scopes, spend_limit, max_replicas)
+                     VALUES (?,?,?,?,?,?)""",
+                  (client["id"], _hash(token), label, scopes_json, body.spend_limit, body.max_replicas))
+    return {
+        "id": _hash(token),
+        "label": label,
+        "token": token,
+        "scopes": body.scopes,
+        "spend_limit": body.spend_limit,
+        "max_replicas": body.max_replicas
+    }
 
 @app.patch("/me/tokens/{token_id}")
 def rename_my_token(token_id: str, body: TokenLabelUpdate, client: dict = Depends(current_client)):

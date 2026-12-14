@@ -5288,11 +5288,11 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
         # 'failed' + drift). Fallar acá, síncrono, con un 422 accionable.
         ukey = (client.get("ssh_key") or "").strip()
         # Normalize and validate extra ssh_keys from request
-    extra_ssh = _normalize_ssh_keys(getattr(body, 'ssh_keys', None))
-    if extra_ssh and not _valid_ssh_keys(extra_ssh):
-        raise HTTPException(400, "ssh_keys inválidas")
+        extra_ssh = _normalize_ssh_keys(getattr(body, 'ssh_keys', None))
+        if extra_ssh and not _valid_ssh_keys(extra_ssh):
+            raise HTTPException(400, "ssh_keys inválidas")
 
-    if ukey and not _valid_ssh_keys(ukey):
+        if ukey and not _valid_ssh_keys(ukey):
             raise HTTPException(422, "tu clave SSH configurada es inválida y las VMs con "
                                      "GPU la rechazan: corrígela en Configuración → Mis "
                                      "claves SSH antes de crear")

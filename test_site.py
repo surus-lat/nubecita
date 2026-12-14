@@ -5,6 +5,7 @@ import os, sys, tempfile, unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 os.environ.setdefault("CLOUDAPI_DB", os.path.join(tempfile.mkdtemp(prefix="site_test_"), "t.db"))
+os.environ.setdefault("FEDERATION_DB", os.path.join(tempfile.mkdtemp(prefix="site_fed_"), "f.db"))
 
 import app  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402

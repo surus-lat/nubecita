@@ -1,8 +1,2 @@
-# Federation: /consola muestra el form de email que redirige a la instancia correcta
-/consola /consola.html 200
-/consola/ /consola.html 200
-
-# /federate también está en el backend de cada instancia, pero si alguien
-# llega a nubecita.lat/federate, lo mandamos a la instancia UNRN por ahora
-# (en el futuro podría ser una página estática propia)
+# /federate va a la instancia principal por ahora
 /federate https://unrn.nubecita.lat/federate 302

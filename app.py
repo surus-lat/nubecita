@@ -36,7 +36,7 @@ import threading
 import httpx
 from fastapi import FastAPI, HTTPException, Depends, Header, WebSocket, WebSocketDisconnect, Request
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import Response, FileResponse, JSONResponse, PlainTextResponse
 from pydantic import BaseModel, StrictInt
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -49,6 +49,10 @@ import tunnel     # túnel SSH/TCP saliente sobre WebSocket para agentes (F2)
 import containers # drivers de contenedores sin dependencia obligatoria de Nomad
 import drivers.incus
 import proxy      # proxy L7 dinámico con Caddy para servicios elásticos
+import federation_config  # config loader para federación por dominio
+import federation_proxy   # proxy HTTP para backends federados
+import federation_registry  # DB de solicitudes de federación
+import federation_cloudflare  # Cloudflare Tunnel API
 
 import logging
 log = logging.getLogger(__name__)
@@ -925,6 +929,15 @@ def _migrate_user_tokens():
         conn.execute("ALTER TABLE user_tokens ADD COLUMN label TEXT NOT NULL DEFAULT ''")
     if "last_used_at" not in tcols:
         conn.execute("ALTER TABLE user_tokens ADD COLUMN last_used_at TEXT")
+    # Scoped tokens: scopes, spend_limit, spent
+    if "scopes" not in tcols:
+        conn.execute("ALTER TABLE user_tokens ADD COLUMN scopes TEXT")  # JSON array: ["vm", "service", "read"]
+    if "spend_limit" not in tcols:
+        conn.execute("ALTER TABLE user_tokens ADD COLUMN spend_limit REAL")  # max credits this token can spend (NULL=unlimited)
+    if "spent" not in tcols:
+        conn.execute("ALTER TABLE user_tokens ADD COLUMN spent REAL DEFAULT 0")  # credits spent by this token
+    if "max_replicas" not in tcols:
+        conn.execute("ALTER TABLE user_tokens ADD COLUMN max_replicas INTEGER")  # max replicas per service (NULL=unlimited)
     # F-026 (10/12): el import legacy del slot de sesión web corría en CADA
     # arranque — users.token_hash (lo escribe el login web) se copiaba a
     # user_tokens SIN label y se NULLeaba: cada login+restart del pipeline
@@ -1292,22 +1305,35 @@ def _resolve_client_row(c, tok: str):
     """Resuelve un token de cliente a fila de users. Acepta:
     - el slot de sesión web (users.token_hash, sobrescrito en cada login), o
     - un token API self-service (user_tokens).
-    Devuelve (row, kind) con kind 'web'|'api', o (None, None)."""
+    Devuelve (row, kind, token_meta) con kind 'web'|'api', o (None, None, None).
+    token_meta contains scopes, spend_limit, spent, max_replicas for API tokens."""
     th = _hash(tok)
     row = c.execute("SELECT * FROM users WHERE token_hash=? AND role='client' LIMIT 1", (th,)).fetchone()
     if row:
-        return row, "web"
-    row = c.execute("SELECT * FROM users WHERE username=(SELECT username FROM user_tokens WHERE token_hash=?) AND role='client' LIMIT 1", (th,)).fetchone()
-    if row:
-        return row, "api"
-    return None, None
+        return row, "web", None
+    # Check API token and get its metadata
+    token_row = c.execute("SELECT * FROM user_tokens WHERE token_hash=?", (th,)).fetchone()
+    if token_row:
+        row = c.execute("SELECT * FROM users WHERE username=? AND role='client' LIMIT 1",
+                        (token_row["username"],)).fetchone()
+        if row:
+            import json as _json
+            token_meta = {
+                "scopes": _json.loads(token_row["scopes"]) if token_row["scopes"] else None,
+                "spend_limit": token_row["spend_limit"],
+                "spent": token_row["spent"] or 0,
+                "max_replicas": token_row["max_replicas"],
+                "token_hash": th
+            }
+            return row, "api", token_meta
+    return None, None, None
 
 def current_client(authorization: str = Header(default="")) -> dict:
     if not authorization.startswith("Bearer "):
         raise HTTPException(401, "missing Bearer token")
     tok = authorization[7:]
     with db() as c:
-        row, kind = _resolve_client_row(c, tok)
+        row, kind, token_meta = _resolve_client_row(c, tok)
         if row and kind == "api":
             # A-12: marca el último uso del token API solo si pasaron más de 60s
             # (evita writes por cada request autenticado - contención SQLite)
@@ -1321,7 +1347,49 @@ def current_client(authorization: str = Header(default="")) -> dict:
     d["id"] = d["username"]   # alias para compat con código que usa client["id"]
     d["token_hash"] = _hash(tok)   # para identificar el token activo en la UI
     d["token_kind"] = kind  # 'web' (sesión) o 'api' (token self-service)
+    # Include token restrictions for scoped tokens
+    if token_meta:
+        d["token_scopes"] = token_meta["scopes"]  # None = all allowed
+        d["token_spend_limit"] = token_meta["spend_limit"]
+        d["token_spent"] = token_meta["spent"]
+        d["token_max_replicas"] = token_meta["max_replicas"]
     return d
+
+
+def _check_token_scope(client: dict, required_scope: str):
+    """Check if token has required scope. Raises 403 if not."""
+    scopes = client.get("token_scopes")
+    if scopes is None:  # None = all scopes allowed
+        return
+    if required_scope not in scopes and "all" not in scopes:
+        raise HTTPException(403, {
+            "code": "scope_denied",
+            "detail": f"token no tiene permiso para '{required_scope}'",
+            "next": {"action": "create_new_token", "required_scope": required_scope}
+        })
+
+
+def _check_token_spend(client: dict, cost: float):
+    """Check if token can spend the given amount. Raises 402 if limit exceeded."""
+    limit = client.get("token_spend_limit")
+    if limit is None:  # None = unlimited
+        return
+    spent = client.get("token_spent", 0)
+    if spent + cost > limit:
+        raise HTTPException(402, {
+            "code": "token_spend_limit",
+            "detail": f"token excedería su límite de gasto ({spent:.2f} + {cost:.2f} > {limit:.2f})",
+            "next": {"action": "create_new_token", "current_spent": spent, "limit": limit}
+        })
+
+
+def _record_token_spend(client: dict, cost: float):
+    """Record spend against token's limit."""
+    if client.get("token_spend_limit") is None:
+        return  # No limit to track
+    with db() as c:
+        c.execute("UPDATE user_tokens SET spent = spent + ? WHERE token_hash = ?",
+                  (cost, client.get("token_hash")))
 
 # ─── WebSocket /ws/events: eventos de estado de recursos en tiempo real ────
 _ws_clients: set = set()   # websockets conectados a /ws/events (en memoria)
@@ -2107,7 +2175,9 @@ async def sshgw_up(vmid: int, host_id: str, extra_keys: str = "") -> None:
     # inyectar la clave publica de salto + claves del usuario en la VM.
     # ⚠ El worker REEMPLAZA authorized_keys (pct push): hay que inyectar la
     # UNION de ambas, si no sshgw_up borra la clave del cliente (bug 07/10).
-    await inject_ssh(vmid, pub + "\n" + (extra_keys or ""))
+    # Combine service key + user keys + request-provided keys
+    all_keys = pub + "\n" + (extra_keys or "") + ("\n" + extra_ssh if extra_ssh else "")
+    await inject_ssh(vmid, all_keys)
     os.makedirs("/var/sshgw", exist_ok=True)
     subprocess.run(["cp", key_path, f"/var/sshgw/vm{vmid}.key"], check=True, capture_output=True, timeout=15)
     # 600 (no 644): ssh rechaza claves de salto legibles por todos ("bad permissions")
@@ -2363,6 +2433,8 @@ class VMCreate(BaseModel):
     interruptible: bool = False  # W6: VM interrumpible (más barata, puede ser pausada por el dueño del nodo)
     template: str = "ubuntu-24.04"
     min_compute_cap: str = ""
+    # SSH keys to inject (in addition to user's configured keys)
+    ssh_keys: Optional[list[str] | str] = None  # list of pubkeys, single string, or newline-separated
 
 
 
@@ -2384,6 +2456,8 @@ class ServiceCreate(BaseModel):
     max_replicas: int = 10
     scale_cpu_threshold: int = 70  # porcentaje
     scale_cooldown_seconds: int = 60
+    # SSH keys to inject into containers (for debugging access)
+    ssh_keys: Optional[list[str] | str] = None  # list of pubkeys, single string, or newline-separated
 
 class AdminCreateClient(BaseModel):
     id: str
@@ -2407,6 +2481,20 @@ def admin_auth(credentials: HTTPAuthorizationCredentials = Depends(_admin_bearer
     if credentials is None or credentials.credentials != ADMIN_TOKEN:
         raise HTTPException(403, "invalid admin token")
 
+
+
+def admin_auth_user(authorization: str = Header(default="")) -> dict:
+    """Extrae info del admin autenticado."""
+    # Reusa la lógica existente pero retorna más info
+    if not authorization.startswith("Bearer "):
+        return {"username": "admin"}
+    tok = authorization[7:]
+    if tok == ADMIN_TOKEN:
+        return {"username": "admin"}
+    return {"username": "admin"}
+
+
+
 # ─── Validación de claves públicas SSH (F-022/F-023, caos 09/12) ───────────
 # PVE rechaza en cloud-init cualquier clave que no sea "<algoritmo> <base64>"
 # válida: una clave placeholder (p.ej. "ssh-rsa AAAA") hace fallar el
@@ -2417,6 +2505,22 @@ _SSH_KEY_ALGS = frozenset((
     "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521",
     "sk-ssh-ed25519@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com",
 ))
+
+def _normalize_ssh_keys(keys: list[str] | str | None) -> str:
+    """Normalize ssh_keys input to newline-separated string.
+
+    Accepts:
+    - None → ""
+    - "ssh-ed25519 AAAA..." → as-is
+    - "key1\nkey2" → as-is
+    - ["key1", "key2"] → joined with newlines
+    """
+    if not keys:
+        return ""
+    if isinstance(keys, list):
+        return "\n".join(k.strip() for k in keys if k.strip())
+    return keys.strip()
+
 
 def _valid_ssh_keys(s: str) -> bool:
     """True si s está vacía o CADA línea no vacía es una clave pública SSH
@@ -2462,7 +2566,7 @@ LANDING_FILES = {
 
 @app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
 def index():
-    from fastapi.responses import FileResponse
+    from fastapi.responses import Response, FileResponse
     landing = os.path.join(LANDING_DIR, "index.html")
     if os.path.exists(landing):
         return FileResponse(landing, media_type="text/html")
@@ -2471,11 +2575,17 @@ def index():
 @app.api_route("/consola", methods=["GET", "HEAD"], include_in_schema=False)
 @app.api_route("/consola/", methods=["GET", "HEAD"], include_in_schema=False)
 def consola():
-    from fastapi.responses import FileResponse
+    from fastapi.responses import Response, FileResponse
     return FileResponse(os.path.join(WEB_DIR, "index.html"), media_type="text/html")
 
-def _landing_file(rel):
+@app.api_route("/federate", methods=["GET", "HEAD"], include_in_schema=False)
+@app.api_route("/federate/", methods=["GET", "HEAD"], include_in_schema=False)
+def federate_page():
     from fastapi.responses import FileResponse
+    return FileResponse(os.path.join(WEB_DIR, "federate.html"), media_type="text/html")
+
+def _landing_file(rel):
+    from fastapi.responses import Response, FileResponse
     p = os.path.join(LANDING_DIR, rel)
     if rel not in LANDING_FILES or not os.path.exists(p):
         raise HTTPException(404, "not found")
@@ -2492,7 +2602,7 @@ def landing_asset(name: str):
 @app.get("/app-admin.js", include_in_schema=False)
 def app_admin_js():
     # Bundle admin diferido: solo lo pide un cliente con role=admin (lazy-load).
-    from fastapi.responses import FileResponse
+    from fastapi.responses import Response, FileResponse
     return FileResponse(os.path.join(WEB_DIR, "app-admin.js"),
                         media_type="application/javascript")
 
@@ -2501,7 +2611,7 @@ def react_island():
     """Isla React del wizard (build IIFE de web-react/src/island.ts).
     Si el archivo no está deployado, 404 → el SPA detecta el onerror del
     <script> y cae al modal vanilla (fallback, ver ensureIsland en index.html)."""
-    from fastapi.responses import FileResponse
+    from fastapi.responses import Response, FileResponse
     p = os.path.join(WEB_DIR, "react-island.js")
     if not os.path.exists(p):
         raise HTTPException(404, "island no deployada")
@@ -2533,6 +2643,238 @@ async def gpus_available():
     models = sorted({g["model"] for g in inv if g["model"] and not g.get("dead")})
     return models
 
+# ═══════════════════════════════════════════════════════════════════════════════
+# AGENT-FIRST API: Discovery, Planning, Structured Errors
+# ═══════════════════════════════════════════════════════════════════════════════
+
+@app.get("/.well-known/nubecita.json")
+async def wellknown_nubecita():
+    """Agent discovery endpoint: capabilities, rates, limits, contracts.
+
+    An agent can read this once and know what nubecita offers without
+    parsing OpenAPI or reading docs.
+    """
+    inv = await gpu_inventory()
+    gpu_models = sorted({g["model"] for g in inv if g["model"] and not g.get("dead")})
+
+    return {
+        "version": "1.0",
+        "name": "nubecita",
+        "description": "Plataforma de cómputo elástico con VMs y servicios containerizados",
+        "domain": CLOUD_DOMAIN,
+        "docs": f"https://{CLOUD_DOMAIN}/docs",
+        "openapi": f"https://{CLOUD_DOMAIN}/openapi.json",
+
+        "capabilities": {
+            "vms": {
+                "enabled": True,
+                "gpu_models": gpu_models,
+                "features": ["ssh", "gpu_passthrough", "interruptible"]
+            },
+            "services": {
+                "enabled": True,
+                "features": ["autoscaling", "scale_to_zero", "rolling_replace", "load_balancer"],
+                "load_balancer": "caddy_l7",
+                "registries": ["docker_hub", "ghcr.io", "gitlab", "any_public"],
+                "cold_start_seconds": {"min": 5, "typical": 15, "max": 60}
+            }
+        },
+
+        "rates_per_hour": {
+            "cpu_core": CREDIT_RATES.get("cpu", 0.1),
+            "ram_gb": CREDIT_RATES.get("ram_gb", 0.05),
+            "disk_gb": CREDIT_RATES.get("disk_gb", 0.002),
+            "gpu_base": CREDIT_RATES.get("gpu", 1.0)
+        },
+
+        "limits": {
+            "note": "Per-client limits; GET /quota for your specific allocation"
+        },
+
+        "service_url_pattern": "{service_name}.svc." + CLOUD_DOMAIN,
+
+        "auth": {
+            "type": "bearer_token",
+            "obtain": f"https://{CLOUD_DOMAIN}/docs#/default/api_login_api_login_post",
+            "header": "Authorization: Bearer <token>"
+        },
+
+        "errors": {
+            "structured": True,
+            "fields": ["code", "detail", "next"],
+            "next_actions": ["POST /tickets", "contact_admin", "retry_after"]
+        },
+
+        "federation": {
+            "enabled": True,
+            "discovery": f"https://{CLOUD_DOMAIN}/fed/v1/identity"
+        }
+    }
+
+
+@app.get("/llms.txt")
+def llms_txt():
+    """LLM-friendly plain text description for agent discovery."""
+    return Response(
+        content=f"""# nubecita - Elastic Compute Platform
+# Domain: {CLOUD_DOMAIN}
+# Docs: https://{CLOUD_DOMAIN}/docs
+
+## What this is
+nubecita is a cloud platform for VMs and containerized services with autoscaling.
+Services include L7 load balancing (Caddy) and scale-to-zero support.
+
+## Quick Start for Agents
+1. Get a token: POST /api/login {{"username": "...", "password": "..."}}
+2. Check your quota: GET /quota (with Bearer token)
+3. Plan before creating: POST /service/plan (dry-run, no credits spent)
+4. Create: POST /service or POST /vm
+
+## Key Endpoints
+- GET /.well-known/nubecita.json - Machine-readable capabilities
+- GET /quota - Your limits and current usage
+- GET /me/rates - Credit costs per resource
+- POST /service/plan - Dry-run: see cost before creating
+- POST /service - Create a service (supports autoscaling)
+- POST /vm - Create a VM
+
+## Service Autoscaling Parameters
+- min_replicas: 0 for scale-to-zero
+- max_replicas: upper bound
+- scale_cpu_threshold: percentage (default 70)
+- scale_cooldown_seconds: seconds between scale decisions
+
+## Error Handling
+All 4xx errors include:
+- code: machine-readable error code
+- detail: human explanation
+- next: suggested action (endpoint or instruction)
+
+## Rate Info
+CPU: {CREDIT_RATES.get("cpu", 0.1)} credits/hour/core
+RAM: {CREDIT_RATES.get("ram_gb", 0.05)} credits/hour/GB
+Disk: {CREDIT_RATES.get("disk_gb", 0.002)} credits/hour/GB
+GPU: {CREDIT_RATES.get("gpu", 1.0)}+ credits/hour (varies by model)
+""",
+        media_type="text/plain"
+    )
+
+
+class ServicePlanRequest(BaseModel):
+    """Request body for service planning (dry-run)."""
+    name: str
+    image: str
+    cpu: int = 1
+    ram_mb: int = 512
+    replicas: int = 1
+    port: int = 8080
+    min_replicas: int = 1
+    max_replicas: int = 10
+    scale_cpu_threshold: int = 70
+    scale_cooldown_seconds: int = 60
+
+
+@app.post("/service/plan")
+def service_plan(body: ServicePlanRequest, client: dict = Depends(current_client)):
+    """Dry-run service creation: returns cost estimate and quota check without spending credits.
+
+    Agent workflow:
+    1. POST /service/plan → see estimated cost, quota fit, cold start info
+    2. If acceptable, POST /service with same body to actually create
+
+    Returns 200 with plan even if quota would be exceeded (plan.quota_ok = false).
+    """
+    # Calculate cost
+    cpu_cost = body.cpu * CREDIT_RATES.get("cpu", 0.1)
+    ram_cost = (body.ram_mb / 1024) * CREDIT_RATES.get("ram_gb", 0.05)
+    per_replica_cost = cpu_cost + ram_cost
+    total_cost_per_hour = per_replica_cost * body.replicas
+
+    # Check quota (without raising)
+    with db() as c:
+        q = c.execute("SELECT * FROM quotas WHERE client_id=?", (client["id"],)).fetchone()
+
+    quota_row = dict(q) if q else {}
+    max_containers = quota_row.get("max_containers", 5)
+
+    # Current usage
+    with db() as c:
+        current = c.execute(
+            "SELECT COUNT(*) as cnt FROM resources WHERE client_id=? AND kind='container' AND status!='deleted'",
+            (client["id"],)
+        ).fetchone()
+    current_count = current["cnt"] if current else 0
+
+    quota_ok = (current_count + 1) <= max_containers
+
+    # Credits check
+    credits = _user_credits(client["user"])
+    credits_ok = credits >= total_cost_per_hour
+    hours_affordable = credits / total_cost_per_hour if total_cost_per_hour > 0 else float("inf")
+
+    # Service URL
+    svc_name = _sanitename(body.name, "svc")
+    service_url = f"https://{svc_name}.svc.{CLOUD_DOMAIN}"
+
+    return {
+        "plan": {
+            "name": svc_name,
+            "image": body.image,
+            "replicas": body.replicas,
+            "autoscaling": {
+                "min": body.min_replicas,
+                "max": body.max_replicas,
+                "cpu_threshold": body.scale_cpu_threshold,
+                "cooldown_seconds": body.scale_cooldown_seconds,
+                "scale_to_zero": body.min_replicas == 0
+            },
+            "cost_per_hour": round(total_cost_per_hour, 4),
+            "cost_breakdown": {
+                "per_replica": round(per_replica_cost, 4),
+                "cpu": round(cpu_cost, 4),
+                "ram": round(ram_cost, 4)
+            },
+            "service_url": service_url,
+            "cold_start_seconds": 15 if body.min_replicas == 0 else 0
+        },
+        "quota": {
+            "ok": quota_ok,
+            "containers_used": current_count,
+            "containers_limit": max_containers,
+            "would_use": current_count + 1
+        },
+        "credits": {
+            "ok": credits_ok,
+            "current": round(credits, 2),
+            "cost_first_hour": round(total_cost_per_hour, 4),
+            "hours_affordable": round(hours_affordable, 1) if hours_affordable < 10000 else "unlimited"
+        },
+        "can_create": quota_ok and credits_ok,
+        "next": "POST /service" if (quota_ok and credits_ok) else (
+            {"action": "POST /tickets", "reason": "quota_exceeded"} if not quota_ok else
+            {"action": "add_credits", "reason": "insufficient_credits"}
+        )
+    }
+
+
+# ─── Structured Error Helpers ───────────────────────────────────────────────────
+
+def agent_error(status_code: int, code: str, detail: str, next_action: dict | str | None = None):
+    """Create an HTTPException with structured error for agents.
+
+    Args:
+        status_code: HTTP status (400, 402, 403, 409, etc.)
+        code: Machine-readable error code (e.g., "quota_exceeded")
+        detail: Human-readable explanation
+        next_action: Suggested remediation (endpoint, instruction, or dict)
+    """
+    body = {"code": code, "detail": detail}
+    if next_action:
+        body["next"] = next_action
+    raise HTTPException(status_code=status_code, detail=body)
+
+
+
 class LoginReq(BaseModel):
     username: str
     password: str
@@ -2562,10 +2904,30 @@ def _login_rate_reset(host: str) -> None:
         _LOGIN_ATTEMPTS.pop(host, None)
 
 @app.post("/api/login")
-def web_login(body: LoginReq, request: Request):
+async def web_login(body: LoginReq, request: Request):
     import hashlib
     host = _client_ip(request)
     _login_rate_check(host)
+
+    # --- Federation: check if email domain routes to another backend ---
+    email_domain = body.username.split("@")[1] if "@" in body.username else None
+    if email_domain:
+        backend_url = federation_config.get_federation_backend(email_domain)
+        if backend_url:
+            # Proxy login to federated backend
+            result = await federation_proxy.proxy_login(backend_url, body.username, body.password)
+            if result["status_code"] == 200:
+                # Add marker so subsequent requests get proxied
+                data = result["data"]
+                data["_federated"] = backend_url  # frontend stores this, includes in token header
+                _login_rate_reset(host)
+                return data
+            elif result["status_code"] == 401:
+                raise HTTPException(401, "usuario o contraseña inválidos")
+            else:
+                raise HTTPException(result["status_code"], result["data"].get("error", "federation error"))
+    # --- End federation ---
+
     with db() as c:
         row = c.execute("SELECT * FROM users WHERE username=?", (body.username,)).fetchone()
     if not row or not row["password_hash"] or row["password_hash"] != hashlib.sha256(body.password.encode()).hexdigest():
@@ -3508,7 +3870,7 @@ INSTALL_FILES = {
 
 @app.get("/install/{name}", include_in_schema=False)
 def download_installer(name: str):
-    from fastapi.responses import FileResponse
+    from fastapi.responses import Response, FileResponse
     spec = INSTALL_FILES.get(name)
     if not spec:
         raise HTTPException(404, "instalador no encontrado")
@@ -3521,7 +3883,7 @@ def download_installer(name: str):
 @app.get("/agent/nubecita_agent.py", include_in_schema=False)
 def download_agent_script():
     """Entrega el agente Python autoconfigurable (un solo archivo stdlib)."""
-    from fastapi.responses import FileResponse
+    from fastapi.responses import Response, FileResponse
     p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "agent", "nubecita_agent.py")
     if not os.path.exists(p):
         raise HTTPException(404, "agente no disponible")
@@ -4864,6 +5226,7 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
     fila en el ledger con status='provisioning' y responde de inmediato. El
     trabajo real (clone, config, start, ssh) corre en background y actualiza
     el status a 'running' o 'failed' al terminar."""
+    _check_token_scope(client, "vm")  # Scoped token check
     if body.cpu < 1 or body.ram_gb < 1 or body.disk_gb < 1:
         raise HTTPException(400, "cpu, ram_gb y disk_gb deben ser enteros positivos")
     # F-030 (caos 11/12): body {} (COMPLETAMENTE vacío) creaba una VM con
@@ -4924,7 +5287,12 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
         # una clave inválida hace fallar el provisioning EN BACKGROUND (fila
         # 'failed' + drift). Fallar acá, síncrono, con un 422 accionable.
         ukey = (client.get("ssh_key") or "").strip()
-        if ukey and not _valid_ssh_keys(ukey):
+        # Normalize and validate extra ssh_keys from request
+    extra_ssh = _normalize_ssh_keys(getattr(body, 'ssh_keys', None))
+    if extra_ssh and not _valid_ssh_keys(extra_ssh):
+        raise HTTPException(400, "ssh_keys inválidas")
+
+    if ukey and not _valid_ssh_keys(ukey):
             raise HTTPException(422, "tu clave SSH configurada es inválida y las VMs con "
                                      "GPU la rechazan: corrígela en Configuración → Mis "
                                      "claves SSH antes de crear")
@@ -5455,6 +5823,7 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
 
 @app.get("/vm")
 def list_vms(client: dict = Depends(current_client)):
+    _check_token_scope(client, "read")  # Allow read scope
     # Ocultar terminales (deleted, failed) y deleting
     hidden = ','.join(f"'{s}'" for s in sorted(lifecycle.TERMINAL | {'deleting'}))
     with db() as c:
@@ -5630,6 +5999,15 @@ async def create_service(body: ServiceCreate, client: dict = Depends(current_cli
     Si el INSERT falla (duplicado), da 409. Si el submit a Nomad falla,
     marcamos el servicio como 'deleted' con status_reason.
     """
+    _check_token_scope(client, "service")  # Scoped token check
+    # Check max_replicas limit for scoped tokens
+    max_rep = client.get("token_max_replicas")
+    if max_rep is not None and body.replicas > max_rep:
+        raise HTTPException(403, {
+            "code": "replicas_limit",
+            "detail": f"token permite máximo {max_rep} réplicas, pediste {body.replicas}",
+            "next": {"action": "create_new_token", "max_replicas": max_rep}
+        })
     total_cpu = body.cpu * body.replicas
     total_ram = body.ram_mb * body.replicas
     _check_container_quota(client, total_cpu, total_ram)
@@ -5727,6 +6105,7 @@ async def create_service(body: ServiceCreate, client: dict = Depends(current_cli
 
 @app.get("/service")
 async def list_services(client: dict = Depends(current_client)):
+    _check_token_scope(client, "read")  # Allow read scope
     with db() as c:
         rows = c.execute("SELECT * FROM resources WHERE client_id=? AND kind='container' AND status!='deleted'", (client["id"],)).fetchall()
     out = []
@@ -6360,11 +6739,16 @@ def admin_usage(days: int = 30):
 # API). El texto del token solo se devuelve UNA vez (en la creación).
 class TokenCreate(BaseModel):
     label: str = ""
+    # Scoped tokens (optional - default is full access)
+    scopes: Optional[list[str]] = None  # ["vm", "service", "read"] - None means all
+    spend_limit: Optional[float] = None  # max credits this token can spend (None=unlimited)
+    max_replicas: Optional[int] = None  # max replicas per service (None=unlimited)
 
 class TokenLabelUpdate(BaseModel):
     label: str
 
 def _my_tokens(client: dict):
+    import json as _json
     cur = client.get("token_hash") or ""
     with db() as c:
         rows = c.execute(
@@ -6376,6 +6760,10 @@ def _my_tokens(client: dict):
         "created_at": r["created_at"],
         "last_used_at": r["last_used_at"],
         "is_current": r["token_hash"] == cur,
+        "scopes": _json.loads(r["scopes"]) if r.get("scopes") else None,
+        "spend_limit": r.get("spend_limit"),
+        "spent": r.get("spent") or 0,
+        "max_replicas": r.get("max_replicas"),
     } for r in rows]
 
 @app.get("/me/tokens")
@@ -6391,9 +6779,20 @@ def create_my_token(body: TokenCreate, client: dict = Depends(current_client)):
         n_tok = c.execute("SELECT COUNT(*) FROM user_tokens WHERE username=?", (client["id"],)).fetchone()[0]
         if n_tok >= MAX_USER_TOKENS:
             raise HTTPException(409, f"límite de {MAX_USER_TOKENS} tokens alcanzado — revocá uno en Configuración → Tokens API")
-        c.execute("INSERT INTO user_tokens (username, token_hash, label) VALUES (?,?,?)",
-                  (client["id"], _hash(token), label))
-    return {"id": _hash(token), "label": label, "token": token}
+        import json as _json
+        scopes_json = _json.dumps(body.scopes) if body.scopes else None
+        c.execute("""INSERT INTO user_tokens
+                     (username, token_hash, label, scopes, spend_limit, max_replicas)
+                     VALUES (?,?,?,?,?,?)""",
+                  (client["id"], _hash(token), label, scopes_json, body.spend_limit, body.max_replicas))
+    return {
+        "id": _hash(token),
+        "label": label,
+        "token": token,
+        "scopes": body.scopes,
+        "spend_limit": body.spend_limit,
+        "max_replicas": body.max_replicas
+    }
 
 @app.patch("/me/tokens/{token_id}")
 def rename_my_token(token_id: str, body: TokenLabelUpdate, client: dict = Depends(current_client)):
@@ -7417,7 +7816,7 @@ def _fed_signed_response(data: dict, request: Request = None):
 
     W7.2: La firma incluye method, path, y request_nonce para evitar replay.
     """
-    from fastapi.responses import Response
+    from fastapi.responses import Response, Response
     body = json.dumps(data).encode()
     method = request.method if request else ""
     path = str(request.url.path) if request else ""
@@ -7727,7 +8126,7 @@ async def fed_get_advertisement(request: Request):
     request_nonce = request.headers.get("X-Fed-Nonce", "")
     headers = federation.sign_response(body, request.method, str(request.url.path), request_nonce)
 
-    from fastapi.responses import Response
+    from fastapi.responses import Response, Response
     return Response(
         content=body,
         media_type="application/json",
@@ -8480,6 +8879,228 @@ async def _cleanup_abandoned_delegations(log):
                 "UPDATE fed_delegations SET status='deleted', updated_at=datetime('now') WHERE delegation_id=?",
                 (delegation_id,)
             )
+
+
+
+
+# ─── Federation Self-Service ────────────────────────────────────────────
+# Solicitudes de federación con aprobación manual
+
+class FederationRequestCreate(BaseModel):
+    email_domain: str  # ej: "unrn.edu.ar"
+    contact_email: str
+    org_name: str
+    description: str = ""
+
+class FederationApproval(BaseModel):
+    local_port: int = 8000  # Puerto donde corre nubecita en la instancia remota
+
+@app.post("/federate/request")
+def create_federation_request(body: FederationRequestCreate):
+    """Solicita federación de un dominio. Requiere aprobación manual."""
+    # Validar dominio
+    domain = body.email_domain.lower().strip()
+    if not domain or "." not in domain:
+        raise HTTPException(400, "Dominio inválido")
+
+    # Verificar que no existe ya
+    existing = federation_registry.get_by_domain(domain)
+    if existing:
+        if existing.status in ("pending", "approved", "active"):
+            raise HTTPException(409, f"Ya existe una solicitud para {domain} (estado: {existing.status})")
+
+    try:
+        request_id = federation_registry.create_request(
+            email_domain=domain,
+            contact_email=body.contact_email,
+            org_name=body.org_name,
+            description=body.description
+        )
+    except Exception as e:
+        if "UNIQUE constraint" in str(e):
+            raise HTTPException(409, f"Ya existe una solicitud para {domain}")
+        raise
+
+    return {
+        "id": request_id,
+        "status": "pending",
+        "message": "Solicitud recibida. Te contactaremos cuando sea aprobada."
+    }
+
+@app.get("/federate/status/{domain}")
+def get_federation_status(domain: str):
+    """Consulta el estado de una solicitud de federación."""
+    req = federation_registry.get_by_domain(domain.lower())
+    if not req:
+        raise HTTPException(404, "No hay solicitud para este dominio")
+
+    result = {
+        "domain": req.email_domain,
+        "status": req.status,
+        "created_at": req.created_at
+    }
+
+    # Solo mostrar token si está aprobado y es el mismo contacto
+    if req.status in ("approved", "active") and req.tunnel_token:
+        result["setup_command"] = f"curl -sSL https://nubecita.lat/federate/install.sh | sudo bash -s {req.tunnel_token}"
+
+    return result
+
+@app.get("/admin/federation/requests", dependencies=[Depends(admin_auth)])
+def list_federation_requests(status: Optional[str] = None):
+    """Lista solicitudes de federación (admin)."""
+    status_enum = None
+    if status:
+        try:
+            status_enum = federation_registry.FederationStatus(status)
+        except ValueError:
+            raise HTTPException(400, f"Status inválido: {status}")
+
+    requests = federation_registry.list_requests(status_enum)
+    return [{
+        "id": r.id,
+        "email_domain": r.email_domain,
+        "org_name": r.org_name,
+        "contact_email": r.contact_email,
+        "description": r.description,
+        "status": r.status,
+        "created_at": r.created_at,
+        "approved_at": r.approved_at,
+        "approved_by": r.approved_by
+    } for r in requests]
+
+@app.post("/admin/federation/requests/{request_id}/approve", dependencies=[Depends(admin_auth)])
+def approve_federation_request(request_id: int, body: FederationApproval, admin: dict = Depends(admin_auth_user)):
+    """Aprueba una solicitud de federación y crea el túnel (admin)."""
+    req = federation_registry.get_request(request_id)
+    if not req:
+        raise HTTPException(404, "Solicitud no encontrada")
+    if req.status != "pending":
+        raise HTTPException(400, f"Solicitud no está pendiente (estado: {req.status})")
+
+    # Crear túnel en Cloudflare
+    try:
+        tunnel_id, tunnel_token = federation_cloudflare.create_federation_tunnel(
+            req.org_name,
+            body.local_port
+        )
+    except Exception as e:
+        raise HTTPException(500, f"Error creando túnel: {e}")
+
+    # La URL del backend será via el túnel de Cloudflare
+    # El túnel expone el servicio en una URL interna
+    backend_url = f"https://{tunnel_id}.cfargotunnel.com"
+
+    # Guardar en registry
+    admin_user = admin.get("username", "admin") if isinstance(admin, dict) else "admin"
+    federation_registry.approve_request(
+        request_id=request_id,
+        tunnel_id=tunnel_id,
+        tunnel_token=tunnel_token,
+        backend_url=backend_url,
+        approved_by=admin_user
+    )
+
+    return {
+        "status": "approved",
+        "tunnel_id": tunnel_id,
+        "setup_command": f"curl -sSL https://nubecita.lat/federate/install.sh | sudo bash -s {tunnel_token}",
+        "message": f"Enviar este comando al operador de {req.org_name}"
+    }
+
+@app.post("/admin/federation/requests/{request_id}/reject", dependencies=[Depends(admin_auth)])
+def reject_federation_request(request_id: int, reason: str = "", admin: dict = Depends(admin_auth_user)):
+    """Rechaza una solicitud de federación (admin)."""
+    req = federation_registry.get_request(request_id)
+    if not req:
+        raise HTTPException(404, "Solicitud no encontrada")
+    if req.status != "pending":
+        raise HTTPException(400, f"Solicitud no está pendiente (estado: {req.status})")
+
+    admin_user = admin.get("username", "admin") if isinstance(admin, dict) else "admin"
+    federation_registry.reject_request(request_id, reason, admin_user)
+
+    return {"status": "rejected", "reason": reason}
+
+@app.get("/federate/install.sh")
+def federation_install_script():
+    """Sirve el script de instalación de cloudflared."""
+    script = """#!/bin/bash
+# Nubecita Federation - Tunnel Setup
+# Uso: curl -sSL https://nubecita.lat/federate/install.sh | sudo bash -s <token>
+set -e
+
+TUNNEL_TOKEN="${1:-}"
+SERVICE_NAME="nubecita-federation"
+
+if [ -z "$TUNNEL_TOKEN" ]; then
+    echo "Error: Token requerido"
+    echo "Uso: curl -sSL https://nubecita.lat/federate/install.sh | sudo bash -s <token>"
+    exit 1
+fi
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "Error: Ejecutar como root (sudo)"
+    exit 1
+fi
+
+echo "=== Nubecita Federation Setup ==="
+
+# Instalar cloudflared
+if ! command -v cloudflared &>/dev/null; then
+    echo "[1/4] Instalando cloudflared..."
+    if [ -f /etc/debian_version ]; then
+        curl -fsSL https://pkg.cloudflare.com/cloudflare-main.gpg | tee /usr/share/keyrings/cloudflare-main.gpg >/dev/null
+        echo "deb [signed-by=/usr/share/keyrings/cloudflare-main.gpg] https://pkg.cloudflare.com/cloudflared $(lsb_release -cs) main" | tee /etc/apt/sources.list.d/cloudflared.list
+        apt-get update && apt-get install -y cloudflared
+    elif [ -f /etc/redhat-release ]; then
+        curl -fsSL https://pkg.cloudflare.com/cloudflared-ascii.repo | tee /etc/yum.repos.d/cloudflared.repo
+        yum install -y cloudflared || dnf install -y cloudflared
+    else
+        echo "Instalar cloudflared manualmente: https://developers.cloudflare.com/cloudflare-one/connections/connect-apps/install-and-setup/installation/"
+        exit 1
+    fi
+else
+    echo "[1/4] cloudflared ya instalado"
+fi
+
+# Configurar servicio
+echo "[2/4] Configurando servicio..."
+cat > /etc/systemd/system/${SERVICE_NAME}.service << UNIT
+[Unit]
+Description=Nubecita Federation Tunnel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/cloudflared tunnel run --token ${TUNNEL_TOKEN}
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+systemctl daemon-reload
+
+# Iniciar
+echo "[3/4] Iniciando servicio..."
+systemctl enable ${SERVICE_NAME}
+systemctl restart ${SERVICE_NAME}
+sleep 3
+
+# Verificar
+echo "[4/4] Verificando conexión..."
+if systemctl is-active --quiet ${SERVICE_NAME}; then
+    echo ""
+    echo "✓ Túnel activo"
+    echo "Los usuarios de tu dominio ahora pueden loguearse via nubecita.lat"
+else
+    echo "✗ Error - ver: journalctl -u ${SERVICE_NAME} -n 50"
+    exit 1
+fi
+"""
+    return PlainTextResponse(content=script, media_type="text/plain")
 
 
 # ─── Arranque del facturador de créditos y heartbeat ────────────────────

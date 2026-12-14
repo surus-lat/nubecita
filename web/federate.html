@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Federar instancia - nubecita</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { 
+      font-family: system-ui, -apple-system, sans-serif;
+      background: #f6efe4; 
+      color: #1a1a1a;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+    .card {
+      background: #fbf6ec;
+      border-radius: 12px;
+      padding: 32px;
+      max-width: 480px;
+      width: 100%;
+      box-shadow: 0 2px 8px rgba(0,0,0,0.08);
+    }
+    h1 { font-size: 24px; margin-bottom: 8px; }
+    .subtitle { color: #666; margin-bottom: 24px; }
+    label { display: block; font-weight: 500; margin-bottom: 6px; margin-top: 16px; }
+    input, textarea {
+      width: 100%;
+      padding: 10px 12px;
+      border: 1px solid #ddd;
+      border-radius: 6px;
+      font-size: 14px;
+    }
+    input:focus, textarea:focus { outline: none; border-color: #a62868; }
+    textarea { resize: vertical; min-height: 80px; }
+    button {
+      background: #a62868;
+      color: white;
+      border: none;
+      padding: 12px 24px;
+      border-radius: 6px;
+      font-size: 14px;
+      font-weight: 500;
+      cursor: pointer;
+      width: 100%;
+      margin-top: 24px;
+    }
+    button:hover { background: #8a1f56; }
+    button:disabled { background: #ccc; cursor: not-allowed; }
+    .msg { padding: 12px; border-radius: 6px; margin-top: 16px; }
+    .msg.ok { background: #d4edda; color: #155724; }
+    .msg.err { background: #f8d7da; color: #721c24; }
+    .hint { font-size: 12px; color: #666; margin-top: 4px; }
+    a { color: #a62868; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>☁️ Federar tu instancia</h1>
+    <p class="subtitle">Conectá tu deployment de nubecita para que tus usuarios accedan via nubecita.lat</p>
+    
+    <form id="federateForm">
+      <label>Dominio de email de tu organización</label>
+      <input type="text" id="domain" placeholder="ejemplo.edu.ar" required>
+      <p class="hint">Los usuarios con email @ejemplo.edu.ar se rutearán a tu instancia</p>
+      
+      <label>Nombre de la organización</label>
+      <input type="text" id="orgName" placeholder="Universidad de Ejemplo" required>
+      
+      <label>Email de contacto</label>
+      <input type="email" id="contactEmail" placeholder="admin@ejemplo.edu.ar" required>
+      
+      <label>Descripción (opcional)</label>
+      <textarea id="description" placeholder="Breve descripción de tu organización y uso previsto..."></textarea>
+      
+      <button type="submit" id="submitBtn">Enviar solicitud</button>
+    </form>
+    
+    <div id="result"></div>
+    
+    <p style="margin-top: 24px; font-size: 13px; color: #666;">
+      ¿Ya tenés una solicitud aprobada? <a href="#" onclick="checkStatus()">Consultar estado</a>
+    </p>
+  </div>
+
+  <script>
+    const form = document.getElementById("federateForm");
+    const result = document.getElementById("result");
+    const submitBtn = document.getElementById("submitBtn");
+    
+    form.onsubmit = async (e) => {
+      e.preventDefault();
+      submitBtn.disabled = true;
+      submitBtn.textContent = "Enviando...";
+      result.innerHTML = "";
+      
+      try {
+        const resp = await fetch("/federate/request", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({
+            email_domain: document.getElementById("domain").value.trim(),
+            org_name: document.getElementById("orgName").value.trim(),
+            contact_email: document.getElementById("contactEmail").value.trim(),
+            description: document.getElementById("description").value.trim()
+          })
+        });
+        
+        const data = await resp.json();
+        
+        if (resp.ok) {
+          result.innerHTML = `<div class="msg ok">
+            ✓ Solicitud enviada (ID: ${data.id})<br>
+            Te contactaremos a tu email cuando sea revisada.
+          </div>`;
+          form.reset();
+        } else {
+          result.innerHTML = `<div class="msg err">Error: ${data.detail || JSON.stringify(data)}</div>`;
+        }
+      } catch (err) {
+        result.innerHTML = `<div class="msg err">Error de conexión: ${err.message}</div>`;
+      }
+      
+      submitBtn.disabled = false;
+      submitBtn.textContent = "Enviar solicitud";
+    };
+    
+    async function checkStatus() {
+      const domain = prompt("Ingresá tu dominio de email:");
+      if (!domain) return;
+      
+      try {
+        const resp = await fetch(`/federate/status/${encodeURIComponent(domain)}`);
+        const data = await resp.json();
+        
+        if (resp.ok) {
+          let msg = `Estado: ${data.status}`;
+          if (data.setup_command) {
+            msg += `<br><br>Comando de instalación:<br><code style="font-size:11px;word-break:break-all">${data.setup_command}</code>`;
+          }
+          result.innerHTML = `<div class="msg ok">${msg}</div>`;
+        } else {
+          result.innerHTML = `<div class="msg err">${data.detail || "No encontrado"}</div>`;
+        }
+      } catch (err) {
+        result.innerHTML = `<div class="msg err">Error: ${err.message}</div>`;
+      }
+    }
+  </script>
+</body>
+</html>

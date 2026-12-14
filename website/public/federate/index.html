@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Federar instancia - nubecita</title>
+  <link rel="icon" href="/assets/favicon.svg">
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { 
+      font-family: system-ui, -apple-system, sans-serif;
+      background: #f6efe4; 
+      color: #1a1a1a;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+    .card {
+      background: #fbf6ec;
+      border-radius: 12px;
+      padding: 40px;
+      max-width: 440px;
+      width: 100%;
+      box-shadow: 0 2px 12px rgba(0,0,0,0.08);
+    }
+    .logo { font-size: 48px; text-align: center; margin-bottom: 8px; }
+    h1 { font-size: 24px; margin-bottom: 8px; font-weight: 600; text-align: center; }
+    .subtitle { color: #666; margin-bottom: 28px; font-size: 14px; text-align: center; }
+    label { display: block; font-weight: 500; margin-bottom: 6px; margin-top: 16px; }
+    input, textarea {
+      width: 100%;
+      padding: 12px 14px;
+      border: 1px solid #ddd;
+      border-radius: 8px;
+      font-size: 15px;
+      transition: border-color 0.2s;
+    }
+    input:focus, textarea:focus { outline: none; border-color: #a62868; }
+    textarea { resize: vertical; min-height: 80px; }
+    button {
+      background: #a62868;
+      color: white;
+      border: none;
+      padding: 14px 24px;
+      border-radius: 8px;
+      font-size: 16px;
+      font-weight: 500;
+      cursor: pointer;
+      width: 100%;
+      margin-top: 24px;
+      transition: background 0.2s;
+    }
+    button:hover { background: #8a1f56; }
+    button:disabled { background: #ccc; cursor: not-allowed; }
+    .msg { padding: 14px; border-radius: 8px; margin-top: 20px; font-size: 14px; }
+    .msg.ok { background: #d4edda; color: #155724; }
+    .msg.err { background: #f8d7da; color: #721c24; }
+    .hint { font-size: 12px; color: #888; margin-top: 4px; }
+    .back { display: block; text-align: center; margin-top: 24px; color: #a62868; font-size: 14px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="logo">☁️</div>
+    <h1>Federar tu instancia</h1>
+    <p class="subtitle">Conectá tu deployment de nubecita para que tus usuarios accedan via nubecita.lat</p>
+    
+    <form id="form" onsubmit="return handleSubmit(event)">
+      <label for="domain">Dominio de email de tu organización</label>
+      <input type="text" id="domain" placeholder="ejemplo.edu.ar" required>
+      <p class="hint">Los usuarios con email @ejemplo.edu.ar se rutearán a tu instancia</p>
+      
+      <label for="orgName">Nombre de la organización</label>
+      <input type="text" id="orgName" placeholder="Universidad de Ejemplo" required>
+      
+      <label for="contactEmail">Email de contacto</label>
+      <input type="email" id="contactEmail" placeholder="admin@ejemplo.edu.ar" required>
+      
+      <label for="description">Descripción (opcional)</label>
+      <textarea id="description" placeholder="Breve descripción de tu organización y uso previsto..."></textarea>
+      
+      <button type="submit" id="btn">Enviar solicitud</button>
+    </form>
+    
+    <div id="result"></div>
+    
+    <a href="/consola" class="back">← Volver al login</a>
+  </div>
+
+  <script>
+    // Backend donde se procesan las solicitudes de federación
+    const API_BASE = "https://unrn.nubecita.lat";
+    
+    async function handleSubmit(e) {
+      e.preventDefault();
+      const btn = document.getElementById("btn");
+      const result = document.getElementById("result");
+      
+      btn.disabled = true;
+      btn.textContent = "Enviando...";
+      result.innerHTML = "";
+      
+      try {
+        const resp = await fetch(API_BASE + "/federate/request", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({
+            email_domain: document.getElementById("domain").value.trim().toLowerCase(),
+            org_name: document.getElementById("orgName").value.trim(),
+            contact_email: document.getElementById("contactEmail").value.trim(),
+            description: document.getElementById("description").value.trim()
+          })
+        });
+        
+        const data = await resp.json();
+        
+        if (resp.ok) {
+          result.innerHTML = "<div class=\"msg ok\">✓ Solicitud enviada<br>Te contactaremos cuando sea revisada.</div>";
+          document.getElementById("form").reset();
+        } else {
+          result.innerHTML = "<div class=\"msg err\">Error: " + (data.detail || JSON.stringify(data)) + "</div>";
+        }
+      } catch (err) {
+        result.innerHTML = "<div class=\"msg err\">Error de conexión: " + err.message + "</div>";
+      }
+      
+      btn.disabled = false;
+      btn.textContent = "Enviar solicitud";
+      return false;
+    }
+  </script>
+</body>
+</html>

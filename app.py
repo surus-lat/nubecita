@@ -49,6 +49,8 @@ import tunnel     # túnel SSH/TCP saliente sobre WebSocket para agentes (F2)
 import containers # drivers de contenedores sin dependencia obligatoria de Nomad
 import drivers.incus
 import proxy      # proxy L7 dinámico con Caddy para servicios elásticos
+import federation_config  # config loader para federación por dominio
+import federation_proxy   # proxy HTTP para backends federados
 
 import logging
 log = logging.getLogger(__name__)
@@ -2880,10 +2882,30 @@ def _login_rate_reset(host: str) -> None:
         _LOGIN_ATTEMPTS.pop(host, None)
 
 @app.post("/api/login")
-def web_login(body: LoginReq, request: Request):
+async def web_login(body: LoginReq, request: Request):
     import hashlib
     host = _client_ip(request)
     _login_rate_check(host)
+
+    # --- Federation: check if email domain routes to another backend ---
+    email_domain = body.username.split("@")[1] if "@" in body.username else None
+    if email_domain:
+        backend_url = federation_config.get_federation_backend(email_domain)
+        if backend_url:
+            # Proxy login to federated backend
+            result = await federation_proxy.proxy_login(backend_url, body.username, body.password)
+            if result["status_code"] == 200:
+                # Add marker so subsequent requests get proxied
+                data = result["data"]
+                data["_federated"] = backend_url  # frontend stores this, includes in token header
+                _login_rate_reset(host)
+                return data
+            elif result["status_code"] == 401:
+                raise HTTPException(401, "usuario o contraseña inválidos")
+            else:
+                raise HTTPException(result["status_code"], result["data"].get("error", "federation error"))
+    # --- End federation ---
+
     with db() as c:
         row = c.execute("SELECT * FROM users WHERE username=?", (body.username,)).fetchone()
     if not row or not row["password_hash"] or row["password_hash"] != hashlib.sha256(body.password.encode()).hexdigest():

@@ -1,33 +1,51 @@
 // POST /api/leads -> append to Google Sheet
-// Requires GOOGLE_SERVICE_ACCOUNT_JSON and LEADS_SHEET_ID env vars in Pages
 
 export async function onRequestPost(context) {
+  // CORS headers
+  const corsHeaders = {
+    "Access-Control-Allow-Origin": "*",
+    "Content-Type": "application/json"
+  };
+
   try {
     const body = await context.request.json();
     const { email, institution, notes } = body;
 
     if (!email || !institution) {
       return new Response(JSON.stringify({ error: "email and institution required" }), {
-        status: 422,
-        headers: { "Content-Type": "application/json" }
+        status: 422, headers: corsHeaders
       });
     }
 
-    // Get service account from env
+    // Get env vars - Pages uses context.env
     const saJson = context.env.GOOGLE_SERVICE_ACCOUNT_JSON;
     const sheetId = context.env.LEADS_SHEET_ID;
 
-    if (!saJson || !sheetId) {
-      console.error("Missing GOOGLE_SERVICE_ACCOUNT_JSON or LEADS_SHEET_ID");
-      return new Response(JSON.stringify({ error: "server config error" }), {
-        status: 500,
-        headers: { "Content-Type": "application/json" }
-      });
+    // Debug: check what we have
+    if (!saJson) {
+      return new Response(JSON.stringify({ 
+        error: "missing GOOGLE_SERVICE_ACCOUNT_JSON",
+        envKeys: Object.keys(context.env || {})
+      }), { status: 500, headers: corsHeaders });
+    }
+    if (!sheetId) {
+      return new Response(JSON.stringify({ 
+        error: "missing LEADS_SHEET_ID",
+        envKeys: Object.keys(context.env || {})
+      }), { status: 500, headers: corsHeaders });
     }
 
-    const sa = JSON.parse(saJson);
+    let sa;
+    try {
+      sa = JSON.parse(saJson);
+    } catch (e) {
+      return new Response(JSON.stringify({ 
+        error: "invalid JSON in GOOGLE_SERVICE_ACCOUNT_JSON",
+        parseError: e.message
+      }), { status: 500, headers: corsHeaders });
+    }
 
-    // Get access token from service account
+    // Get access token
     const token = await getAccessToken(sa);
 
     // Append row to sheet
@@ -47,27 +65,31 @@ export async function onRequestPost(context) {
 
     if (!res.ok) {
       const err = await res.text();
-      console.error("Sheets API error:", err);
-      return new Response(JSON.stringify({ error: "failed to save" }), {
-        status: 500,
-        headers: { "Content-Type": "application/json" }
+      return new Response(JSON.stringify({ error: "sheets api error", detail: err }), {
+        status: 500, headers: corsHeaders
       });
     }
 
-    return new Response(JSON.stringify({ ok: true }), {
-      headers: { "Content-Type": "application/json" }
-    });
+    return new Response(JSON.stringify({ ok: true }), { headers: corsHeaders });
 
   } catch (e) {
-    console.error("leads error:", e);
-    return new Response(JSON.stringify({ error: e.message }), {
-      status: 500,
-      headers: { "Content-Type": "application/json" }
+    return new Response(JSON.stringify({ error: e.message, stack: e.stack }), {
+      status: 500, headers: corsHeaders
     });
   }
 }
 
-// Generate JWT and exchange for access token
+// Handle CORS preflight
+export async function onRequestOptions() {
+  return new Response(null, {
+    headers: {
+      "Access-Control-Allow-Origin": "*",
+      "Access-Control-Allow-Methods": "POST, OPTIONS",
+      "Access-Control-Allow-Headers": "Content-Type"
+    }
+  });
+}
+
 async function getAccessToken(sa) {
   const now = Math.floor(Date.now() / 1000);
   const header = { alg: "RS256", typ: "JWT" };
@@ -88,21 +110,24 @@ async function getAccessToken(sa) {
   });
 
   const tokenData = await tokenRes.json();
+  if (!tokenData.access_token) {
+    throw new Error("Failed to get access token: " + JSON.stringify(tokenData));
+  }
   return tokenData.access_token;
 }
 
-// Sign JWT with RS256
 async function signJwt(header, payload, privateKeyPem) {
-  const enc = new TextEncoder();
+  const b64url = (str) => btoa(str).replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
   
-  const b64Header = btoa(JSON.stringify(header)).replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
-  const b64Payload = btoa(JSON.stringify(payload)).replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
+  const b64Header = b64url(JSON.stringify(header));
+  const b64Payload = b64url(JSON.stringify(payload));
   const signingInput = `${b64Header}.${b64Payload}`;
 
   // Import private key
   const pemContents = privateKeyPem
     .replace("-----BEGIN PRIVATE KEY-----", "")
     .replace("-----END PRIVATE KEY-----", "")
+    .replace(/\\n/g, "")
     .replace(/\s/g, "");
   
   const binaryKey = Uint8Array.from(atob(pemContents), c => c.charCodeAt(0));
@@ -118,11 +143,10 @@ async function signJwt(header, payload, privateKeyPem) {
   const signature = await crypto.subtle.sign(
     "RSASSA-PKCS1-v1_5",
     key,
-    enc.encode(signingInput)
+    new TextEncoder().encode(signingInput)
   );
 
-  const b64Sig = btoa(String.fromCharCode(...new Uint8Array(signature)))
-    .replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
+  const b64Sig = b64url(String.fromCharCode(...new Uint8Array(signature)));
 
   return `${signingInput}.${b64Sig}`;
 }

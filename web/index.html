@@ -739,6 +739,30 @@ function setNav(k){
   closeMobileNav();
 }
 function navFromHash(){const m=String(location.hash||"").match(/^#\/([A-Za-z0-9_-]+)/);return m?m[1]:null;}
+
+// Prefill email from hash (federation redirect: #email=user@org.edu)
+function prefillEmailFromHash(){
+  const hash = location.hash || "";
+  const m = hash.match(/[#&]email=([^&]+)/);
+  if(m){
+    const email = decodeURIComponent(m[1]);
+    const userInput = document.getElementById("user");
+    if(userInput){
+      userInput.value = email;
+      // Focus en password
+      const passInput = document.getElementById("pass");
+      if(passInput) passInput.focus();
+    }
+    // Limpiar el hash para que no quede visible
+    try{history.replaceState(null,"","#/");}catch(e){}
+  }
+}
+// Ejecutar al cargar
+if(document.readyState==="loading"){
+  document.addEventListener("DOMContentLoaded",prefillEmailFromHash);
+}else{
+  prefillEmailFromHash();
+}
 function writeHash(k){try{history.replaceState(null,"","#/"+k);}catch(e){}}
 window.addEventListener("hashchange",()=>{
   if(!session)return;

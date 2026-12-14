@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Acceder - nubecita</title>
+  <link rel="icon" href="/assets/favicon.svg">
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { 
+      font-family: system-ui, -apple-system, sans-serif;
+      background: #f6efe4; 
+      color: #1a1a1a;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+    .card {
+      background: #fbf6ec;
+      border-radius: 12px;
+      padding: 40px;
+      max-width: 400px;
+      width: 100%;
+      box-shadow: 0 2px 12px rgba(0,0,0,0.08);
+      text-align: center;
+    }
+    .logo { font-size: 48px; margin-bottom: 8px; }
+    h1 { font-size: 24px; margin-bottom: 8px; font-weight: 600; }
+    .subtitle { color: #666; margin-bottom: 32px; font-size: 14px; }
+    label { display: block; text-align: left; font-weight: 500; margin-bottom: 6px; }
+    input {
+      width: 100%;
+      padding: 14px 16px;
+      border: 1px solid #ddd;
+      border-radius: 8px;
+      font-size: 16px;
+      transition: border-color 0.2s;
+    }
+    input:focus { outline: none; border-color: #a62868; }
+    button {
+      background: #a62868;
+      color: white;
+      border: none;
+      padding: 14px 24px;
+      border-radius: 8px;
+      font-size: 16px;
+      font-weight: 500;
+      cursor: pointer;
+      width: 100%;
+      margin-top: 20px;
+      transition: background 0.2s;
+    }
+    button:hover { background: #8a1f56; }
+    button:disabled { background: #ccc; cursor: not-allowed; }
+    .error { 
+      background: #f8d7da; 
+      color: #721c24; 
+      padding: 12px; 
+      border-radius: 6px; 
+      margin-top: 16px;
+      font-size: 14px;
+    }
+    .hint { 
+      color: #888; 
+      font-size: 12px; 
+      margin-top: 24px;
+    }
+    .hint a { color: #a62868; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="logo">☁️</div>
+    <h1>nubecita</h1>
+    <p class="subtitle">Ingresá tu email para continuar</p>
+    
+    <form id="emailForm" onsubmit="return handleSubmit(event)">
+      <label for="email">Email</label>
+      <input type="email" id="email" placeholder="tu@organizacion.edu" required autofocus>
+      <button type="submit" id="btn">Continuar</button>
+    </form>
+    
+    <div id="error" class="error" style="display:none"></div>
+    
+    <p class="hint">
+      ¿Querés federar tu instancia? <a href="/federate">Solicitá acceso</a>
+    </p>
+  </div>
+
+  <script>
+    // Mapeo de dominios de email → instancias de nubecita
+    // Este objeto se actualiza cuando se aprueban nuevas federaciones
+    const FEDERATION = {
+      "unrn.edu.ar": "https://unrn.nubecita.lat"
+    };
+    
+    // Instancia por defecto (null = mostrar error si dominio no está)
+    const DEFAULT_INSTANCE = null;
+    
+    function handleSubmit(e) {
+      e.preventDefault();
+      const email = document.getElementById("email").value.trim().toLowerCase();
+      const btn = document.getElementById("btn");
+      const error = document.getElementById("error");
+      
+      error.style.display = "none";
+      
+      const parts = email.split("@");
+      if (parts.length !== 2 || !parts[1].includes(".")) {
+        error.textContent = "Email inválido";
+        error.style.display = "block";
+        return false;
+      }
+      
+      const domain = parts[1];
+      const instance = FEDERATION[domain] || DEFAULT_INSTANCE;
+      
+      if (!instance) {
+        error.innerHTML = "El dominio <b>" + domain + "</b> no está registrado.<br>Contactá a tu administrador o <a href=\"/federate\">solicitá federar tu organización</a>.";
+        error.style.display = "block";
+        return false;
+      }
+      
+      btn.disabled = true;
+      btn.textContent = "Redirigiendo...";
+      
+      // Redirect a la instancia con el email pre-completado en el hash
+      window.location.href = instance + "/consola#email=" + encodeURIComponent(email);
+      
+      return false;
+    }
+  </script>
+</body>
+</html>

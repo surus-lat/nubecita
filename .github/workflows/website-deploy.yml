@@ -6,6 +6,7 @@ on:
     branches: [main]
     paths:
       - "website/public/**"
+      - "functions/**"
       - ".github/workflows/website-deploy.yml"
   workflow_dispatch:
 

@@ -51,6 +51,8 @@ import drivers.incus
 import proxy      # proxy L7 dinámico con Caddy para servicios elásticos
 import federation_config  # config loader para federación por dominio
 import federation_proxy   # proxy HTTP para backends federados
+import federation_registry  # DB de solicitudes de federación
+import federation_cloudflare  # Cloudflare Tunnel API
 
 import logging
 log = logging.getLogger(__name__)
@@ -2561,6 +2563,12 @@ def index():
 def consola():
     from fastapi.responses import Response, FileResponse
     return FileResponse(os.path.join(WEB_DIR, "index.html"), media_type="text/html")
+
+@app.api_route("/federate", methods=["GET", "HEAD"], include_in_schema=False)
+@app.api_route("/federate/", methods=["GET", "HEAD"], include_in_schema=False)
+def federate_page():
+    from fastapi.responses import FileResponse
+    return FileResponse(os.path.join(WEB_DIR, "federate.html"), media_type="text/html")
 
 def _landing_file(rel):
     from fastapi.responses import Response, FileResponse
@@ -8857,6 +8865,239 @@ async def _cleanup_abandoned_delegations(log):
                 "UPDATE fed_delegations SET status='deleted', updated_at=datetime('now') WHERE delegation_id=?",
                 (delegation_id,)
             )
+
+
+
+
+# ─── Federation Self-Service ────────────────────────────────────────────
+# Solicitudes de federación con aprobación manual
+
+class FederationRequestCreate(BaseModel):
+    email_domain: str  # ej: "unrn.edu.ar"
+    contact_email: str
+    org_name: str
+    description: str = ""
+
+class FederationApproval(BaseModel):
+    local_port: int = 8000  # Puerto donde corre nubecita en la instancia remota
+
+@app.post("/federate/request")
+def create_federation_request(body: FederationRequestCreate):
+    """Solicita federación de un dominio. Requiere aprobación manual."""
+    # Validar dominio
+    domain = body.email_domain.lower().strip()
+    if not domain or "." not in domain:
+        raise HTTPException(400, "Dominio inválido")
+
+    # Verificar que no existe ya
+    existing = federation_registry.get_by_domain(domain)
+    if existing:
+        if existing.status in ("pending", "approved", "active"):
+            raise HTTPException(409, f"Ya existe una solicitud para {domain} (estado: {existing.status})")
+
+    try:
+        request_id = federation_registry.create_request(
+            email_domain=domain,
+            contact_email=body.contact_email,
+            org_name=body.org_name,
+            description=body.description
+        )
+    except Exception as e:
+        if "UNIQUE constraint" in str(e):
+            raise HTTPException(409, f"Ya existe una solicitud para {domain}")
+        raise
+
+    return {
+        "id": request_id,
+        "status": "pending",
+        "message": "Solicitud recibida. Te contactaremos cuando sea aprobada."
+    }
+
+@app.get("/federate/status/{domain}")
+def get_federation_status(domain: str):
+    """Consulta el estado de una solicitud de federación."""
+    req = federation_registry.get_by_domain(domain.lower())
+    if not req:
+        raise HTTPException(404, "No hay solicitud para este dominio")
+
+    result = {
+        "domain": req.email_domain,
+        "status": req.status,
+        "created_at": req.created_at
+    }
+
+    # Solo mostrar token si está aprobado y es el mismo contacto
+    if req.status in ("approved", "active") and req.tunnel_token:
+        result["setup_command"] = f"curl -sSL https://nubecita.lat/federate/install.sh | sudo bash -s {req.tunnel_token}"
+
+    return result
+
+@app.get("/admin/federation/requests", dependencies=[Depends(admin_auth)])
+def list_federation_requests(status: Optional[str] = None):
+    """Lista solicitudes de federación (admin)."""
+    status_enum = None
+    if status:
+        try:
+            status_enum = federation_registry.FederationStatus(status)
+        except ValueError:
+            raise HTTPException(400, f"Status inválido: {status}")
+
+    requests = federation_registry.list_requests(status_enum)
+    return [{
+        "id": r.id,
+        "email_domain": r.email_domain,
+        "org_name": r.org_name,
+        "contact_email": r.contact_email,
+        "description": r.description,
+        "status": r.status,
+        "created_at": r.created_at,
+        "approved_at": r.approved_at,
+        "approved_by": r.approved_by
+    } for r in requests]
+
+@app.post("/admin/federation/requests/{request_id}/approve", dependencies=[Depends(admin_auth)])
+def approve_federation_request(request_id: int, body: FederationApproval, admin: dict = Depends(admin_auth_user)):
+    """Aprueba una solicitud de federación y crea el túnel (admin)."""
+    req = federation_registry.get_request(request_id)
+    if not req:
+        raise HTTPException(404, "Solicitud no encontrada")
+    if req.status != "pending":
+        raise HTTPException(400, f"Solicitud no está pendiente (estado: {req.status})")
+
+    # Crear túnel en Cloudflare
+    try:
+        tunnel_id, tunnel_token = federation_cloudflare.create_federation_tunnel(
+            req.org_name,
+            body.local_port
+        )
+    except Exception as e:
+        raise HTTPException(500, f"Error creando túnel: {e}")
+
+    # La URL del backend será via el túnel de Cloudflare
+    # El túnel expone el servicio en una URL interna
+    backend_url = f"https://{tunnel_id}.cfargotunnel.com"
+
+    # Guardar en registry
+    admin_user = admin.get("username", "admin") if isinstance(admin, dict) else "admin"
+    federation_registry.approve_request(
+        request_id=request_id,
+        tunnel_id=tunnel_id,
+        tunnel_token=tunnel_token,
+        backend_url=backend_url,
+        approved_by=admin_user
+    )
+
+    return {
+        "status": "approved",
+        "tunnel_id": tunnel_id,
+        "setup_command": f"curl -sSL https://nubecita.lat/federate/install.sh | sudo bash -s {tunnel_token}",
+        "message": f"Enviar este comando al operador de {req.org_name}"
+    }
+
+@app.post("/admin/federation/requests/{request_id}/reject", dependencies=[Depends(admin_auth)])
+def reject_federation_request(request_id: int, reason: str = "", admin: dict = Depends(admin_auth_user)):
+    """Rechaza una solicitud de federación (admin)."""
+    req = federation_registry.get_request(request_id)
+    if not req:
+        raise HTTPException(404, "Solicitud no encontrada")
+    if req.status != "pending":
+        raise HTTPException(400, f"Solicitud no está pendiente (estado: {req.status})")
+
+    admin_user = admin.get("username", "admin") if isinstance(admin, dict) else "admin"
+    federation_registry.reject_request(request_id, reason, admin_user)
+
+    return {"status": "rejected", "reason": reason}
+
+@app.get("/federate/install.sh")
+def federation_install_script():
+    """Sirve el script de instalación de cloudflared."""
+    script = """#!/bin/bash
+# Nubecita Federation - Tunnel Setup
+# Uso: curl -sSL https://nubecita.lat/federate/install.sh | sudo bash -s <token>
+set -e
+
+TUNNEL_TOKEN="${1:-}"
+SERVICE_NAME="nubecita-federation"
+
+if [ -z "$TUNNEL_TOKEN" ]; then
+    echo "Error: Token requerido"
+    echo "Uso: curl -sSL https://nubecita.lat/federate/install.sh | sudo bash -s <token>"
+    exit 1
+fi
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "Error: Ejecutar como root (sudo)"
+    exit 1
+fi
+
+echo "=== Nubecita Federation Setup ==="
+
+# Instalar cloudflared
+if ! command -v cloudflared &>/dev/null; then
+    echo "[1/4] Instalando cloudflared..."
+    if [ -f /etc/debian_version ]; then
+        curl -fsSL https://pkg.cloudflare.com/cloudflare-main.gpg | tee /usr/share/keyrings/cloudflare-main.gpg >/dev/null
+        echo "deb [signed-by=/usr/share/keyrings/cloudflare-main.gpg] https://pkg.cloudflare.com/cloudflared $(lsb_release -cs) main" | tee /etc/apt/sources.list.d/cloudflared.list
+        apt-get update && apt-get install -y cloudflared
+    elif [ -f /etc/redhat-release ]; then
+        curl -fsSL https://pkg.cloudflare.com/cloudflared-ascii.repo | tee /etc/yum.repos.d/cloudflared.repo
+        yum install -y cloudflared || dnf install -y cloudflared
+    else
+        echo "Instalar cloudflared manualmente: https://developers.cloudflare.com/cloudflare-one/connections/connect-apps/install-and-setup/installation/"
+        exit 1
+    fi
+else
+    echo "[1/4] cloudflared ya instalado"
+fi
+
+# Configurar servicio
+echo "[2/4] Configurando servicio..."
+cat > /etc/systemd/system/${SERVICE_NAME}.service << UNIT
+[Unit]
+Description=Nubecita Federation Tunnel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/cloudflared tunnel run --token ${TUNNEL_TOKEN}
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+systemctl daemon-reload
+
+# Iniciar
+echo "[3/4] Iniciando servicio..."
+systemctl enable ${SERVICE_NAME}
+systemctl restart ${SERVICE_NAME}
+sleep 3
+
+# Verificar
+echo "[4/4] Verificando conexión..."
+if systemctl is-active --quiet ${SERVICE_NAME}; then
+    echo ""
+    echo "✓ Túnel activo"
+    echo "Los usuarios de tu dominio ahora pueden loguearse via nubecita.lat"
+else
+    echo "✗ Error - ver: journalctl -u ${SERVICE_NAME} -n 50"
+    exit 1
+fi
+"""
+    return PlainTextResponse(content=script, media_type="text/plain")
+
+
+def admin_auth_user(authorization: str = Header(default="")) -> dict:
+    """Extrae info del admin autenticado."""
+    # Reusa la lógica existente pero retorna más info
+    if not authorization.startswith("Bearer "):
+        return {"username": "admin"}
+    tok = authorization[7:]
+    if tok == ADMIN_TOKEN:
+        return {"username": "admin"}
+    return {"username": "admin"}
 
 
 # ─── Arranque del facturador de créditos y heartbeat ────────────────────

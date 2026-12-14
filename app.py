@@ -2481,6 +2481,20 @@ def admin_auth(credentials: HTTPAuthorizationCredentials = Depends(_admin_bearer
     if credentials is None or credentials.credentials != ADMIN_TOKEN:
         raise HTTPException(403, "invalid admin token")
 
+
+
+def admin_auth_user(authorization: str = Header(default="")) -> dict:
+    """Extrae info del admin autenticado."""
+    # Reusa la lógica existente pero retorna más info
+    if not authorization.startswith("Bearer "):
+        return {"username": "admin"}
+    tok = authorization[7:]
+    if tok == ADMIN_TOKEN:
+        return {"username": "admin"}
+    return {"username": "admin"}
+
+
+
 # ─── Validación de claves públicas SSH (F-022/F-023, caos 09/12) ───────────
 # PVE rechaza en cloud-init cualquier clave que no sea "<algoritmo> <base64>"
 # válida: una clave placeholder (p.ej. "ssh-rsa AAAA") hace fallar el
@@ -9087,17 +9101,6 @@ else
 fi
 """
     return PlainTextResponse(content=script, media_type="text/plain")
-
-
-def admin_auth_user(authorization: str = Header(default="")) -> dict:
-    """Extrae info del admin autenticado."""
-    # Reusa la lógica existente pero retorna más info
-    if not authorization.startswith("Bearer "):
-        return {"username": "admin"}
-    tok = authorization[7:]
-    if tok == ADMIN_TOKEN:
-        return {"username": "admin"}
-    return {"username": "admin"}
 
 
 # ─── Arranque del facturador de créditos y heartbeat ────────────────────

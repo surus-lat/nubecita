@@ -27,3 +27,6 @@ web/react-island.js
 # Build artifacts
 formal/lean/.lake/
 dist/
+
+# Federation config (contains org URLs, lives in /etc/)
+federation.json

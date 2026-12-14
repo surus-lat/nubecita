@@ -84,9 +84,7 @@
     
     <div id="error" class="error" style="display:none"></div>
     
-    <p class="hint">
-      ¿Querés federar tu instancia? <a href="/federate">Solicitá acceso</a>
-    </p>
+
   </div>
 
   <script>
@@ -118,7 +116,7 @@
       const instance = FEDERATION[domain] || DEFAULT_INSTANCE;
       
       if (!instance) {
-        error.innerHTML = "El dominio <b>" + domain + "</b> no está registrado.<br>Contactá a tu administrador o <a href=\"/federate\">solicitá federar tu organización</a>.";
+        error.innerHTML = "El dominio <b>" + domain + "</b> no está registrado.<br>Contactá a tu administrador.";
         error.style.display = "block";
         return false;
       }

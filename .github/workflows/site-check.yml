@@ -1,0 +1,26 @@
+# CI: the landing + console stay honest (single-site allowlist, routes).
+name: site-check
+
+on:
+  pull_request:
+    paths:
+      - "website/**"
+      - "test_site.py"
+  push:
+    branches: [main]
+    paths:
+      - "website/**"
+      - "test_site.py"
+
+jobs:
+  test-site:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install deps
+        run: pip install -r requirements.txt
+      - name: Run site tests
+        run: python3 test_site.py

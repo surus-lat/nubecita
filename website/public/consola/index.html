@@ -5,12 +5,15 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Acceder - nubecita</title>
   <link rel="icon" href="/assets/favicon.svg">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Archivo:wght@600;800&family=IBM+Plex+Sans:wght@400;500&display=swap" rel="stylesheet">
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body { 
-      font-family: system-ui, -apple-system, sans-serif;
+      font-family: "IBM Plex Sans", system-ui, sans-serif;
       background: #f6efe4; 
-      color: #1a1a1a;
+      color: #241a3a;
       min-height: 100vh;
       display: flex;
       align-items: center;
@@ -19,62 +22,105 @@
     }
     .card {
       background: #fbf6ec;
-      border-radius: 12px;
-      padding: 40px;
+      border-radius: 16px;
+      padding: 44px 40px;
       max-width: 400px;
       width: 100%;
-      box-shadow: 0 2px 12px rgba(0,0,0,0.08);
+      box-shadow: 0 1px 2px rgba(36,26,58,.04), 0 12px 28px -12px rgba(36,26,58,.16);
+      border: 1px solid #e6ddd0;
       text-align: center;
     }
-    .logo { font-size: 48px; margin-bottom: 8px; }
-    h1 { font-size: 24px; margin-bottom: 8px; font-weight: 600; }
-    .subtitle { color: #666; margin-bottom: 32px; font-size: 14px; }
-    label { display: block; text-align: left; font-weight: 500; margin-bottom: 6px; }
+    .logo {
+      width: 56px;
+      height: 56px;
+      margin: 0 auto 16px;
+    }
+    h1 { 
+      font-family: "Archivo", sans-serif;
+      font-size: 28px; 
+      font-weight: 800;
+      margin-bottom: 8px; 
+      letter-spacing: -0.02em;
+    }
+    .subtitle { 
+      color: #5e544a; 
+      margin-bottom: 32px; 
+      font-size: 15px;
+      line-height: 1.5;
+    }
+    label { 
+      display: block; 
+      text-align: left; 
+      font-weight: 500; 
+      margin-bottom: 8px;
+      font-size: 14px;
+      color: #241a3a;
+    }
     input {
       width: 100%;
-      padding: 14px 16px;
-      border: 1px solid #ddd;
-      border-radius: 8px;
-      font-size: 16px;
-      transition: border-color 0.2s;
+      padding: 13px 16px;
+      border: 1px solid #e0d6c6;
+      border-radius: 10px;
+      font-size: 15px;
+      font-family: inherit;
+      background: #fff;
+      color: #241a3a;
+      box-shadow: inset 0 1px 2px rgba(36,26,58,.05);
+      transition: border-color 0.2s, box-shadow 0.2s;
     }
-    input:focus { outline: none; border-color: #a62868; }
+    input:focus { 
+      outline: none; 
+      border-color: #a62868;
+      box-shadow: inset 0 1px 2px rgba(36,26,58,.05), 0 0 0 3px rgba(166,40,104,.12);
+    }
+    input::placeholder { color: #9a8b78; }
     button {
-      background: #a62868;
-      color: white;
+      background: #241a3a;
+      color: #f6efe4;
       border: none;
-      padding: 14px 24px;
-      border-radius: 8px;
+      padding: 13px 28px;
+      border-radius: 999px;
       font-size: 16px;
       font-weight: 500;
+      font-family: inherit;
       cursor: pointer;
       width: 100%;
       margin-top: 20px;
+      box-shadow: 0 8px 20px -8px rgba(36,26,58,.45);
       transition: background 0.2s;
     }
-    button:hover { background: #8a1f56; }
-    button:disabled { background: #ccc; cursor: not-allowed; }
+    button:hover { background: #a62868; }
+    button:disabled { background: #ccc; cursor: not-allowed; box-shadow: none; }
     .error { 
-      background: #f8d7da; 
-      color: #721c24; 
-      padding: 12px; 
-      border-radius: 6px; 
+      background: rgba(214,63,134,.12);
+      color: #921b54;
+      padding: 12px 14px; 
+      border-radius: 8px; 
       margin-top: 16px;
+      font-size: 13px;
+      line-height: 1.45;
+      text-align: left;
+    }
+    .back {
+      display: block;
+      margin-top: 28px;
       font-size: 14px;
+      color: #241a3a;
+      text-decoration: underline;
+      text-underline-offset: 3px;
     }
-    .hint { 
-      color: #888; 
-      font-size: 12px; 
-      margin-top: 24px;
-    }
-    .hint a { color: #a62868; }
+    .back:hover { color: #a62868; }
   </style>
 </head>
 <body>
   <div class="card">
-    <div class="logo">☁️</div>
+    <svg class="logo" viewBox="0 0 100 100">
+      <polygon points="0,30 33.3,6 66.7,30 100,6 100,24 66.7,48 33.3,24 0,48" fill="#d63f86"/>
+      <polygon points="0,56 33.3,32 66.7,56 100,32 100,50 66.7,74 33.3,50 0,74" fill="#2aa39a"/>
+      <polygon points="0,82 33.3,58 66.7,82 100,58 100,76 66.7,100 33.3,76 0,100" fill="#e2a73a"/>
+    </svg>
     <h1>nubecita</h1>
-    <p class="subtitle">Ingresá tu email para continuar</p>
+    <p class="subtitle">Ingresá tu email institucional para continuar</p>
     
     <form id="emailForm" onsubmit="return handleSubmit(event)">
       <label for="email">Email</label>
@@ -84,17 +130,14 @@
     
     <div id="error" class="error" style="display:none"></div>
     
-
+    <a href="/" class="back">← Volver al inicio</a>
   </div>
 
   <script>
-    // Mapeo de dominios de email → instancias de nubecita
-    // Este objeto se actualiza cuando se aprueban nuevas federaciones
     const FEDERATION = {
       "unrn.edu.ar": "https://unrn.nubecita.lat"
     };
     
-    // Instancia por defecto (null = mostrar error si dominio no está)
     const DEFAULT_INSTANCE = null;
     
     function handleSubmit(e) {
@@ -124,7 +167,6 @@
       btn.disabled = true;
       btn.textContent = "Redirigiendo...";
       
-      // Redirect a la instancia con el email pre-completado en el hash
       window.location.href = instance + "/consola#email=" + encodeURIComponent(email);
       
       return false;

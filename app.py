@@ -2143,7 +2143,7 @@ async def gw_user(host_id: str, request: Request):
 def sshgw_port(vmid: int) -> int:
     return 2200 + (vmid - VM_ID_BASE)
 
-async def sshgw_up(vmid: int, host_id: str, extra_keys: str = "") -> None:
+async def sshgw_up(vmid: int, host_id: str, extra_keys: str = "", extra_ssh: str = "") -> None:
     """Gateway SSH UNICO (nubecita.surus.lat -> 10.20.0.20:2222).
     Por VM: crea el usuario local <host_id>, genera la clave de salto y la inyecta.
     El sshd del gateway ya corre (servicio fijo); el dispatch por usuario vive en
@@ -4785,6 +4785,7 @@ async def _provision_vm_from_job(job: dict, payload: dict, owner: str = None):
         disk_gb = payload["disk_gb"]
         image = payload.get("image", "local:vztmpl/debian.tar.xz")
         gpu_model = payload.get("gpu_model", "")
+        ssh_keys = payload.get("ssh_keys") or ""  # F-039: claves extra del request
 
     # H1: callback para verificar si podemos escribir
     def can_commit(conn=None) -> bool:
@@ -5435,6 +5436,7 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
                                 "disk_gb": body.disk_gb,
                                 "image": body.image,
                                 "gpu_model": body.gpu_model or "",
+                                "ssh_keys": _normalize_ssh_keys(getattr(body, "ssh_keys", None)),
                             }
                         )
                         inserted = True
@@ -5686,7 +5688,11 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
                 except HTTPException:
                     pass  # defensivo: sin esto solo /dev/shm queda host-sized
                 try:
-                    await sshgw_up(vmid, host_id, extra_keys=client["ssh_key"] or "")
+                    # F-039 (caos 15/12): sshgw_up usaba extra_ssh sin parámetro
+                    # (NameError: toda creación LXC fallaba en sshgw_up). Se pasa
+                    # las ssh_keys del request, normalizadas.
+                    await sshgw_up(vmid, host_id, extra_keys=client["ssh_key"] or "",
+                                   extra_ssh=_normalize_ssh_keys(getattr(body, "ssh_keys", None)))
                     cf_set_ssh_host(host_id, sshgw_port(vmid))
                     ssh_url = f"ssh {host_id}@{SSH_DOMAIN}"
                 except HTTPException:
@@ -6752,8 +6758,12 @@ def _my_tokens(client: dict):
     cur = client.get("token_hash") or ""
     with db() as c:
         rows = c.execute(
-            "SELECT token_hash, label, created_at, last_used_at FROM user_tokens "
+            "SELECT token_hash, label, created_at, last_used_at, scopes, spend_limit, spent, max_replicas "
+            "FROM user_tokens "
             "WHERE username=? ORDER BY created_at DESC", (client["id"],)).fetchall()
+    # F-040 (caos 15/12): db() usa row_factory=sqlite3.Row, que NO tiene .get():
+    # /me/tokens daba 500 (AttributeError). Se convierten las filas a dict y el
+    # SELECT trae ahora también las columnas scoped-tokens (PR #37).
     return [{
         "id": r["token_hash"],           # el id es el hash (no el token en sí)
         "label": r["label"] or "",
@@ -6764,7 +6774,7 @@ def _my_tokens(client: dict):
         "spend_limit": r.get("spend_limit"),
         "spent": r.get("spent") or 0,
         "max_replicas": r.get("max_replicas"),
-    } for r in rows]
+    } for r in (dict(x) for x in rows)]
 
 @app.get("/me/tokens")
 def list_my_tokens(client: dict = Depends(current_client)):

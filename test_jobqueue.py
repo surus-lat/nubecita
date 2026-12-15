@@ -52,10 +52,12 @@ class TestJobQueueModule(unittest.TestCase):
         self.assertEqual(row["state"], "queued")
         self.assertEqual(row["attempts"], 0)
 
-    def test_enqueue_duplicate_fails(self):
-        """enqueue() con recurso activo falla (índice único)."""
+    def test_enqueue_duplicate_supersedes_stale(self):
+        """F-034 (caos 13/12): re-enqueue sobre un recurso activo NO revienta con
+        IntegrityError (500 al crear al reciclar vmid): supersede la fila vieja
+        (pasa a 'failed') y encola una nueva en 'queued'."""
         import jobqueue
-        jobqueue.enqueue(
+        old_id = jobqueue.enqueue(
             self.conn,
             kind="provision_vm",
             resource_ref="6100",
@@ -65,15 +67,23 @@ class TestJobQueueModule(unittest.TestCase):
         )
         self.conn.commit()
 
-        with self.assertRaises(sqlite3.IntegrityError):
-            jobqueue.enqueue(
-                self.conn,
-                kind="provision_vm",
-                resource_ref="6100",
-                client_id="test",
-                node_id="pve-1",
-                payload={}
-            )
+        new_id = jobqueue.enqueue(
+            self.conn,
+            kind="provision_vm",
+            resource_ref="6100",
+            client_id="test",
+            node_id="pve-1",
+            payload={}
+        )
+        self.conn.commit()
+
+        self.assertNotEqual(old_id, new_id)
+        old = self.conn.execute(
+            "SELECT state, last_error FROM jobs WHERE id=?", (old_id,)).fetchone()
+        self.assertEqual(old["state"], "failed")
+        self.assertIn("superseded", old["last_error"])
+        new = self.conn.execute("SELECT state FROM jobs WHERE id=?", (new_id,)).fetchone()
+        self.assertEqual(new["state"], "queued")
 
     def test_claim_takes_queued_job(self):
         """claim() toma un job 'queued'."""

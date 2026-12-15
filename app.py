@@ -1402,7 +1402,7 @@ async def _ws_auth(token: str) -> dict | None:
     if token and token == ADMIN_TOKEN:
         return {"role": "admin", "username": "admin"}
     with db() as c:
-        row, _kind = _resolve_client_row(c, token)
+        row, _kind, _meta = _resolve_client_row(c, token)
     if row:
         return {"role": "client", "username": row["username"]}
     return None
@@ -6942,7 +6942,7 @@ async def ws_ssh(websocket: WebSocket, vmid: int):
     # identificar al cliente por el Bearer en el query string
     tok = websocket.query_params.get("token", "")
     with db() as c:
-        row, _kind = _resolve_client_row(c, tok)
+        row, _kind, _meta = _resolve_client_row(c, tok)
     if not row:
         await websocket.close(code=4401); return
     with db() as c:

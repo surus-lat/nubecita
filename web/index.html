@@ -2092,8 +2092,8 @@ async function aiRender(opts={}){
   }
   try{
     const [images,endpoints]=await Promise.all([api("/ai/images"),api("/ai/endpoints")]);
-    aiState.images=Array.isArray(images)?images:[];
-    aiState.endpoints=Array.isArray(endpoints)?endpoints:[];
+    aiState.images=Array.isArray(images)?images:(images&&Array.isArray(images.images)?images.images:[]);
+    aiState.endpoints=Array.isArray(endpoints)?endpoints:(endpoints&&Array.isArray(endpoints.endpoints)?endpoints.endpoints:[]);
     aiState.loaded=true;
     aiDraw();
     root.setAttribute("aria-busy","false");

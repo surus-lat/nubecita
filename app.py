@@ -2874,7 +2874,9 @@ def service_plan(body: ServicePlanRequest, client: dict = Depends(current_client
     quota_ok = (current_count + 1) <= max_containers
 
     # Credits check
-    credits = _user_credits(client["user"])
+    # FIX F-042 (16/12): current_client expone 'id' (username), no 'user' —
+    # el KeyError tiraba 500 incluso con la query de cuotas ya corregida.
+    credits = _user_credits(client["id"])
     credits_ok = credits >= total_cost_per_hour
     hours_affordable = credits / total_cost_per_hour if total_cost_per_hour > 0 else float("inf")
 

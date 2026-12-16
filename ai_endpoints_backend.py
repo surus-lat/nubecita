@@ -1,0 +1,1239 @@
+#!/usr/bin/env python3
+"""AI endpoints: API de gestión, proxy OpenAI-compatible y ciclo de vida.
+
+Un endpoint = una imagen OCI autocontenida (motor + modelo) que se arranca
+dentro de una VM GPU de nubecita.  El usuario elige una imagen del manifiesto;
+nunca elige imagen Docker, motor, GPU ni parámetros de arranque.
+
+La implementación se apoya en nubecita existente:
+  * POST /vm para cuota, reserva GPU, placement y recursos/facturación;
+  * QEMU/VFIO vía el agente del host (o Proxmox) para la VM;
+  * cloud-init para cargar la imagen y arrancar el Engine dentro de la VM;
+  * tunnel.py para exponer el puerto HTTP del Engine;
+  * subdominio de organización + API key por endpoint.
+
+URL pública de inferencia:
+  https://<org>.nubecita.lat/ai/v1/<recurso OpenAI>
+La API key identifica el endpoint; el path sólo contiene versión y operación.
+
+Los huecos deliberados de esta demo están en docs/ai-endpoints-backlog.md.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import inspect
+import json
+import logging
+import os
+import re
+import secrets
+import shlex
+import textwrap
+import time
+from pathlib import Path
+from typing import Any, Optional
+
+import httpx
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from pydantic import BaseModel, Field
+
+import ai_endpoints as ai_spec
+import scheduler as scheduler_mod
+
+log = logging.getLogger(__name__)
+
+DEFAULT_REGISTRY = "/var/lib/nubecita/ai-registry"
+ARTIFACT_TTL_SECONDS = int(os.environ.get("NUBECITA_AI_ARTIFACT_TTL", "3600"))
+DEFAULT_AUTOSTOP_MINUTES = int(os.environ.get("NUBECITA_AI_AUTOSTOP_MINUTES", "15"))
+AI_PUBLIC_DOMAIN = os.environ.get("AI_PUBLIC_DOMAIN", "nubecita.lat")
+
+# Se setea en install() con el módulo app para no introducir un import circular.
+_m = None
+
+router = APIRouter(tags=["ai-endpoints"])
+agent_router = APIRouter(tags=["agent"])
+
+
+class EndpointCreate(BaseModel):
+    image_id: str = Field(min_length=1, max_length=63)
+    name: Optional[str] = Field(default=None, max_length=42)
+    autostop_minutes: Optional[int] = Field(default=None, ge=0, le=10080)
+
+
+def _app():
+    if _m is None:
+        raise RuntimeError("ai_endpoints_backend no inicializado")
+    return _m
+
+
+def _registry_root() -> Path:
+    return Path(os.environ.get("NUBECITA_AI_IMAGE_REGISTRY", DEFAULT_REGISTRY))
+
+
+def _load_registry() -> ai_spec.ImageRegistry:
+    return ai_spec.ImageRegistry.load(_registry_root())
+
+
+def _image_public(spec: ai_spec.ImageSpec) -> dict:
+    out = spec.public()
+    # "available" significa que el catálogo puede desplegarla ahora: existe el
+    # artefacto local o se declara una imagen ya presente en los nodos.
+    if spec.artifact:
+        out["available"] = bool(spec.artifact_path(_registry_root()) and spec.artifact_path(_registry_root()).is_file())
+    else:
+        out["available"] = True
+    return out
+
+
+def _now() -> float:
+    return time.time()
+
+
+def _new_id() -> str:
+    return "ep-" + secrets.token_hex(8)
+
+
+def _openai_error(status: int, message: str, error_type: str = "invalid_request_error",
+                  code: str = "") -> JSONResponse:
+    body = {"error": {"message": message, "type": error_type}}
+    if code:
+        body["error"]["code"] = code
+    return JSONResponse(body, status_code=status)
+
+
+def _row_for_user(endpoint_id: str, client: dict) -> dict:
+    m = _app()
+    with m.db() as c:
+        row = c.execute("SELECT * FROM ai_endpoints WHERE id=?", (endpoint_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "AI endpoint no encontrado")
+    row = dict(row)
+    if client.get("role") != "admin" and row["client_id"] != client["id"]:
+        raise HTTPException(404, "AI endpoint no encontrado")
+    return row
+
+
+def _serialize(row: dict, *, include_key: str = "") -> dict:
+    m = _app()
+    data = {
+        "id": row["id"],
+        "name": row["name"],
+        "image_id": row["image_id"],
+        "image": row["image"],
+        "engine": row["engine"],
+        "model": row["model"],
+        "api": row["api"],
+        "status": row["status"],
+        "url": f"https://{getattr(m, 'CLOUD_DOMAIN', '') or AI_PUBLIC_DOMAIN}/ai/v1",
+        "node_id": row["node_id"] or None,
+        "vmid": row["vmid"] if "vmid" in row.keys() else 0,
+        "resources": {
+            "cpu": row["cpu"],
+            "ram_mb": row["ram_mb"],
+            "disk_gb": row["disk_gb"],
+            "gpu": row["gpu"],
+            "gpu_model": row["gpu_model"],
+        },
+        "autostop_minutes": row["autostop_minutes"],
+        "last_request_at": row["last_request_at"],
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+        "error": row["error"] or "",
+    }
+    if include_key:
+        data["api_key"] = include_key
+        data["api_key_note"] = "Guardala ahora: no se vuelve a mostrar."
+    return data
+
+
+def _set_resource_state(endpoint_id: str, status: str, node_id: Optional[str] = None,
+                        reason: str = "", gpu_mapping: Optional[str] = None) -> None:
+    """Compatibilidad con el recurso legado ``kind='ai_endpoint'``.
+
+    En el modelo actual el soporte físico es una VM y su estado lo escribe
+    exclusivamente el worker de provisioning (vía lifecycle CAS); no se pisa
+    desde el backend del endpoint para evitar carreras.
+    """
+    m = _app()
+    with m.db() as c:
+        sets = ["status=?", "status_reason=?"]
+        vals: list[Any] = [status, reason]
+        if node_id is not None:
+            sets.append("node_id=?")
+            vals.append(node_id)
+        if gpu_mapping is not None:
+            sets.append("gpu_mapping=?")
+            vals.append(gpu_mapping)
+        vals.append(endpoint_id)
+        c.execute(
+            f"UPDATE resources SET {', '.join(sets)} "
+            "WHERE kind='ai_endpoint' AND ref_id=?",
+            tuple(vals),
+        )
+
+
+def _update_endpoint(endpoint_id: str, **fields) -> None:
+    if not fields:
+        return
+    m = _app()
+    fields["updated_at"] = _now()
+    cols = ", ".join(f"{k}=?" for k in fields)
+    with m.db() as c:
+        c.execute(f"UPDATE ai_endpoints SET {cols} WHERE id=?", (*fields.values(), endpoint_id))
+
+
+def _register_artifact(node_id: str, path: Path) -> str:
+    m = _app()
+    token = secrets.token_urlsafe(32)
+    with m.db() as c:
+        c.execute(
+            "INSERT INTO ai_endpoint_artifacts (token_hash, node_id, path, expires_at) "
+            "VALUES (?, ?, ?, ?)",
+            (ai_spec.hash_api_key(token), node_id, str(path), _now() + ARTIFACT_TTL_SECONDS),
+        )
+    return token
+
+
+def _ai_vm_user_data(spec: ai_spec.ImageSpec, artifact_url: str = "") -> str:
+    """Cloud-init para cargar una imagen autocontenida y arrancar el Engine.
+
+    El Engine corre como contenedor DENTRO de la VM, nunca en el host agente.
+    """
+    env_args = " ".join(shlex.quote(f"{k}={v}") for k, v in sorted(spec.env.items()))
+    cmd = " ".join(shlex.quote(x) for x in (spec.command or []))
+    gpu = "1" if spec.gpu else "0"
+    image = shlex.quote(spec.image)
+    lines = [
+        "#!/usr/bin/env bash",
+        "set -euxo pipefail",
+        "exec > >(tee -a /var/log/nubecita-ai-bootstrap.log) 2>&1",
+        "export DEBIAN_FRONTEND=noninteractive",
+        "mkdir -p /var/lib/nubecita-ai",
+    ]
+    _vm_dns = os.environ.get("NUBECITA_VM_NAMESERVER", "").strip()
+    if _vm_dns:
+        lines.append(f"rm -f /etc/resolv.conf && printf 'nameserver {_vm_dns}\\noptions timeout:2 attempts:3\\n' > /etc/resolv.conf")
+    lines += [
+        "if ! command -v docker >/dev/null 2>&1; then",
+        "  apt-get update",
+        "  apt-get install -y docker.io curl ca-certificates",
+        "  systemctl enable --now docker || true",
+        "fi",
+        f"GPU_REQUIRED={gpu}",
+        "GPU_ARGS=''",
+        "if [ \"$GPU_REQUIRED\" = 1 ]; then",
+        "  if ! command -v nvidia-smi >/dev/null 2>&1; then",
+        "    echo 'GPU requerida pero nvidia-smi no está disponible' >&2",
+        "    exit 1",
+        "  fi",
+        "  if ! command -v nvidia-ctk >/dev/null 2>&1; then",
+        "    apt-get update",
+        "    apt-get install -y curl gnupg ca-certificates",
+        "    install -m 0755 -d /usr/share/keyrings",
+        "    curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey | gpg --dearmor -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg",
+        "    . /etc/os-release",
+        "    curl -fsSL \"https://nvidia.github.io/libnvidia-container/${ID}${VERSION_ID}/libnvidia-container.list\" | sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#g' > /etc/apt/sources.list.d/nvidia-container-toolkit.list",
+        "    apt-get update",
+        "    apt-get install -y nvidia-container-toolkit",
+        "  fi",
+        "  nvidia-ctk runtime configure --runtime=docker",
+        "  systemctl restart docker || true",
+        "  GPU_ARGS='--gpus all'",
+        "fi",
+    ]
+    if artifact_url:
+        lines += [
+            f"curl -fL --retry 6 --retry-delay 3 --retry-connrefused {shlex.quote(artifact_url)} -o /tmp/nubecita-ai-image.tar",
+        ]
+        if spec.sha256:
+            lines += [f"echo {shlex.quote(spec.sha256 + '  /tmp/nubecita-ai-image.tar')} | sha256sum -c -"]
+        lines += [
+            "docker load -i /tmp/nubecita-ai-image.tar",
+            "rm -f /tmp/nubecita-ai-image.tar",
+        ]
+    else:
+        lines += [
+            f"if ! docker image inspect {image} >/dev/null 2>&1; then docker pull {image}; fi",
+        ]
+    lines += [
+        "docker rm -f nubecita-ai-engine >/dev/null 2>&1 || true",
+        "docker run -d --restart=always --name nubecita-ai-engine --network host $GPU_ARGS "
+        + (f"-e {env_args} " if env_args else "")
+        + f"{image}" + (f" {cmd}" if cmd else ""),
+        "echo 'nubecita-ai-engine started'",
+    ]
+    script = "\n".join(lines) + "\n"
+    indented = textwrap.indent(script, "      ")
+    return (
+        "#cloud-config\n"
+        "package_update: false\n"
+        "write_files:\n"
+        "  - path: /opt/nubecita-ai/bootstrap.sh\n"
+        "    permissions: '0755'\n"
+        "    content: |\n"
+        f"{indented}"
+        "runcmd:\n"
+        "  - [ bash, /opt/nubecita-ai/bootstrap.sh ]\n"
+    )
+
+
+def _vm_engine_host_port(vmid: int) -> int:
+    """Puerto local del host agente para el Engine de una VM.
+
+    Cada VM tiene un Engine aislado; QEMU publica su puerto guest en un
+    puerto distinto del host para que N endpoints convivan en el mismo nodo.
+    """
+    base = int(os.environ.get("NUBECITA_AI_ENGINE_HOST_PORT_BASE", "30000"))
+    vm_base = int(os.environ.get("NUBECITA_AI_VM_ID_BASE", "6100"))
+    return base + max(0, int(vmid) - vm_base)
+
+
+def _prepare_vm_bootstrap(endpoint_id: str) -> dict:
+    """Prepara user-data + datos de publicación para la VM de un endpoint."""
+    m = _app()
+    with m.db() as c:
+        row = c.execute("SELECT * FROM ai_endpoints WHERE id=?", (endpoint_id,)).fetchone()
+    if not row:
+        raise RuntimeError("AI endpoint no encontrado")
+    row = dict(row)
+    spec = _load_registry().get(row["image_id"])
+    artifact_url = ""
+    if spec.artifact:
+        path = spec.artifact_path(_registry_root())
+        if not path or not path.is_file():
+            raise RuntimeError(f"artefacto no encontrado para {spec.id}")
+        token = _register_artifact("*", path)
+        artifact_url = f"https://{getattr(m, 'CLOUD_DOMAIN', '') or AI_PUBLIC_DOMAIN}/ai/artifacts/{token}"
+    return {
+        "user_data": _ai_vm_user_data(spec, artifact_url),
+        "port": int(spec.port),
+        "health_path": spec.health_path or "/health",
+        "api": spec.api,
+        "model": spec.model,
+        "gpu": bool(spec.gpu),
+        "gpu_model": spec.gpu_model,
+    }
+
+
+def _register_ai_vm_runtime(endpoint_id: str, node_id: str, host_port: int,
+                           upstream_host: str = "") -> None:
+    """Persiste el destino de datos de la VM antes del health check."""
+    _update_endpoint(endpoint_id, node_id=node_id, host_port=int(host_port),
+                     upstream_host=upstream_host or "", error="")
+    # El estado de la VM (provisioning/running/stopped) lo administra el
+    # worker de nubecita; acá sólo registramos el destino del endpoint.
+
+
+class _AIEndpointStopped(Exception):
+    """Señal interna: stop solicitado durante el provisioning."""
+
+
+def _endpoint_status(endpoint_id: str) -> str:
+    with _app().db() as c:
+        row = c.execute("SELECT status FROM ai_endpoints WHERE id=?", (endpoint_id,)).fetchone()
+    return row["status"] if row else "deleted"
+
+
+async def _wait_for_ai_vm_endpoint(endpoint_id: str, node_id: str,
+                                  host_port: int, upstream_host: str = "",
+                                  health_path: str = "/health") -> None:
+    """Espera activamente a que el Engine responda su health check."""
+    m = _app()
+    timeout = float(os.environ.get("NUBECITA_AI_STARTUP_TIMEOUT", "240"))
+    deadline = time.monotonic() + timeout
+    last_error = ""
+    async with httpx.AsyncClient(timeout=httpx.Timeout(5.0, connect=3.0)) as client:
+        while time.monotonic() < deadline:
+            if _endpoint_status(endpoint_id) == "stopped":
+                raise _AIEndpointStopped()
+            try:
+                if upstream_host:
+                    base = f"http://{upstream_host}:{int(host_port)}"
+                else:
+                    local_port = await m.tunnel_manager.ensure_forward(node_id, int(host_port))
+                    if not local_port:
+                        raise RuntimeError("nodo sin túnel activo")
+                    base = f"http://127.0.0.1:{local_port}"
+                resp = await client.get(base + (health_path or "/health"))
+                if 200 <= resp.status_code < 400:
+                    _update_endpoint(endpoint_id, status="running", error="")
+                    return
+                last_error = f"HTTP {resp.status_code}"
+            except Exception as e:
+                last_error = str(e)
+            await asyncio.sleep(2)
+    raise RuntimeError(f"el Engine no quedó healthy en {int(timeout)}s: {last_error}")
+
+
+async def _prepare_and_wait_ai_vm(endpoint_id: str, node_id: str,
+                                  host_port: int, upstream_host: str = "",
+                                  bootstrap: Optional[dict] = None) -> bool:
+    """Paso post-creación: publica el puerto y espera el Engine.
+
+    Devuelve True si el Engine queda running y False si el usuario pidió
+    stop mientras la VM todavía se aprovisionaba.
+    """
+    bootstrap = bootstrap or _prepare_vm_bootstrap(endpoint_id)
+    if _endpoint_status(endpoint_id) == "stopped":
+        return False
+    _register_ai_vm_runtime(endpoint_id, node_id, host_port, upstream_host)
+    try:
+        await _wait_for_ai_vm_endpoint(
+            endpoint_id, node_id, host_port, upstream_host,
+            bootstrap.get("health_path") or "/health",
+        )
+        return True
+    except _AIEndpointStopped:
+        return False
+    except Exception as e:
+        _update_endpoint(endpoint_id, status="failed", error=str(e)[:500])
+        _set_resource_state(endpoint_id, "failed", node_id=node_id,
+                            reason=str(e)[:200])
+        raise
+
+
+async def _legacy_agent_command(node_id: str, op: str, args: dict) -> dict:
+    """Compatibilidad: stop/delete de endpoints legacy ejecutados en el host.
+
+    Las altas nuevas siempre crean una VM; este camino sólo limpia recursos
+    antiguos y no puede crear un Engine en el host.
+    """
+    if op not in {"stop", "delete"}:
+        raise RuntimeError("operación legacy no permitida")
+    m = _app()
+    drv = m._driver_for_node(node_id)
+    direct = getattr(drv, f"ai_endpoint_{op}", None)
+    if callable(direct):
+        result = direct(**args)
+        if inspect.isawaitable(result):
+            result = await result
+    else:
+        cmd_id = drv._enqueue_command(f"ai_endpoint_{op}", args)
+        result = await drv._wait_ack(cmd_id, timeout=300)
+    if not isinstance(result, dict):
+        raise RuntimeError(f"respuesta inválida del agente: {result!r}")
+    if result.get("ok") is False or result.get("error"):
+        raise RuntimeError(str(result.get("error") or result.get("msg") or result))
+    return result
+
+
+@router.get("/images")
+async def list_images(client: dict = Depends(lambda: None)):
+    # El Depends real se instala en install(); este placeholder no se usa.
+    raise HTTPException(500, "ruta no inicializada")
+
+
+@router.post("/endpoints", status_code=201)
+async def create_endpoint(body: EndpointCreate, client: dict = Depends(lambda: None)):
+    raise HTTPException(500, "ruta no inicializada")
+
+
+@router.get("/endpoints")
+async def list_endpoints(client: dict = Depends(lambda: None)):
+    raise HTTPException(500, "ruta no inicializada")
+
+
+@router.get("/endpoints/{endpoint_id}")
+async def get_endpoint(endpoint_id: str, client: dict = Depends(lambda: None)):
+    raise HTTPException(500, "ruta no inicializada")
+
+
+@router.post("/endpoints/{endpoint_id}/stop")
+async def stop_endpoint(endpoint_id: str, client: dict = Depends(lambda: None)):
+    raise HTTPException(500, "ruta no inicializada")
+
+
+@router.delete("/endpoints/{endpoint_id}")
+async def delete_endpoint(endpoint_id: str, client: dict = Depends(lambda: None)):
+    raise HTTPException(500, "ruta no inicializada")
+
+
+@router.api_route("/ai/v1", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
+async def proxy_endpoint_root(request: Request):
+    return await _proxy("", request)
+
+
+@router.api_route("/ai/v1/{path:path}",
+                  methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
+async def proxy_endpoint(path: str, request: Request):
+    return await _proxy(path, request)
+
+
+# Alias de compatibilidad del MVP: no forman parte del contrato público nuevo.
+@router.api_route("/ai/proxy/v1/{path:path}",
+                  methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
+@router.api_route("/ai/stream/v1/{path:path}",
+                  methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
+async def proxy_endpoint_legacy(path: str, request: Request):
+    return await _proxy(path, request)
+
+
+def _client_for_org(org: str) -> Optional[str]:
+    """Resuelve el username del dueño de un subdominio de nubecita.
+
+    Hoy organización == usuario cliente.  Se compara el slug para que el
+    subdominio público y el id interno no queden acoplados.
+    """
+    m = _app()
+    with m.db() as c:
+        rows = c.execute("SELECT username FROM users").fetchall()
+    for r in rows:
+        username = r["username"]
+        try:
+            if ai_spec.endpoint_org_slug(username) == org:
+                return username
+        except ValueError:
+            continue
+    return None
+
+
+def _responses_content_to_chat(content: Any) -> Any:
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return "" if content is None else str(content)
+    parts = []
+    text_only = []
+    for part in content:
+        if not isinstance(part, dict):
+            text_only.append(str(part))
+            parts.append({"type": "text", "text": str(part)})
+            continue
+        ptype = part.get("type")
+        if ptype in {"input_text", "output_text", "text"}:
+            text = str(part.get("text", ""))
+            text_only.append(text)
+            parts.append({"type": "text", "text": text})
+        elif ptype == "input_image":
+            url = part.get("image_url") or part.get("url") or ""
+            if url:
+                parts.append({"type": "image_url", "image_url": {"url": url}})
+    if parts and len(text_only) == len(parts):
+        return "\n".join(text_only)
+    return parts
+
+
+def _responses_to_chat_payload(payload: dict, model: str) -> dict:
+    messages = []
+    instructions = payload.get("instructions")
+    if instructions:
+        messages.append({"role": "system", "content": str(instructions)})
+    inp = payload.get("input", "")
+    if isinstance(inp, str):
+        messages.append({"role": "user", "content": inp})
+    elif isinstance(inp, list):
+        for item in inp:
+            if not isinstance(item, dict):
+                messages.append({"role": "user", "content": str(item)})
+                continue
+            itype = item.get("type", "message")
+            if itype == "function_call_output":
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": item.get("call_id") or item.get("id") or "",
+                    "content": str(item.get("output", "")),
+                })
+                continue
+            role = item.get("role") or "user"
+            if role not in {"system", "user", "assistant", "tool"}:
+                role = "user"
+            messages.append({
+                "role": role,
+                "content": _responses_content_to_chat(item.get("content", item.get("text", ""))),
+            })
+    if not messages:
+        messages.append({"role": "user", "content": ""})
+    out = {"model": model, "messages": messages}
+    for src, dst in (
+        ("temperature", "temperature"),
+        ("top_p", "top_p"),
+        ("max_output_tokens", "max_tokens"),
+        ("max_tokens", "max_tokens"),
+        ("stop", "stop"),
+        ("presence_penalty", "presence_penalty"),
+        ("frequency_penalty", "frequency_penalty"),
+        ("tool_choice", "tool_choice"),
+        ("response_format", "response_format"),
+    ):
+        if src in payload:
+            out[dst] = payload[src]
+    tools = []
+    for tool in payload.get("tools") or []:
+        if not isinstance(tool, dict):
+            continue
+        if tool.get("type") == "function" and "function" not in tool:
+            fn = {k: tool[k] for k in ("name", "description", "parameters", "strict") if k in tool}
+            tools.append({"type": "function", "function": fn})
+        else:
+            tools.append(tool)
+    if tools:
+        out["tools"] = tools
+    return out
+
+
+def _chat_to_responses_payload(payload: dict, model: str,
+                               request_payload: Optional[dict] = None) -> dict:
+    request_payload = request_payload or {}
+    choice = (payload.get("choices") or [{}])[0]
+    message = choice.get("message") or {}
+    text = message.get("content") or ""
+    output = []
+    if text:
+        output.append({
+            "type": "message",
+            "id": f"msg_{secrets.token_hex(8)}",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": text, "annotations": []}],
+        })
+    for call in message.get("tool_calls") or []:
+        fn = call.get("function") or {}
+        call_id = call.get("id") or f"call_{secrets.token_hex(8)}"
+        output.append({
+            "type": "function_call",
+            "id": f"fc_{secrets.token_hex(8)}",
+            "call_id": call_id,
+            "name": fn.get("name") or "",
+            "arguments": fn.get("arguments") or "",
+            "status": "completed",
+        })
+    usage = payload.get("usage") or {}
+    input_tokens = usage.get("prompt_tokens", usage.get("input_tokens", 0)) or 0
+    output_tokens = usage.get("completion_tokens", usage.get("output_tokens", 0)) or 0
+    total_tokens = usage.get("total_tokens", input_tokens + output_tokens) or 0
+    return {
+        "id": "resp_" + secrets.token_hex(12),
+        "object": "response",
+        "created_at": int(payload.get("created") or _now()),
+        "status": "completed",
+        "error": None,
+        "incomplete_details": None,
+        "instructions": request_payload.get("instructions"),
+        "max_output_tokens": request_payload.get("max_output_tokens"),
+        "model": payload.get("model") or model,
+        "output": output,
+        "output_text": text,
+        "parallel_tool_calls": request_payload.get("parallel_tool_calls", True),
+        "tool_choice": request_payload.get("tool_choice", "auto"),
+        "tools": request_payload.get("tools") or [],
+        "temperature": request_payload.get("temperature", 1),
+        "text": request_payload.get("text") or {"format": {"type": "text"}},
+        "top_p": request_payload.get("top_p", 1),
+        "truncation": request_payload.get("truncation", "disabled"),
+        "usage": {
+            "input_tokens": input_tokens,
+            "input_tokens_details": {"cached_tokens": 0},
+            "output_tokens": output_tokens,
+            "output_tokens_details": {"reasoning_tokens": 0},
+            "total_tokens": total_tokens,
+        },
+    }
+
+
+def _response_headers(upstream) -> dict:
+    headers = {}
+    for k, v in upstream.headers.items():
+        if k.lower() in {"content-encoding", "transfer-encoding", "connection", "content-length"}:
+            continue
+        headers[k] = v
+    return headers
+
+
+def _is_event_stream(upstream) -> bool:
+    return "text/event-stream" in (upstream.headers.get("content-type") or "").lower()
+
+
+def _stream_upstream_response(client, upstream) -> StreamingResponse:
+    """Proxy SSE progresivo; el caller transfiere al generador la propiedad
+    del AsyncClient y del response upstream."""
+    async def body_iter():
+        try:
+            async for chunk in upstream.aiter_bytes():
+                yield chunk
+        finally:
+            await upstream.aclose()
+            await client.aclose()
+
+    return StreamingResponse(
+        body_iter(),
+        status_code=upstream.status_code,
+        headers=_response_headers(upstream),
+    )
+
+
+async def _proxy(path: str, request: Request):
+    m = _app()
+    # Acepta el dominio público objetivo y el dominio histórico de la
+    # plataforma para no romper instalaciones existentes.
+    org = ""
+    for domain in {AI_PUBLIC_DOMAIN, getattr(m, "CLOUD_DOMAIN", "")}:
+        if not domain:
+            continue
+        org = ai_spec.endpoint_hostname(request.headers, domain)
+        if org:
+            break
+    if not org:
+        return _openai_error(404, "host inválido para AI endpoint", "not_found_error", "host_not_found")
+
+    key = ""
+    auth = request.headers.get("authorization") or ""
+    if auth.lower().startswith("bearer "):
+        key = auth[7:].strip()
+    if not key:
+        key = (request.headers.get("x-api-key") or "").strip()
+    if not key:
+        return _openai_error(401, "API key requerida", "authentication_error", "invalid_api_key")
+
+    # Instancia de una sola organización: la API key es globalmente única e
+    # identifica el endpoint.  El dominio público es el de la instancia.
+    key_hash = ai_spec.hash_api_key(key)
+    with m.db() as c:
+        row = c.execute(
+            "SELECT * FROM ai_endpoints WHERE api_key_hash=? AND status!='deleted'",
+            (key_hash,),
+        ).fetchone()
+    if not row:
+        return _openai_error(401, "API key inválida", "authentication_error", "invalid_api_key")
+    row = dict(row)
+    if row["status"] != "running":
+        return _openai_error(409, f"AI endpoint {row['name']} está {row['status']}",
+                             "invalid_request_error", "endpoint_not_running")
+    if not row["node_id"] or not row["host_port"]:
+        return _openai_error(503, "AI endpoint sin destino de datos", "api_error", "no_backend")
+
+    try:
+        upstream_host = (row.get("upstream_host") or "").strip()
+        if upstream_host:
+            local_port = int(row["host_port"])
+            base_url = f"http://{upstream_host}:{local_port}"
+        else:
+            local_port = await m.tunnel_manager.ensure_forward(row["node_id"], int(row["host_port"]))
+            if not local_port:
+                raise RuntimeError("nodo sin túnel activo")
+            base_url = f"http://127.0.0.1:{local_port}"
+    except Exception as e:
+        log.warning("ai endpoint %s: no se pudo abrir destino: %s", row["id"], e)
+        return _openai_error(503, "nodo del AI endpoint no disponible", "api_error", "node_unavailable")
+
+    now = _now()
+    with m.db() as c:
+        c.execute("UPDATE ai_endpoints SET last_request_at=? WHERE id=?", (now, row["id"]))
+
+    suffix = path.lstrip("/")
+    url = f"{base_url}/v1/"
+    if suffix:
+        url += suffix
+    if request.url.query:
+        url += "?" + request.url.query
+
+    forward_headers = {}
+    for k, v in request.headers.items():
+        lk = k.lower()
+        if lk in {"host", "authorization", "cookie", "x-api-key", "content-length"}:
+            continue
+        if lk.startswith("x-forwarded-"):
+            continue
+        forward_headers[k] = v
+    forward_headers["x-nubecita-ai-endpoint"] = row["id"]
+    body = await request.body()
+    is_responses_post = suffix == "responses" and request.method.upper() == "POST"
+    payload = None
+    if is_responses_post:
+        try:
+            payload = json.loads(body or b"{}")
+            if not isinstance(payload, dict):
+                raise ValueError("body no es objeto")
+        except Exception:
+            return _openai_error(400, "JSON inválido para Responses", "invalid_request_error", "invalid_json")
+        if row["api"] != "responses" and payload.get("stream"):
+            return _openai_error(
+                400,
+                "esta imagen sólo expone Chat Completions; el streaming de Responses "
+                "requiere una imagen con api=responses",
+                "invalid_request_error",
+                "responses_streaming_unsupported",
+            )
+
+    # Si el motor declara Chat Completions, traducimos la Responses API en el
+    # borde. Si declara Responses, intentamos nativo y sólo caemos a la
+    # traducción cuando el motor responde que no existe el endpoint.
+    if is_responses_post:
+        timeout = httpx.Timeout(300.0, connect=10.0)
+        native_needed = row["api"] == "responses"
+        client = httpx.AsyncClient(timeout=timeout)
+        if native_needed:
+            try:
+                upstream = await client.send(
+                    client.build_request(
+                        "POST", url, content=body, headers=forward_headers,
+                    ),
+                    stream=True,
+                )
+            except Exception as e:
+                await client.aclose()
+                log.warning("ai endpoint %s: upstream error: %s", row["id"], e)
+                return _openai_error(502, "error conectando con el AI endpoint",
+                                     "api_error", "upstream_error")
+            if upstream.status_code not in {404, 405, 501}:
+                if _is_event_stream(upstream):
+                    # Native Responses streaming: no bufferizamos el SSE.
+                    return _stream_upstream_response(client, upstream)
+                content = await upstream.aread()
+                headers = _response_headers(upstream)
+                await upstream.aclose()
+                await client.aclose()
+                return Response(
+                    content=content,
+                    status_code=upstream.status_code,
+                    headers=headers,
+                )
+            await upstream.aclose()
+        if payload.get("stream"):
+            await client.aclose()
+            return _openai_error(
+                400,
+                "el motor no soporta Responses streaming; usar stream=false o "
+                "una imagen con api=responses",
+                "invalid_request_error",
+                "responses_streaming_unsupported",
+            )
+        chat_payload = _responses_to_chat_payload(
+            payload, row["model"] or str(payload.get("model") or "local"),
+        )
+        chat_url = f"http://127.0.0.1:{local_port}/v1/chat/completions"
+        try:
+            upstream = await client.post(chat_url, json=chat_payload, headers=forward_headers)
+        except Exception as e:
+            await client.aclose()
+            log.warning("ai endpoint %s: chat fallback error: %s", row["id"], e)
+            return _openai_error(502, "error conectando con el AI endpoint",
+                                 "api_error", "upstream_error")
+        if upstream.status_code >= 400:
+            content = upstream.content
+            headers = _response_headers(upstream)
+            await client.aclose()
+            return Response(
+                content=content,
+                status_code=upstream.status_code,
+                headers=headers,
+            )
+        try:
+            converted = _chat_to_responses_payload(
+                upstream.json(), row["model"] or str(payload.get("model") or "local"),
+                request_payload=payload,
+            )
+        except Exception:
+            await client.aclose()
+            return _openai_error(502, "respuesta inválida del motor de chat",
+                                 "api_error", "invalid_upstream_response")
+        await client.aclose()
+        return JSONResponse(converted)
+
+    client = httpx.AsyncClient(timeout=httpx.Timeout(300.0, connect=10.0))
+    try:
+        upstream = await client.send(
+            client.build_request(request.method, url, content=body, headers=forward_headers),
+            stream=True,
+        )
+    except Exception as e:
+        await client.aclose()
+        log.warning("ai endpoint %s: upstream error: %s", row["id"], e)
+        return _openai_error(502, "error conectando con el AI endpoint", "api_error", "upstream_error")
+
+    return _stream_upstream_response(client, upstream)
+
+
+@router.get("/ai/artifacts/{token}")
+async def download_vm_artifact(token: str):
+    """Descarga one-shot del artefacto desde una VM durante cloud-init.
+
+    El token es una capability aleatoria de un solo uso y corta duración; no
+    expone el catálogo ni permite enumerar artefactos.
+    """
+    m = _app()
+    token_hash = ai_spec.hash_api_key(token)
+    with m.db() as c:
+        row = c.execute(
+            "SELECT * FROM ai_endpoint_artifacts WHERE token_hash=?", (token_hash,)
+        ).fetchone()
+    if not row or row["expires_at"] < _now():
+        raise HTTPException(404, "artefacto no encontrado o vencido")
+    path = Path(row["path"])
+    if not path.is_file():
+        raise HTTPException(404, "artefacto no disponible")
+    with m.db() as c:
+        c.execute("DELETE FROM ai_endpoint_artifacts WHERE token_hash=?", (token_hash,))
+    return FileResponse(path, media_type="application/octet-stream", filename=path.name)
+
+
+@agent_router.get("/ai-artifacts/{token}")
+async def download_artifact(token: str, authorization: str = Header(default="")):
+    """Descarga one-shot del artefacto por el agente seleccionado.
+
+    La credencial del agente se valida con el helper de app; el token de
+    artefacto queda atado a ese node_id y vence.
+    """
+    m = _app()
+    agent = m._agent_auth(authorization)
+    token_hash = ai_spec.hash_api_key(token)
+    with m.db() as c:
+        row = c.execute(
+            "SELECT * FROM ai_endpoint_artifacts WHERE token_hash=?", (token_hash,)
+        ).fetchone()
+    if not row or row["expires_at"] < _now():
+        raise HTTPException(404, "artefacto no encontrado o vencido")
+    if row["node_id"] != agent["node_id"]:
+        raise HTTPException(403, "artefacto de otro nodo")
+    path = Path(row["path"])
+    if not path.is_file():
+        raise HTTPException(404, "artefacto no disponible")
+    # Expiración efectiva del registro; no se borra el archivo del catálogo.
+    with m.db() as c:
+        c.execute("DELETE FROM ai_endpoint_artifacts WHERE token_hash=?", (token_hash,))
+    return FileResponse(path, media_type="application/octet-stream", filename=path.name)
+
+
+async def _create_impl(body: EndpointCreate, client: dict):
+    m = _app()
+    try:
+        registry = _load_registry()
+        spec = registry.get(body.image_id)
+    except ai_spec.ManifestError as e:
+        raise HTTPException(503, f"registro de imágenes inválido: {e}")
+    except KeyError:
+        raise HTTPException(404, f"imagen {body.image_id!r} no está en el manifiesto")
+    if spec.visibility == "private" and client.get("role") != "admin":
+        raise HTTPException(403,
+                          f"la imagen {spec.id!r} es privada; sólo los admins pueden desplegarla")
+    try:
+        name = ai_spec.validate_endpoint_name(body.name) if body.name else \
+            ai_spec.default_endpoint_name(spec.id, secrets.token_hex(3))
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+
+    autostop = body.autostop_minutes
+    if autostop is None:
+        autostop = spec.autostop_minutes or DEFAULT_AUTOSTOP_MINUTES
+
+    endpoint_id = _new_id()
+    key = ai_spec.new_api_key()
+    now = _now()
+    try:
+        with m.db() as c:
+            c.execute(
+                """INSERT INTO ai_endpoints
+                   (id, client_id, name, image_id, image, engine, model, api, port,
+                    cpu, ram_mb, disk_gb, gpu, gpu_model, api_key_hash, status,
+                    autostop_minutes, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'provisioning',
+                           ?, ?, ?)""",
+                (endpoint_id, client["id"], name, spec.id, spec.image, spec.engine,
+                 spec.model, spec.api, spec.port, spec.cpu, spec.ram_mb, spec.disk_gb,
+                 spec.gpu, spec.gpu_model, ai_spec.hash_api_key(key), autostop, now, now),
+            )
+    except Exception as e:
+        if "UNIQUE" in str(e):
+            raise HTTPException(409, f"ya existe un AI endpoint llamado {name!r}")
+        raise
+
+    # Reservar y crear la VM GPU existente de nubecita.  POST /vm aplica cuota,
+    # saldo, placement y GPU; el engine se arranca dentro de ella por cloud-init.
+    vm_name = re.sub(r"[^a-z0-9-]+", "-", f"ai-{name}-{endpoint_id[:6]}".lower()).strip("-")[:60]
+    vm_body = m.VMCreate(
+        cpu=max(1, int(spec.cpu)),
+        ram_gb=max(1, (int(spec.ram_mb) + 1023) // 1024),
+        disk_gb=max(int(spec.disk_gb), 8 if spec.gpu else 1),
+        name=vm_name,
+        image=os.environ.get("NUBECITA_AI_VM_IMAGE", "ubuntu-24.04"),
+        gpu=bool(spec.gpu),
+        gpu_model=spec.gpu_model or "",
+        interruptible=False,
+        template="ubuntu-24.04",
+        ssh_keys=[],
+    )
+    vmid = 0
+    try:
+        ctx_token = m.AI_VM_CONTEXT.set({
+            "managed_by": f"ai:{endpoint_id}",
+            "ai_endpoint_id": endpoint_id,
+        })
+        try:
+            created = await m.create_vm(client=client, body=vm_body)
+        finally:
+            m.AI_VM_CONTEXT.reset(ctx_token)
+        vmid = int(created.get("vmid") or 0)
+        if not vmid:
+            raise RuntimeError(f"respuesta de create_vm sin vmid: {created}")
+        with m.db() as c:
+            resource = c.execute(
+                "SELECT node_id FROM resources WHERE kind='vm' AND ref_id=?",
+                (str(vmid),),
+            ).fetchone()
+        node_id = resource["node_id"] if resource else ""
+        _update_endpoint(endpoint_id, node_id=node_id, host_port=int(spec.port), vmid=vmid)
+    except Exception as e:
+        detail = getattr(e, "detail", None) or str(e)
+        status_code = getattr(e, "status_code", 500)
+        log.exception("AI endpoint %s: no se pudo crear la VM", endpoint_id)
+        with m.db() as c:
+            if not vmid:
+                c.execute("DELETE FROM ai_endpoints WHERE id=?", (endpoint_id,))
+        _update_endpoint(endpoint_id, status="failed", error=str(detail)[:500])
+        _set_resource_state(endpoint_id, "failed", reason=str(detail)[:200])
+        raise HTTPException(status_code, f"no se pudo desplegar el AI endpoint: {detail}")
+
+    with m.db() as c:
+        fresh = c.execute("SELECT * FROM ai_endpoints WHERE id=?", (endpoint_id,)).fetchone()
+    return _serialize(dict(fresh), include_key=key)
+
+
+async def _list_impl(client: dict):
+    m = _app()
+    with m.db() as c:
+        if client.get("role") == "admin":
+            rows = c.execute("SELECT * FROM ai_endpoints ORDER BY created_at DESC").fetchall()
+        else:
+            rows = c.execute(
+                "SELECT * FROM ai_endpoints WHERE client_id=? ORDER BY created_at DESC",
+                (client["id"],),
+            ).fetchall()
+    return {"endpoints": [_serialize(dict(r)) for r in rows]}
+
+
+async def _get_impl(endpoint_id: str, client: dict):
+    return _serialize(_row_for_user(endpoint_id, client))
+
+
+async def _stop_impl(endpoint_id: str, client: dict):
+    row = _row_for_user(endpoint_id, client)
+    if row["status"] == "stopped":
+        return _serialize(row)
+    if row["status"] not in ("running", "provisioning"):
+        raise HTTPException(409, f"no se puede detener un endpoint en estado {row['status']}")
+
+    if row["status"] == "provisioning":
+        # El worker de create_vm consulta este estado y cierra la VM como
+        # stopped sin destruir su disco.  No tocamos resources directamente:
+        # compite con la transición CAS del provisioning.
+        _update_endpoint(endpoint_id, status="stopped")
+    else:
+        vmid = int(row["vmid"] or 0)
+        if vmid:
+            try:
+                await _app().client_vm_stop(vmid, {"id": row["client_id"]})
+            except Exception as e:
+                detail = getattr(e, "detail", None) or str(e)
+                status_code = getattr(e, "status_code", 502)
+                # Si la VM no responde no marcamos stopped: el estado físico es
+                # incierto y billing debe seguir protegiendo el saldo.
+                raise HTTPException(status_code, f"no se pudo detener el AI endpoint: {detail}")
+        elif row["node_id"]:
+            # Compatibilidad con endpoints del MVP viejo (contenedor en host).
+            try:
+                await _legacy_agent_command(row["node_id"], "stop", {"endpoint_id": endpoint_id})
+            except Exception as e:
+                raise HTTPException(502, f"no se pudo detener el AI endpoint: {e}")
+        _update_endpoint(endpoint_id, status="stopped")
+        _set_resource_state(endpoint_id, "stopped", gpu_mapping="")
+    with _app().db() as c:
+        fresh = c.execute("SELECT * FROM ai_endpoints WHERE id=?", (endpoint_id,)).fetchone()
+    return _serialize(dict(fresh))
+
+
+async def _delete_impl(endpoint_id: str, client: dict):
+    row = _row_for_user(endpoint_id, client)
+    if row["status"] == "deleted":
+        return {"id": endpoint_id, "status": "deleted"}
+    vmid = int(row["vmid"] or 0)
+    if vmid:
+        try:
+            # delete_vm destruye la VM, libera GPU y borra facturación.  Para
+            # provisioning usa el camino CAS 'deleting' del worker.
+            await _app().delete_vm(vmid, {"id": row["client_id"]})
+        except Exception as e:
+            detail = getattr(e, "detail", None) or str(e)
+            status_code = getattr(e, "status_code", 502)
+            if status_code != 404:
+                raise HTTPException(status_code, f"no se pudo borrar el AI endpoint: {detail}")
+    elif row["node_id"]:
+        # Compatibilidad con endpoints heredados.
+        try:
+            await _legacy_agent_command(row["node_id"], "delete", {"endpoint_id": endpoint_id})
+        except Exception as e:
+            raise HTTPException(502, f"no se pudo borrar el AI endpoint: {e}")
+    _update_endpoint(endpoint_id, status="deleted", host_port=0)
+    _set_resource_state(endpoint_id, "deleted", gpu_mapping="")
+    with _app().db() as c:
+        c.execute("DELETE FROM credit_billing WHERE ref_key=?",
+                  (f"ai_endpoint:{endpoint_id}",))
+        # Borrado real del registro: libera el nombre para volver a crearlo.
+        # La fila histórica de resources se conserva para auditoría.
+        c.execute("DELETE FROM ai_endpoints WHERE id=?", (endpoint_id,))
+    return {"id": endpoint_id, "status": "deleted"}
+
+
+async def stop_for_billing(endpoint_id: str) -> None:
+    """Callback de credit_billing_loop cuando el saldo no alcanza."""
+    m = _app()
+    with m.db() as c:
+        row_query = c.execute("SELECT * FROM ai_endpoints WHERE id=?", (endpoint_id,)).fetchone()
+    if not row_query or row_query["status"] != "running":
+        return
+    await _stop_impl(endpoint_id, {"id": row_query["client_id"], "role": "admin"})
+
+
+async def stop_for_vm(vmid: int) -> None:
+    """Stop por billing/autostop de la VM administrada de un endpoint."""
+    with _app().db() as c:
+        row = c.execute("SELECT * FROM ai_endpoints WHERE vmid=?", (int(vmid),)).fetchone()
+    if not row or row["status"] != "running":
+        return
+    await _stop_impl(row["id"], {"id": row["client_id"], "role": "admin"})
+
+
+async def autostop_once() -> int:
+    """Detiene endpoints sin tráfico por más que su ventana de autostop."""
+    m = _app()
+    now = _now()
+    with m.db() as c:
+        rows = [dict(r) for r in c.execute(
+            """SELECT * FROM ai_endpoints
+               WHERE status='running' AND autostop_minutes > 0
+                 AND COALESCE(last_request_at, created_at) + autostop_minutes * 60 < ?""",
+            (now,),
+        ).fetchall()]
+    stopped = 0
+    for row in rows:
+        try:
+            await _stop_impl(row["id"], {"id": row["client_id"], "role": "admin"})
+            stopped += 1
+            log.info("AI endpoint %s detenido por inactividad", row["id"])
+        except Exception as e:
+            log.warning("AI endpoint %s: autostop falló: %s", row["id"], e)
+    return stopped
+
+
+async def autostop_loop() -> None:
+    while True:
+        try:
+            await asyncio.sleep(30)
+            await autostop_once()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.error("ai_autostop_loop: %s", e)
+
+
+def install(app_module) -> None:
+    """Registra esquema, rutas y worker en la app FastAPI de nubecita."""
+    global _m
+    _m = app_module
+    m = app_module
+
+    with m.db() as c:
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS ai_endpoints (
+                id TEXT PRIMARY KEY,
+                client_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                image_id TEXT NOT NULL,
+                image TEXT NOT NULL,
+                engine TEXT NOT NULL DEFAULT '',
+                model TEXT NOT NULL DEFAULT '',
+                api TEXT NOT NULL DEFAULT 'responses',
+                port INTEGER NOT NULL DEFAULT 8080,
+                node_id TEXT NOT NULL DEFAULT '',
+                host_port INTEGER NOT NULL DEFAULT 0,
+                cpu INTEGER NOT NULL DEFAULT 1,
+                ram_mb INTEGER NOT NULL DEFAULT 1024,
+                disk_gb INTEGER NOT NULL DEFAULT 10,
+                gpu INTEGER NOT NULL DEFAULT 0,
+                gpu_model TEXT NOT NULL DEFAULT '',
+                api_key_hash TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'provisioning',
+                error TEXT NOT NULL DEFAULT '',
+                autostop_minutes INTEGER NOT NULL DEFAULT 15,
+                last_request_at REAL,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL,
+                UNIQUE (client_id, name)
+            )
+        """)
+        c.execute("""
+            CREATE INDEX IF NOT EXISTS idx_ai_endpoints_client
+            ON ai_endpoints (client_id, status)
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS ai_endpoint_artifacts (
+                token_hash TEXT PRIMARY KEY,
+                node_id TEXT NOT NULL,
+                path TEXT NOT NULL,
+                expires_at REAL NOT NULL
+            )
+        """)
+        c.execute("""
+            CREATE INDEX IF NOT EXISTS idx_ai_artifacts_expiry
+            ON ai_endpoint_artifacts (expires_at)
+        """)
+        # Migraciones aditivas para DBs creadas por el MVP anterior.
+        ai_cols = {r[1] for r in c.execute("PRAGMA table_info(ai_endpoints)").fetchall()}
+        if "vmid" not in ai_cols:
+            c.execute("ALTER TABLE ai_endpoints ADD COLUMN vmid INTEGER NOT NULL DEFAULT 0")
+        if "upstream_host" not in ai_cols:
+            c.execute("ALTER TABLE ai_endpoints ADD COLUMN upstream_host TEXT NOT NULL DEFAULT ''")
+        c.execute("""
+            CREATE INDEX IF NOT EXISTS idx_ai_endpoints_key
+            ON ai_endpoints (client_id, api_key_hash, status)
+        """)
+
+    # Rutas con la dependencia de autenticación real de nubecita.  Se definen
+    # wrappers en vez de Depends(lambda) para que OpenAPI/TestClient funcionen
+    # exactamente igual que el resto de los endpoints.
+    auth_dep = Depends(m.current_client)
+
+    async def images_route(client=auth_dep):
+        try:
+            registry = _load_registry()
+            return {"images": [_image_public(registry.images[k]) for k in sorted(registry.images)]}
+        except ai_spec.ManifestError as e:
+            raise HTTPException(503, f"registro de imágenes inválido: {e}")
+
+    async def create_route(body: EndpointCreate, client=auth_dep):
+        return await _create_impl(body, client)
+
+    async def list_route(client=auth_dep):
+        return await _list_impl(client)
+
+    async def get_route(endpoint_id: str, client=auth_dep):
+        return await _get_impl(endpoint_id, client)
+
+    async def stop_route(endpoint_id: str, client=auth_dep):
+        return await _stop_impl(endpoint_id, client)
+
+    async def delete_route(endpoint_id: str, client=auth_dep):
+        return await _delete_impl(endpoint_id, client)
+
+    # Quita los placeholders declarados arriba y monta las implementaciones.
+    for route in list(router.routes):
+        if getattr(route, "path", "") in {
+            "/ai/images", "/ai/endpoints", "/ai/endpoints/{endpoint_id}",
+            "/ai/endpoints/{endpoint_id}/stop",
+        }:
+            router.routes.remove(route)
+    router.add_api_route("/ai/images", images_route, methods=["GET"])
+    router.add_api_route("/ai/endpoints", create_route, methods=["POST"], status_code=201)
+    router.add_api_route("/ai/endpoints", list_route, methods=["GET"])
+    router.add_api_route("/ai/endpoints/{endpoint_id}", get_route, methods=["GET"])
+    router.add_api_route("/ai/endpoints/{endpoint_id}/stop", stop_route, methods=["POST"])
+    router.add_api_route("/ai/endpoints/{endpoint_id}", delete_route, methods=["DELETE"])
+    m.app.include_router(router)
+    m.app.include_router(agent_router, prefix="/agent")
+
+    @m.app.on_event("startup")
+    async def _start_ai_autostop():
+        m.app.state.ai_autostop_task = asyncio.create_task(autostop_loop())
+
+    log.info("AI endpoints habilitados (registry=%s)", _registry_root())

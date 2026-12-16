@@ -614,7 +614,7 @@ class ProxmoxDriver:
         """Clona una VM QEMU desde un template."""
         return await self._post(f"/nodes/{self._node_name}/qemu/{template_vmid}/clone", {
             "newid": str(new_vmid), "full": "1", "target": self._node_name,
-            "name": name[:15]
+            "name": re.sub(r"-+$", "", (name or "")[:15]) or f"vm{new_vmid}"
         })
     
     async def configure_qemu(self, vmid: int, data: dict) -> dict:

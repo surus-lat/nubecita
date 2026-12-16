@@ -30,6 +30,7 @@ import subprocess
 import urllib.request
 import urllib.error
 from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Optional
 
 import threading
@@ -48,6 +49,7 @@ import federation # federación P2P entre nubecitas (W7)
 import tunnel     # túnel SSH/TCP saliente sobre WebSocket para agentes (F2)
 import containers # drivers de contenedores sin dependencia obligatoria de Nomad
 import drivers.incus
+import ai_endpoints_backend  # AI endpoints (imágenes autocontenidas, OpenAI-compatible)
 import proxy      # proxy L7 dinámico con Caddy para servicios elásticos
 import federation_config  # config loader para federación por dominio
 import federation_proxy   # proxy HTTP para backends federados
@@ -131,6 +133,16 @@ GPU_VENDOR = "0x10de"          # NVIDIA
 GPU_DISK_STORAGE = os.environ.get("GPU_DISK_STORAGE", "INTELSSD0")
 GPU_TEMPLATE_VID = int(os.environ.get("GPU_TEMPLATE_VID", "9100"))  # template QEMU base para linked clones (9100 ya trae driver NVIDIA + dkms)
 GPU_MAP_PREFIX = "cloud-gpu"   # IDs de mapping PCI del servicio (se distinguen de los manuales)
+
+# Contexto interno de alta de VM.  Lo setea ai_endpoints_backend antes de llamar
+# a create_vm(); permite marcar la VM como administrada sin exponer un campo
+# peligroso en el body público de POST /vm.
+AI_VM_CONTEXT: ContextVar[Optional[dict]] = ContextVar("nubecita_ai_vm", default=None)
+
+
+def _managed_by_from_context() -> str:
+    ctx = AI_VM_CONTEXT.get() or {}
+    return str(ctx.get("managed_by") or "")
 
 def service_key_pub() -> str:
     try:
@@ -375,7 +387,7 @@ async def credit_billing_loop():
                 except Exception as e:
                     log.error(f"reconcile orphan provisioning falló: {e}")
             with db() as c:
-                rows = c.execute("SELECT * FROM resources WHERE kind IN ('vm','container') AND status='running'").fetchall()
+                rows = c.execute("SELECT * FROM resources WHERE kind IN ('vm','container','ai_endpoint') AND status='running'").fetchall()
             for r in rows:
                 ref_key = f"{r['kind']}:{r['ref_id']}"
                 with db() as c:
@@ -397,6 +409,13 @@ async def credit_billing_loop():
                                           _gpu_units(r),
                                           r["gpu_model"] if "gpu_model" in r.keys() else "",
                                           interruptible=is_interruptible) * dt / 3600
+                elif r["kind"] == "ai_endpoint":
+                    # AI endpoints usan el mismo costo por recursos/hora que el
+                    # resto de nubecita (incluida GPU si la tienen asignada).
+                    cost = vm_hourly_cost(r["cpu"] or 0, r["ram_mb"] or 0,
+                                          r["disk_gb"] or 0, _gpu_units(r),
+                                          r["gpu_model"] if "gpu_model" in r.keys() else "",
+                                          is_interruptible) * dt / 3600
                 else:  # container
                     cost = vm_hourly_cost(r["cpu"], r["ram_mb"], 0, 0, "", False) * dt / 3600
                 if cost <= 0:
@@ -418,6 +437,23 @@ async def credit_billing_loop():
                               (username, -cost, f"billing {r['kind']}:{r['ref_id']} {int(dt)}s"))
                 # A-14: si saldo agotado, primero stop FÍSICO, después transición
                 if bal <= 0:
+                    managed_by = r["managed_by"] if "managed_by" in r.keys() else ""
+                    if r["kind"] == "vm" and str(managed_by).startswith("ai:"):
+                        # La VM es el soporte físico de un AI endpoint: el
+                        # backend del endpoint hace el stop y mantiene ambas
+                        # filas coherentes (recursos + ai_endpoints).
+                        try:
+                            await ai_endpoints_backend.stop_for_vm(int(r["ref_id"]))
+                        except Exception as e:
+                            log.error(f"no se pudo detener AI endpoint de VM {r['ref_id']}: {e}")
+                        continue
+                    if r["kind"] == "ai_endpoint":
+                        # Stop físico del endpoint y recién después transición.
+                        try:
+                            await ai_endpoints_backend.stop_for_billing(r["ref_id"])
+                        except Exception as e:
+                            log.error(f"no se pudo detener AI endpoint {r['ref_id']}: {e}")
+                        continue
                     vmid = int(r['ref_id'])
                     # W2.5: usar driver del nodo del recurso
                     drv = _driver_for_resource(r)
@@ -856,6 +892,10 @@ def _init_db():
         conn.execute("ALTER TABLE resources ADD COLUMN status_reason TEXT")
     if "gone_sweep_count" not in cols:
         conn.execute("ALTER TABLE resources ADD COLUMN gone_sweep_count INTEGER DEFAULT 0")
+    # Marcador de VMs administradas por otro producto (AI endpoints).  No se
+    # expone en el body público de POST /vm: lo setea AI_VM_CONTEXT.
+    if "managed_by" not in cols:
+        conn.execute("ALTER TABLE resources ADD COLUMN managed_by TEXT NOT NULL DEFAULT ''")
     # W6: columna interruptible (default 0 = False)
     if "interruptible" not in cols:
         conn.execute("ALTER TABLE resources ADD COLUMN interruptible INTEGER NOT NULL DEFAULT 0")
@@ -1468,8 +1508,8 @@ def _usage(client_id: str) -> dict:
             out["vm_cpu"]=r["cpu"] or 0; out["vm_ram"]=r["ram"] or 0
             out["vm_disk"]=r["disk"] or 0; out["vms"]=r["n"]
         else:
-            out["c_cpu"]=r["cpu"] or 0; out["c_ram"]=r["ram"] or 0
-            out["c_disk"]=r["disk"] or 0; out["containers"]=r["n"]
+            out["c_cpu"] += r["cpu"] or 0; out["c_ram"] += r["ram"] or 0
+            out["c_disk"] += r["disk"] or 0; out["containers"] += r["n"]
     return out
 
 def _check_vm_quota(client: dict, cpu: int, ram_gb: int, disk_gb: int):
@@ -1503,6 +1543,23 @@ def _row_node_id(row) -> str:
         return (row["node_id"] if "node_id" in row.keys() else None) or "pve-1"
     except Exception:
         return "pve-1"
+
+
+def _vm_api_kind(row) -> str:
+    """API de una VM del ledger.
+
+    En Proxmox el tipo no se puede inferir sólo de gpu_mapping: una VM QEMU
+    puede no tener GPU. Los AI endpoints son QEMU aunque corran sin GPU.
+    """
+    try:
+        keys = row.keys()
+        if "gpu_mapping" in keys and row["gpu_mapping"]:
+            return "qemu"
+        if "managed_by" in keys and str(row["managed_by"] or "").startswith("ai:"):
+            return "qemu"
+    except Exception:
+        pass
+    return "lxc"
 
 
 def _require_supported_node(row, vmid) -> None:
@@ -3238,7 +3295,7 @@ def admin_list_resources():
         live = None
         if d["kind"] == "vm" and d["status"] != "deleted":
             try:
-                vkind = "qemu" if d.get("gpu_mapping") else "lxc"
+                vkind = _vm_api_kind(d)
                 node_id = _row_node_id(d)
                 live = _pve_vm_status(int(d["ref_id"]), vkind, node_id).get("status")
             except Exception:
@@ -3349,12 +3406,12 @@ async def _admin_vm_action(vmid: int, action: str, client_id: str | None = None)
     # client_id: scoping de ownership — si se pasa, la VM debe ser de ese cliente
     with db() as c:
         if client_id is not None:
-            row = c.execute("SELECT gpu_mapping, node_id, status FROM resources WHERE client_id=? AND kind='vm' AND ref_id=? AND status NOT IN ('deleted','failed') LIMIT 1",
+            row = c.execute("SELECT gpu_mapping, node_id, status, managed_by FROM resources WHERE client_id=? AND kind='vm' AND ref_id=? AND status NOT IN ('deleted','failed') LIMIT 1",
                             (client_id, str(vmid))).fetchone()
             if not row:
                 raise HTTPException(404, "VM no existe o no te pertenece")
         else:
-            row = c.execute("SELECT gpu_mapping, node_id, status FROM resources WHERE kind='vm' AND ref_id=? AND status NOT IN ('deleted','failed') LIMIT 1",
+            row = c.execute("SELECT gpu_mapping, node_id, status, managed_by FROM resources WHERE kind='vm' AND ref_id=? AND status NOT IN ('deleted','failed') LIMIT 1",
                             (str(vmid),)).fetchone()
     # FIX caos 29/11: stop/start sobre una fila 'deleting' (DELETE en pleno
     # provisioning) resucitaba la VM: el UPDATE final la ponía 'running' y
@@ -3366,7 +3423,7 @@ async def _admin_vm_action(vmid: int, action: str, client_id: str | None = None)
 
     # W2.5: usar driver del nodo del recurso
     drv = _driver_for_resource(row) if row else _driver_for_node("pve-1")
-    api = "qemu" if (row and row["gpu_mapping"]) else "lxc"
+    api = _vm_api_kind(row) if row else "lxc"
     try:
         st = await drv.status(vmid, api)
         cur = st.get("status")
@@ -3383,7 +3440,7 @@ async def _admin_vm_action(vmid: int, action: str, client_id: str | None = None)
     with db() as c:
         res = c.execute("SELECT * FROM resources WHERE kind='vm' AND ref_id=? AND status NOT IN ('deleted','failed') LIMIT 1",
                         (str(vmid),)).fetchone()
-    if res and _user_credits(res["client_id"]) <= 0:
+    if action == "start" and res and _user_credits(res["client_id"]) <= 0:
         raise HTTPException(402, "el cliente no tiene créditos; hacé un top-up antes de arrancar la VM")
     # Ejecutar la acción
     try:
@@ -3453,7 +3510,7 @@ async def admin_force_delete_resource(kind: str, ref_id: str):
     try:
         if kind == "vm":
             gmap = r["gpu_mapping"] if "gpu_mapping" in r.keys() else None
-            api = "qemu" if gmap else "lxc"
+            api = _vm_api_kind(r)
             # garantia de borrado: detecta kind real, detiene, destruye y
             # VERIFICA que desaparecio de PVE (sube 502 si no) — nunca tragar
             # el error y marcar deleted sobre una VM viva (bug 24/10).
@@ -4801,7 +4858,9 @@ async def _provision_vm_from_job(job: dict, payload: dict, owner: str = None):
 
     # Llamar a _provision_vm_bg que ya tiene toda la lógica
     await _provision_vm_bg(client_id, vmid, name, ip, host_id, is_gpu, mapping_id, BodyProxy(),
-                          {"id": node_id}, can_commit=can_commit)
+                          {"id": node_id}, can_commit=can_commit,
+                          ai_endpoint_id=payload.get("ai_endpoint_id", ""),
+                          managed_by=payload.get("managed_by", ""))
 
 
 async def _reconcile_orphan_provisioning(log):
@@ -5056,8 +5115,13 @@ fi
     )
 
 async def _create_qemu_gpu_vm(vmid: int, client: dict, body: VMCreate,
-                             name: str, ip: str, mapping_id: str, node_id: str = "pve-1") -> str:
-    """Crea una QEMU con GPU passthrough (mapping) + cloud-init. W2.5: usa driver."""
+                              name: str, ip: str, mapping_id: str, node_id: str = "pve-1",
+                              user_data: str = "") -> str:
+    """Crea una QEMU de VM (con GPU passthrough si hay mapping) + cloud-init.
+
+    Las VMs de AI endpoint también son QEMU aunque la imagen no pida GPU; en
+    ese caso se omite hostpci0.
+    """
     drv = _driver_for_node(node_id)
 
     # 1) clone linked del template QEMU base (queda detenida)
@@ -5125,22 +5189,23 @@ async def _create_qemu_gpu_vm(vmid: int, client: dict, body: VMCreate,
     except drivers.DriverError as e:
         raise HTTPException(e.status_code, e.detail)
 
-    # 2b) GPU + sizing
+    # 2b) GPU + sizing. Sin mapping (AI endpoint CPU) sólo se configura sizing.
     gpu_data = {
-        "hostpci0": f"mapping={mapping_id},rombar=0",
         "cores": str(body.cpu), "memory": str(body.ram_gb * 1024), "cpu": "host",
     }
+    wait_cfg = {"cores": str(body.cpu), "memory": str(body.ram_gb * 1024)}
+    if mapping_id:
+        gpu_data["hostpci0"] = f"mapping={mapping_id},rombar=0"
+        wait_cfg["hostpci0"] = f"mapping={mapping_id}"
     try:
         await drv.configure_qemu(vmid, gpu_data)
-        await drv.wait_config(vmid, {"hostpci0": f"mapping={mapping_id}",
-                                      "cores": str(body.cpu),
-                                      "memory": str(body.ram_gb * 1024)})
+        await drv.wait_config(vmid, wait_cfg)
     except drivers.DriverError as e:
         raise HTTPException(e.status_code, e.detail)
 
     # 3a) user-data cloud-init
     try:
-        await drv.configure_qemu(vmid, {"cloudinit": _gpu_cloudinit_user_data()})
+        await drv.configure_qemu(vmid, {"cloudinit": user_data or _gpu_cloudinit_user_data()})
     except drivers.DriverError:
         pass
 
@@ -5249,11 +5314,12 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
         raise HTTPException(400, f"la plantilla {tpl_id} requiere gpu=true")
     _check_vm_quota(client, body.cpu, body.ram_gb, body.disk_gb)
     is_gpu = bool(body.gpu)
-    # GPU: la VM arranca del template 9100 (disco 8G con driver incluido) y
-    # PVE NO permite achicar un qcow2 ("shrinking disks is not supported").
-    # Menos de 8G daría drift (VM con 8G reales, ledger facturando menos).
-    if is_gpu and body.disk_gb < 8:
-        raise HTTPException(400, "las VMs con GPU arrancan desde un template de 8GB "
+    is_managed_ai = _managed_by_from_context().startswith("ai:")
+    # Los AI endpoints siempre corren en QEMU (aunque su imagen no pida GPU).
+    is_qemu_vm = is_gpu or is_managed_ai
+    # GPU y AI usan el template QEMU de 8G: no se puede achicar el disco.
+    if is_qemu_vm and body.disk_gb < 8:
+        raise HTTPException(400, "las VMs con GPU o AI endpoints arrancan desde un template de 8GB "
                                  "(incluye el driver) y no se puede achicar el disco: "
                                  "elegí 8GB o más")
     if is_gpu:
@@ -5332,7 +5398,7 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
     # F-027 (10/12): 3→6 intentos — bajo concurrencia alta (caos) los 3 intentos
     # chocaban con filas en transición y devolvían 409 falso pese a haber vmid libres.
     for _attempt in range(6):
-        vmid = await _next_vmid(kind="qemu" if is_gpu else "lxc", node_id=node["id"])
+        vmid = await _next_vmid(kind="qemu" if is_qemu_vm else "lxc", node_id=node["id"])
         name = _sanitename(body.name, f"vm-{client['id']}-{vmid}")
         ip = f"{VM_NET_PREFIX}.{vmid - VM_ID_BASE + 2}/24"
         host_id = _gen_host_id()
@@ -5405,12 +5471,12 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
                     # A-4: INSERT atómico (también verifica vmid único)
                     # W6: incluye columna interruptible
                     cur = c.execute(
-                        "INSERT INTO resources (client_id, kind, ref_id, name, cpu, ram_mb, disk_gb, status, host_id, gpu_mapping, gpu_model, node_id, interruptible) "
-                        "SELECT ?,?,?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS ("
+                        "INSERT INTO resources (client_id, kind, ref_id, name, cpu, ram_mb, disk_gb, status, host_id, gpu_mapping, gpu_model, node_id, interruptible, managed_by) "
+                        "SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS ("
                         "  SELECT 1 FROM resources WHERE kind='vm' AND ref_id=? AND status NOT IN ('deleted','failed'))",
                         (client["id"], "vm", str(vmid), name, body.cpu, body.ram_gb*1024, body.disk_gb,
                          "provisioning", host_id, mapping_id, gpu_model, node["id"],
-                         1 if body.interruptible else 0, str(vmid)))
+                         1 if body.interruptible else 0, _managed_by_from_context(), str(vmid)))
                     if cur.rowcount:
                         # FIX red team 30/11: al reciclar un vmid quedaba la fila vieja de
                         # credit_billing (last_billed_at atrasado) y la primera factura del
@@ -5437,6 +5503,8 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
                                 "image": body.image,
                                 "gpu_model": body.gpu_model or "",
                                 "ssh_keys": _normalize_ssh_keys(getattr(body, "ssh_keys", None)),
+                                "managed_by": _managed_by_from_context(),
+                                "ai_endpoint_id": (AI_VM_CONTEXT.get() or {}).get("ai_endpoint_id", ""),
                             }
                         )
                         inserted = True
@@ -5482,7 +5550,8 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
 
 async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
                            host_id: str, is_gpu: bool, mapping_id: str, body: VMCreate,
-                           node: dict = None, can_commit: callable = None):
+                           node: dict = None, can_commit: callable = None,
+                           ai_endpoint_id: str = "", managed_by: str = ""):
     """Trabajo real de la creación (background). Actualiza status en el ledger:
     'provisioning' → 'running' | 'failed'. W2.5: recibe el nodo.
 
@@ -5504,19 +5573,43 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
         node = {"id": node_id}
     ssh_url = None
     ok = False
+    ai_stop_requested = False
+    ai_bootstrap = None
+    ai_backend = None
+    if ai_endpoint_id:
+        # Import perezoso: ai_endpoints_backend importa app en runtime.
+        import ai_endpoints_backend as _aib
+        ai_backend = _aib
+        ai_bootstrap = ai_backend._prepare_vm_bootstrap(ai_endpoint_id)
     try:
         drv = _driver_for_node(node["id"])
-        if is_gpu and getattr(drv, "kind", "pve") == "pve":
+        if (is_gpu or ai_endpoint_id) and getattr(drv, "kind", "pve") == "pve":
+            # En Proxmox, GPU y AI endpoints son VMs QEMU. Un AI endpoint CPU
+            # no debe caer en el camino LXC aunque no tenga gpu_mapping.
             try:
                 await _sshgw_local_setup(vmid, host_id)
             except Exception:
                 pass
-            observed = await _create_qemu_gpu_vm(vmid, client, body, name, ip, mapping_id)
+            observed = await _create_qemu_gpu_vm(
+                vmid, client, body, name, ip, mapping_id,
+                node_id=node["id"],
+                user_data=((ai_bootstrap or {}).get("user_data", "")
+                           or ("" if ai_endpoint_id else _gpu_cloudinit_user_data())),
+            )
             try:
                 cf_set_ssh_host(host_id, sshgw_port(vmid))
                 ssh_url = f"ssh {host_id}@{SSH_DOMAIN}"
             except HTTPException:
                 pass
+            if ai_bootstrap:
+                ready = await ai_backend._prepare_and_wait_ai_vm(
+                    ai_endpoint_id, node["id"], int(ai_bootstrap["port"]),
+                    upstream_host=ip.split("/")[0],
+                    bootstrap=ai_bootstrap,
+                )
+                if not ready:
+                    ai_stop_requested = True
+                    observed = "stopped"
         else:
             # W5.1: dispatch por capacidad del driver (incluye VMs con GPU en nodos agent)
 
@@ -5635,11 +5728,26 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
                     "gpu_model": body.gpu_model or "",
                     "mapping_id": mapping_id,
                 }
+                if ai_bootstrap:
+                    spec["user_data"] = ai_bootstrap["user_data"]
+                    spec["engine_port"] = int(ai_bootstrap["port"])
+                    spec["engine_host_port"] = ai_backend._vm_engine_host_port(vmid)
                 try:
                     result = await drv.create_vm(spec)
                     observed = result.get("status", "running")
                 except drivers.DriverError as e:
                     raise HTTPException(e.status_code, e.detail)
+                if ai_bootstrap:
+                    ready = await ai_backend._prepare_and_wait_ai_vm(
+                        ai_endpoint_id, node["id"],
+                        int(spec.get("engine_host_port") or ai_bootstrap["port"]),
+                        bootstrap=ai_bootstrap,
+                    )
+                    if ready:
+                        observed = "running"
+                    else:
+                        ai_stop_requested = True
+                        observed = "stopped"
             else:
                 # W2.5: path Proxmox — usa create_lxc (byte-idéntico al código pre-W5.1)
                 data = {
@@ -5697,12 +5805,24 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
                     ssh_url = f"ssh {host_id}@{SSH_DOMAIN}"
                 except HTTPException:
                     pass
-        ok = (observed == "running")
-        if not ok:
-            # F-3: mismo rollback que una excepción (stop+delete en PVE, release
-            # de GPU, sshgw_down). Antes la VM y el mapping PCI quedaban vivos.
-            raise HTTPException(500, f"VM {vmid} no llegó a running (observado: {observed!r})")
-        final_status = "running"
+        if ai_stop_requested:
+            # El usuario pidió stop (o el Engine no quedó healthy) mientras la
+            # VM terminaba de arrancar: detener físicamente la VM antes de
+            # cerrar el ledger. Si no, quedaría una VM corriendo sin facturar.
+            try:
+                await drv.stop(vmid, "qemu" if (is_gpu or ai_endpoint_id) else "lxc")
+            except Exception as e:
+                log.error(f"no se pudo detener VM {vmid} tras stop AI: {e}")
+                raise HTTPException(500, f"no se pudo detener la VM del AI endpoint: {e}")
+            ok = True
+            final_status = "stopped"
+        else:
+            ok = (observed == "running")
+            if not ok:
+                # F-3: mismo rollback que una excepción (stop+delete en PVE, release
+                # de GPU, sshgw_down). Antes la VM y el mapping PCI quedaban vivos.
+                raise HTTPException(500, f"VM {vmid} no llegó a running (observado: {observed!r})")
+            final_status = "running"
     except (HTTPException, httpx.HTTPError, drivers.DriverError, Exception) as e:
         # catch-all: cualquier excepción (httpx.ConnectError del worker caído,
         # etc.) debe cerrar el ciclo — si no, la fila queda 'provisioning'
@@ -5712,12 +5832,12 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
         # W2.5: rollback usando driver
         try:
             drv = _driver_for_node(node["id"])
-            await drv.stop(vmid, "qemu" if is_gpu else "lxc")
+            await drv.stop(vmid, "qemu" if (is_gpu or ai_endpoint_id) else "lxc")
         except (drivers.DriverError, Exception):
             pass
         try:
             drv = _driver_for_node(node["id"])
-            await drv.destroy(vmid, "qemu" if is_gpu else "lxc")
+            await drv.destroy(vmid, "qemu" if (is_gpu or ai_endpoint_id) else "lxc")
         except (drivers.DriverError, Exception):
             pass
         if is_gpu and mapping_id:
@@ -5729,6 +5849,15 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
         except Exception:
             pass
         final_status = "failed"
+        if ai_endpoint_id and ai_backend:
+            try:
+                ai_backend._update_endpoint(ai_endpoint_id, status="failed",
+                                            error=str(detail)[:500])
+                ai_backend._set_resource_state(ai_endpoint_id, "failed",
+                                               node_id=node.get("id", ""),
+                                               reason=str(detail)[:200])
+            except Exception:
+                pass
 
     # H1: Verificar que aún podemos escribir (fence) antes de la escritura final
     if can_commit is not None and not can_commit():
@@ -5763,7 +5892,7 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
         # FIX caos 01/12: no resucitar una fila ya 'deleted': forzar la
         # destruccion real y liberar la GPU (antes quedaba viva en PVE huerfana).
         try:
-            await _pve_ensure_gone("qemu" if is_gpu else "lxc", vmid, node_id=node["id"])
+            await _pve_ensure_gone("qemu" if (is_gpu or ai_endpoint_id) else "lxc", vmid, node_id=node["id"])
         except Exception as e:
             gone_ok = False
             log.error(f"cleanup {cur_status} vm {vmid} en backend falló: {getattr(e, 'detail', e)}")
@@ -5804,6 +5933,9 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
             lifecycle.transition(c, client_id=client_id, kind="vm", ref_id=str(vmid),
                                  event="provision_ok", expected="provisioning", rowid=rid,
                                  extra_set={"gpu_mapping": mapping_id})
+            if ai_stop_requested:
+                lifecycle.transition(c, client_id=client_id, kind="vm", ref_id=str(vmid),
+                                     event="stop", expected="running", rowid=rid)
             # W7.1: actualizar fed_delegations si es una VM federada
             if client_id.startswith("fed:"):
                 tgt = _ssh_target_for_vm(vmid)
@@ -5900,7 +6032,7 @@ async def delete_vm(vmid: int, client: dict = Depends(current_client)):
     host_id = r["host_id"] if "host_id" in r.keys() else None
     gmap = r["gpu_mapping"] if "gpu_mapping" in r.keys() else None
     is_qemu = bool(gmap)
-    api = "qemu" if is_qemu else "lxc"
+    api = _vm_api_kind(r)
     _require_pve_row(r, vmid)
     # FIX caos 27/11: borrar una VM EN PLENO provisioning dejaba zombie —
     # _pve_ensure_gone competia con el alta en PVE (502) y el bg task terminaba
@@ -6858,7 +6990,7 @@ async def refresh_vm_ssh_keys(vmid: int, client: dict = Depends(current_client))
     if not r2 or not r2["ssh_key"]:
         raise HTTPException(400, "no tenés claves SSH cargadas")
     gmap = r["gpu_mapping"] if "gpu_mapping" in r.keys() else None
-    is_qemu = bool(gmap)
+    is_qemu = _vm_api_kind(r) == "qemu"
     ensure_ssh_user(vmid)
     # W2.5: usar driver del nodo del recurso
     drv = _driver_for_resource(r)
@@ -7132,7 +7264,7 @@ async def export_vm(vmid: int, client: dict = Depends(current_client)):
         raise HTTPException(404, "VM no pertenece a este cliente")
     node_id = _row_node_id(r)
     drv = _driver_for_node(node_id)
-    api = "qemu" if (r["gpu_mapping"] if "gpu_mapping" in r.keys() else None) else "lxc"
+    api = _vm_api_kind(r)
     export_fn = getattr(drv, "export_vm", None)
     if not callable(export_fn):
         raise HTTPException(501, f"driver {getattr(drv, 'kind', '')} no soporta export_vm")
@@ -9119,3 +9251,10 @@ async def _start_background_loops():
     asyncio.create_task(credit_billing_loop())
     asyncio.create_task(node_heartbeat_loop())
     asyncio.create_task(fed_usage_report_loop())
+
+
+# AI endpoints: se instala después de que app, auth, scheduler, túnel y DB
+# estén definidos.  El módulo sólo registra rutas/tablas, no reimplementa la
+# plataforma.  Ver ai_endpoints_backend.py y docs/ai-endpoints-backlog.md.
+import sys as _sys
+ai_endpoints_backend.install(_sys.modules[__name__])

@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import signal
 import socket
@@ -27,6 +28,7 @@ import sys
 import threading
 import time
 import urllib.parse
+from urllib.request import Request as _URLRequest, urlopen as _urlopen
 from pathlib import Path
 from typing import Optional, Protocol, Dict, Any, Tuple
 
@@ -471,6 +473,10 @@ class QemuRuntime:
     def ssh_port_for_vm(self, vmid: int) -> int:
         return VM_SSH_BASE_PORT + (int(vmid) - VM_ID_BASE)
 
+    def engine_host_port_for_vm(self, vmid: int) -> int:
+        """Puerto loopback del host donde QEMU publica el Engine de la VM."""
+        return int(self._load_spec(vmid).get("engine_host_port") or 0)
+
     def _vm_path(self, vmid: int) -> Path:
         return self._vm_dir / f"vm-{vmid}"
 
@@ -525,6 +531,14 @@ class QemuRuntime:
         pid_file = str(self._pid_file(vmid))
         qmp_sock = str(self._qmp_socket(vmid))
         ssh_port = self.ssh_port_for_vm(vmid)
+        engine_host_port = int(spec.get("engine_host_port") or 0)
+        engine_guest_port = int(spec.get("engine_port") or 0)
+        netdev = f"user,id=net0,hostfwd=tcp:127.0.0.1:{ssh_port}-:22"
+        if engine_host_port and engine_guest_port:
+            # El Engine corre DENTRO de la VM; sólo exponemos su puerto guest en
+            # un puerto local único del host agente para proxy/túnel.
+            netdev += (f",hostfwd=tcp:127.0.0.1:{engine_host_port}-"
+                       f":{engine_guest_port}")
 
         argv = [
             "qemu-system-x86_64",
@@ -534,7 +548,7 @@ class QemuRuntime:
             "-m", str(ram_mb),
             "-drive", f"file={disk_path},format=qcow2,if=virtio",
             "-cdrom", cloudinit_path,
-            "-netdev", f"user,id=net0,hostfwd=tcp:127.0.0.1:{ssh_port}-:22",
+            "-netdev", netdev,
             "-device", "virtio-net-pci,netdev=net0",
             "-nographic",
             "-pidfile", pid_file,
@@ -568,8 +582,12 @@ class QemuRuntime:
         if isinstance(ssh_keys, str):
             ssh_keys = [k for k in ssh_keys.splitlines() if k.strip()]
 
-        user_data_content = "#cloud-config\n"
+        user_data_content = spec.get("user_data") or ""
+        if not user_data_content:
+            user_data_content = "#cloud-config\n"
         if ssh_keys:
+            if not user_data_content.endswith("\n"):
+                user_data_content += "\n"
             user_data_content += "ssh_authorized_keys:\n"
             for key in ssh_keys:
                 user_data_content += f"  - {key}\n"
@@ -1083,6 +1101,145 @@ def _http_request(method: str, url: str, headers: dict = None, body: dict = None
 # Agent core
 # ═══════════════════════════════════════════════════════════════════════════
 
+def ai_state_dir() -> Path:
+    return Path(os.environ.get(
+        "NUBECITA_AI_STATE_DIR", str(CONFIG_DIR / "ai-endpoints")
+    )).expanduser()
+
+
+def ai_state_path(endpoint_id: str) -> Path:
+    # El id ya viene validado como ep-<hex> del servidor; defensa en profundidad.
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "", endpoint_id)
+    if not safe or safe != endpoint_id:
+        raise ValueError("endpoint_id inválido")
+    return ai_state_dir() / f"{safe}.json"
+
+
+def ai_load_state(endpoint_id: str) -> dict:
+    p = ai_state_path(endpoint_id)
+    if not p.exists():
+        return {}
+    try:
+        data = json.loads(p.read_text())
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def ai_store_state(endpoint_id: str, state: dict) -> None:
+    p = ai_state_path(endpoint_id)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, sort_keys=True))
+    tmp.replace(p)
+
+
+def ai_drop_state(endpoint_id: str) -> None:
+    try:
+        ai_state_path(endpoint_id).unlink()
+    except FileNotFoundError:
+        pass
+
+
+def ai_container_name(endpoint_id: str) -> str:
+    return f"nb-ai-{endpoint_id}"
+
+
+def _ai_allocate_host_port() -> int:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+    finally:
+        s.close()
+
+
+def _ai_sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _ai_download_artifact(server: str, artifact_url: str, credential: str,
+                          sha256: str = "") -> Path:
+    """Descarga el artefacto autorizado desde el servidor nubecita.
+
+    Es una URL relativa al servidor (nunca una URL elegida por el usuario), así
+    que no abre un vector SSRF desde la API pública.
+    """
+    url = server.rstrip("/") + "/" + artifact_url.lstrip("/")
+    fd, tmp_name = tempfile.mkstemp(prefix="nubecita-ai-", suffix=".tar")
+    os.close(fd)
+    tmp = Path(tmp_name)
+    try:
+        req = _URLRequest(url, headers={"Authorization": f"Bearer {credential}"})
+        with _urlopen(req, timeout=300) as resp:
+            with open(tmp, "wb") as out:
+                shutil.copyfileobj(resp, out)
+        if sha256 and _ai_sha256_file(tmp) != sha256.lower():
+            raise RuntimeError("sha256 del artefacto no coincide")
+        return tmp
+    except Exception:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _ai_docker(args: list, timeout: int = 180) -> str:
+    """Ejecuta Docker sin shell y devuelve stdout.  Tests lo reemplazan."""
+    try:
+        proc = subprocess.run(["docker"] + [str(a) for a in args],
+                              capture_output=True, text=True, timeout=timeout)
+    except FileNotFoundError:
+        raise RuntimeError("docker no está instalado en este nodo")
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("docker no respondió a tiempo")
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        raise RuntimeError(detail[:800] or f"docker {args[0]} falló")
+    return proc.stdout.strip()
+
+
+def _ai_docker_ignore(args: list, timeout: int = 120) -> str:
+    try:
+        return _ai_docker(args, timeout)
+    except Exception:
+        return ""
+
+
+def _ai_wait_http_health(host_port: int, health_path: str,
+                         timeout_s: Optional[int] = None) -> None:
+    """Espera a que el motor responda HTTP antes de declarar el endpoint running.
+
+    Cargar un modelo puede tardar minutos; marcar running apenas termina
+    ``docker run`` expondría una API que todavía no acepta conexiones.
+    """
+    if timeout_s is None:
+        timeout_s = int(os.environ.get("NUBECITA_AI_STARTUP_TIMEOUT", "240"))
+    if timeout_s <= 0:
+        return
+    path = health_path if health_path.startswith("/") else "/" + health_path
+    url = f"http://127.0.0.1:{int(host_port)}{path}"
+    deadline = time.monotonic() + timeout_s
+    last = "sin respuesta"
+    while time.monotonic() < deadline:
+        try:
+            with _urlopen(_URLRequest(url, method="GET"), timeout=5) as resp:
+                if 200 <= int(resp.status) < 400:
+                    return
+                last = f"HTTP {resp.status}"
+        except Exception as e:
+            last = str(e)
+        time.sleep(2)
+    raise RuntimeError(
+        f"el motor no pasó el health check {path} en {timeout_s}s: {last}"
+    )
+
+
 class Agent:
     """Agente nubecita que se comunica con el servidor."""
 
@@ -1140,6 +1297,30 @@ class Agent:
                 ports.add(int(port_fn(vid)))
             else:
                 ports.add(VM_SSH_BASE_PORT + (vid - VM_ID_BASE))
+            engine_fn = getattr(self.runtime, "engine_host_port_for_vm", None)
+            if callable(engine_fn):
+                try:
+                    engine_port = int(engine_fn(vid))
+                except Exception:
+                    engine_port = 0
+                if 1024 < engine_port < 65536:
+                    ports.add(engine_port)
+        # Puertos loopback de AI endpoints vivos.  Solo el agente de este nodo
+        # conoce su propia carpeta de estado; el túnel nunca acepta destinos
+        # arbitrarios del cliente.
+        try:
+            for f in ai_state_dir().glob("ep-*.json"):
+                try:
+                    st = json.loads(f.read_text())
+                except Exception:
+                    continue
+                if st.get("stopped"):
+                    continue
+                hp = int(st.get("host_port") or 0)
+                if 1024 < hp < 65536:
+                    ports.add(hp)
+        except Exception:
+            pass
         return ports
 
     def _get_ssh_reach(self, inv: Optional[Dict[str, str]] = None) -> dict:
@@ -1315,13 +1496,47 @@ class Agent:
         return _http_request("POST", self._url("/agent/ack"),
                             headers=self._headers(), body=body)
 
+    def _ai_release_gpu(self, mapping_id: str) -> None:
+        if not mapping_id:
+            return
+        fn = getattr(self.runtime, "release_gpu", None)
+        if callable(fn):
+            try:
+                fn(mapping_id)
+            except Exception:
+                pass
+
+    def ai_endpoint_stop(self, *, endpoint_id: str) -> dict:
+        state = ai_load_state(endpoint_id)
+        if not state:
+            return {"ok": True, "status": "absent"}
+        _ai_docker_ignore(["stop", "-t", "20", ai_container_name(endpoint_id)])
+        self._ai_release_gpu(str(state.get("gpu_mapping") or ""))
+        state["gpu_mapping"] = ""
+        state["stopped"] = True
+        state["stopped_at"] = time.time()
+        ai_store_state(endpoint_id, state)
+        return {"ok": True, "status": "stopped"}
+
+    def ai_endpoint_delete(self, *, endpoint_id: str) -> dict:
+        state = ai_load_state(endpoint_id)
+        _ai_docker_ignore(["rm", "-f", ai_container_name(endpoint_id)])
+        if state:
+            self._ai_release_gpu(str(state.get("gpu_mapping") or ""))
+        ai_drop_state(endpoint_id)
+        return {"ok": True, "status": "deleted"}
+
     def execute_command(self, cmd: dict) -> tuple[bool, dict]:
         """Ejecuta un comando y devuelve (ok, result)."""
         op = cmd.get("op")
         args = cmd.get("args", {})
 
         try:
-            if op == "create_vm":
+            if op == "ai_endpoint_stop":
+                return True, self.ai_endpoint_stop(**args)
+            elif op == "ai_endpoint_delete":
+                return True, self.ai_endpoint_delete(**args)
+            elif op == "create_vm":
                 result = self.runtime.create(args.get("vmid"), args)
                 return ("error" not in result), result
             elif op == "start":

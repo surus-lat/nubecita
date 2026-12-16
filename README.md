@@ -46,6 +46,9 @@ y dar a estudiantes e investigadores un entorno reproducible y económico.
   se factura mientras tu VM está `running`. Saldo, costo por hora y horas restantes visibles en
   la UI y en `GET /me/credits`.
 - **Servicios Nomad**: además de VMs, podés desplegar jobs docker (APIs, sitios web).
+- **AI endpoints autocontenidos**: elegís una imagen del catálogo y obtenés una
+  API OpenAI-compatible; nubecita resuelve motor, GPU, nodo y ciclo de vida.
+  Ver `docs/ai-endpoints.md`.
 - **Tokens de API por usuario**: varios tokens con etiqueta, revocables uno por uno.
 - **Ticketera de soporte** integrada (cliente ↔ admin) y documentación de la API dentro de la
   propia app, más Swagger en `/docs`.

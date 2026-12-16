@@ -320,6 +320,14 @@ class TestOwnerFirstPreemption(unittest.TestCase):
         self.assertEqual(self._row(vmid)["status"], "running")
         self.assertEqual(self.rt.inventory().get(str(vmid)), "running")
 
+        # Detener el loop automatico del setUp: corre contra el poll manual de
+        # este test (race: el loop en background reclama el comando encolado
+        # antes del poll manual -> el poll devuelve None intermitentemente).
+        self.stop.set()
+        self.th.join(timeout=30)
+        with app.db() as c:
+            c.execute("DELETE FROM agent_commands WHERE op='create_vm'")
+
         # Enviar heartbeat con owner_active=True (simulando que el dueño usa la máquina)
         # Esto debe encolar un comando suspend
         hb_body = {
@@ -374,6 +382,14 @@ class TestOwnerFirstPreemption(unittest.TestCase):
                                                     "interruptible": True})
         vmid = r.json()["vmid"]
         self._run_worker_once()
+
+        # Detener el loop automatico del setUp: corre contra el poll manual de
+        # este test (race: el loop en background reclama el comando encolado
+        # antes del poll manual -> el poll devuelve None intermitentemente).
+        self.stop.set()
+        self.th.join(timeout=30)
+        with app.db() as c:
+            c.execute("DELETE FROM agent_commands WHERE op='create_vm'")
 
         # Pausar la VM manualmente (simulando que ya estaba pausada)
         self.rt.suspend(vmid)

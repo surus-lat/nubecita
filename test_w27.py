@@ -46,7 +46,7 @@ class FailedIsTerminal(unittest.TestCase):
 class CreateUsaNodoDestino(unittest.TestCase):
     def test_create_vm_pasa_node_id(self):
         src = open(app.__file__, encoding="utf-8").read()
-        self.assertIn('_next_vmid(kind="qemu" if is_gpu else "lxc", node_id=node["id"])', src)
+        self.assertIn('_next_vmid(kind="qemu" if is_qemu_vm else "lxc", node_id=node["id"])', src)
 
 
 if __name__ == "__main__":

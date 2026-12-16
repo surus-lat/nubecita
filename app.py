@@ -57,6 +57,14 @@ import federation_registry  # DB de solicitudes de federación
 import federation_cloudflare  # Cloudflare Tunnel API
 
 import logging
+
+# FIX F-046b (16/12): la raíz logging no tenía handler -> los log.info del app
+# (sweeps, billing, provisioning) no llegaban al journal de systemd. LOG_LEVEL
+# configurable por env (default INFO).
+logging.basicConfig(
+    level=os.environ.get("LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
 log = logging.getLogger(__name__)
 # ─── Config ────────────────────────────────────────────────────────────
 DB = os.environ.get("CLOUDAPI_DB", "/opt/cloudapi/cloud.db")
@@ -2489,7 +2497,7 @@ class VMCreate(BaseModel):
     gpu_model: str = ""        # Modelo de GPU pedido (ej. "RTX A5000"). Vacio = cualquiera de las libres.
     interruptible: bool = False  # W6: VM interrumpible (más barata, puede ser pausada por el dueño del nodo)
     template: str = "ubuntu-24.04"
-    min_compute_cap: str = ""
+    min_compute_cap: str | float | int = ""  # FIX F-046: aceptar numérico (7.5) sin 422
     # SSH keys to inject (in addition to user's configured keys)
     ssh_keys: Optional[list[str] | str] = None  # list of pubkeys, single string, or newline-separated
 
@@ -2848,11 +2856,12 @@ def service_plan(body: ServicePlanRequest, client: dict = Depends(current_client
     total_cost_per_hour = per_replica_cost * body.replicas
 
     # Check quota (without raising)
+    # FIX F-042 (16/12): la tabla 'quotas' nunca existió — la cuota vive en
+    # 'users' desde la unificación 30/09. Antes el plan siempre caía al default 5.
     with db() as c:
-        q = c.execute("SELECT * FROM quotas WHERE client_id=?", (client["id"],)).fetchone()
+        q = c.execute("SELECT max_containers FROM users WHERE username=?", (client["id"],)).fetchone()
 
-    quota_row = dict(q) if q else {}
-    max_containers = quota_row.get("max_containers", 5)
+    max_containers = q["max_containers"] if q else 3
 
     # Current usage
     with db() as c:
@@ -4576,6 +4585,7 @@ async def reconcile_deleted_vms() -> dict:
             if await _pve_vm_exists(int(vmid)):
                 kind = await _pve_detect_kind(int(vmid), "lxc")
                 if kind != "ninguno":
+                    log.warning("reconcile: destruyendo %s %s en 'deleting' huérfano (fila viva, bg task muerto)", kind, vmid)
                     await _pve_ensure_gone(kind, int(vmid))
                     done.append(f"swept-deleting:{kind}:{vmid}")
             with db() as c:
@@ -4620,6 +4630,26 @@ async def reconcile_deleted_vms() -> dict:
     orphans = sorted(v for v in flagged if v in existing)
     for vmid in orphans:
         kind = existing.get(vmid)
+        # FIX F-044 (16/12): este sweep destruía en silencio cualquier vmid con
+        # fila terminal y entidad viva en PVE. El 16/12 06:22 mató la VM 6100
+        # 'ai-qwen-e2e-test' (fila 'failed', VM viva para E2E de Qwen) sin dejar
+        # huella en el journal. Política: destruir solo huérfanos con intención
+        # de borrado explícita ('deleted'); los 'failed' con entidad viva se
+        # escalan a revisión manual.
+        with db() as c:
+            latest = c.execute(
+                "SELECT status FROM resources WHERE kind='vm' AND ref_id=? "
+                "AND status IN ('deleted','failed') ORDER BY rowid DESC LIMIT 1",
+                (vmid,)).fetchone()
+        if latest and latest["status"] == "failed":
+            log.warning("reconcile: vmid %s (%s) vivo en PVE con última fila 'failed' en el ledger — NO destruido, requiere revisión manual", vmid, kind)
+            with db() as c:
+                c.execute(
+                    "UPDATE resources SET status_reason=? WHERE kind='vm' AND ref_id=? AND status IN ('failed')",
+                    ("failed-needs-manual-review", vmid))
+            done.append(f"needs-review:{kind}:{vmid}")
+            continue
+        log.warning("reconcile: destruyendo huérfano %s %s (última fila 'deleted', sin fila viva)", kind, vmid)
         try:
             await _pve_ensure_gone(kind, int(vmid))
             # liberar el mapping GPU solo si el vmid ya no tiene fila viva
@@ -5373,7 +5403,7 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
     node = await _pick_node(body.cpu, body.ram_gb * 1024, body.disk_gb,
                             need_gpu=is_gpu, gpu_model=body.gpu_model or "",
                             interruptible=body.interruptible,
-                            min_compute_cap=getattr(body, "min_compute_cap", "") or "",
+                            min_compute_cap=str(getattr(body, "min_compute_cap", "") or ""),  # FIX F-046: normalizar a str
                             client_id=client["id"])
     vmid = host_id = name = ip = None
     dup_row = None  # F-029: fila existente devuelta cuando el POST es un retry/doble-click
@@ -6028,6 +6058,17 @@ async def delete_vm(vmid: int, client: dict = Depends(current_client)):
         r = c.execute("SELECT rowid AS rid, * FROM resources WHERE client_id=? AND kind='vm' AND ref_id=? AND status IN ('provisioning','running','stopped','paused','deleting','failed') ORDER BY (status='failed') ASC, rowid DESC LIMIT 1",
                       (client["id"], str(vmid))).fetchone()
     if not r:
+        # FIX F-045 (16/12): DELETE idempotente — si la fila del cliente ya está
+        # 'deleted' (borrado previo o concurrente), responder éxito en vez de 404
+        # 'no pertenece' (el 404 queda como anti-enumeración para vmids ajenos
+        # o inexistentes).
+        with db() as c:
+            prev = c.execute(
+                "SELECT status FROM resources WHERE client_id=? AND kind='vm' AND ref_id=? "
+                "AND status='deleted' ORDER BY rowid DESC LIMIT 1",
+                (client["id"], str(vmid))).fetchone()
+        if prev:
+            return {"vmid": vmid, "status": "deleted", "already_deleted": True}
         raise HTTPException(404, "VM no pertenece a este cliente")
     host_id = r["host_id"] if "host_id" in r.keys() else None
     gmap = r["gpu_mapping"] if "gpu_mapping" in r.keys() else None
@@ -6045,6 +6086,14 @@ async def delete_vm(vmid: int, client: dict = Depends(current_client)):
             lifecycle.transition(c, client_id=client["id"], kind="vm", ref_id=str(vmid),
                                  event="delete_request", expected="provisioning")
         return {"vmid": vmid, "status": "deleting"}
+
+    # FIX F-045 (16/12): fila ya 'deleting' → el bg task dueño del ciclo de vida
+    # está haciendo la destrucción; un DELETE concurrente NO debe llamar
+    # ensure_gone en paralelo con la alta en PVE (race → 502). Respuesta
+    # idempotente; el sweep periódico de filas 'deleting' huérfanas es el
+    # backstop si el bg task murió.
+    if r["status"] == "deleting":
+        return {"vmid": vmid, "status": "deleting", "already_deleting": True}
 
     # W5.1: usar el driver del nodo para destruir la VM
     node_id = _row_node_id(r)

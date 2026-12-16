@@ -1217,10 +1217,14 @@ def install(app_module) -> None:
         return await _delete_impl(endpoint_id, client)
 
     # Quita los placeholders declarados arriba y monta las implementaciones.
+    # FIX F-043 (16/12): los placeholders se declaran SIN prefijo /ai
+    # (@router.get("/images"), @router.post("/endpoints"), ...), pero este set
+    # filtraba con "/ai/..." -> nunca matcheaba, los handlers muertos (500
+    # 'ruta no inicializada') quedaban registrados y se publicaban en OpenAPI.
     for route in list(router.routes):
         if getattr(route, "path", "") in {
-            "/ai/images", "/ai/endpoints", "/ai/endpoints/{endpoint_id}",
-            "/ai/endpoints/{endpoint_id}/stop",
+            "/images", "/endpoints", "/endpoints/{endpoint_id}",
+            "/endpoints/{endpoint_id}/stop",
         }:
             router.routes.remove(route)
     router.add_api_route("/ai/images", images_route, methods=["GET"])

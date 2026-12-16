@@ -2151,6 +2151,68 @@ function aiCard(e){
     </div>
   </article>`;
 }
+function aiImageCard(im){
+  const r=im.resources||{};
+  const eps=aiState.endpoints.filter(e=>e.image_id===im.id);
+  const rank={running:0,provisioning:1,failed:2,stopped:3};
+  const epsSorted=[...eps].sort((a,b)=>(rank[a.status]??9)-(rank[b.status]??9)||(+b.created_at||0)-(+a.created_at||0));
+  const primary=epsSorted[0]||null;
+  const extra=epsSorted.length-1;
+  const chips=[
+    r.gpu?`${esc(r.gpu_model||"GPU")}${r.gpu>1?` ×${r.gpu}`:""}`:"CPU",
+    `${r.cpu||"—"} vCPU`,
+    `${aiRam(r.ram_mb)} RAM`,
+    `${r.disk_gb||"—"} GB disco`
+  ];
+  let badge="",cls="",body="",actions;
+  if(primary){
+    const st=aiStatus(primary.status);
+    badge=st[0];cls=st[1];
+    const running=primary.status==="running";
+    const url=aiEndpointUrl(primary);
+    body=running?`<div class="ai-connect">
+      <span class="ai-connect-label">URL de la API</span>
+      <div class="ai-copyline">
+        <code id="aiUrl-${esc(primary.id)}" title="${esc(url)}">${esc(url||"Disponible al activarse")}</code>
+        <button class="sm" onclick="aiCopyEl('aiUrl-${esc(primary.id)}',this)" aria-label="Copiar URL de ${esc(primary.name)}">Copiar</button>
+      </div>
+    </div>`:`<div class="ai-connect">
+      <span class="ai-connect-label">${primary.status==="stopped"?"Sin cómputo activo":primary.status==="failed"?"Despliegue con error":"Desplegando…"}</span>
+      <p class="ai-field-help">${primary.status==="stopped"?"Este endpoint está detenido. Desplegá uno nuevo para volver a usarlo.":primary.status==="failed"?"El despliegue no pudo completarse. Eliminalo y desplegá uno nuevo para reintentar.":"Estamos levantando el modelo. En unos minutos vas a poder conectarlo."}</p>
+    </div>`;
+    actions=`<div class="ai-actions">
+      ${running?`<button class="ghost sm" onclick="aiOpenConnect('${esc(primary.id)}')">Cómo usarlo</button>`:""}
+      <span class="spacer"></span>
+      ${running?`<button class="ghost sm" onclick="aiStop('${esc(primary.id)}',${jsq(primary.name)},this)">Detener</button>`:""}
+      ${!running&&primary.status!=="provisioning"&&im.available?`<button class="ai-primary" onclick="aiOpenDeploy('${esc(im.id)}')">Desplegar</button>`:""}
+      ${primary.status!=="provisioning"?`<button class="danger sm" onclick="aiDelete('${esc(primary.id)}',${jsq(primary.name)},this)" aria-label="Eliminar ${esc(primary.name)}">Eliminar</button>`:""}
+    </div>`;
+  } else if(!im.available){
+    badge="No disponible";cls="stopped";
+    actions=`<div class="ai-actions"><span class="hint">${esc(im.unavailable_reason||"Esta imagen todavía no está disponible para desplegar.")}</span></div>`;
+  } else {
+    actions=`<div class="ai-actions">
+      <button class="ai-primary" onclick="aiOpenDeploy('${esc(im.id)}')">Desplegar</button>
+    </div>`;
+  }
+  return `<article class="ai-card" aria-label="Modelo ${esc(im.name||im.id)}">
+    <div class="ai-card-top">
+      <div class="ai-card-title">
+        <h3>${esc(im.name||im.id)}</h3>
+        <div class="ai-model" title="${esc(im.model||"")}">${esc(im.model||"Modelo incluido")}${im.engine?` · ${esc(im.engine)}`:""}</div>
+      </div>
+      ${badge?`<span class="ai-status ${cls}">${esc(badge)}</span>`:""}
+    </div>
+    ${im.description?`<p class="ai-image-desc">${esc(im.description)}</p>`:""}
+    <div class="ai-chips" aria-label="Requerimientos">
+      ${chips.map(c=>`<span class="ai-chip">${c}</span>`).join("")}
+      <span class="ai-chip">${esc(aiApiLabel(im.api))}</span>
+    </div>
+    ${extra>0?`<p class="ai-field-help">Tenés ${extra+1} endpoints de este modelo desplegados.</p>`:""}
+    ${body}
+    ${actions}
+  </article>`;
+}
 function aiDraw(){
   const root=$("#aiRoot");if(!root)return;
   const images=aiState.images;
@@ -2181,23 +2243,22 @@ function aiDraw(){
       <div class="ai-stat"><div class="ai-stat-k">Imágenes disponibles</div><div class="ai-stat-v">${available}</div><div class="ai-stat-s">motor + modelo incluidos</div></div>
       <div class="ai-stat"><div class="ai-stat-k">Con autostop</div><div class="ai-stat-v">${autostop}</div><div class="ai-stat-s">se apagan al quedar sin uso</div></div>
     </div>
-    <div class="ai-section-head"><h3>Tus endpoints</h3><span class="hint">${endpoints.length?`${endpoints.length} en total`:"Todavía no desplegaste ninguno"}</span></div>
-    ${sorted.length?`<div class="ai-grid">${sorted.map(aiCard).join("")}</div>`:`<div class="ai-empty">
+    <div class="ai-section-head"><h3>Modelos Disponibles</h3><span class="hint">${images.length?`${images.length} modelo${images.length===1?"":"s"} en el catálogo`:"Sin modelos en el catálogo"}</span></div>
+    ${images.length?`<div class="ai-grid">${aiImageOptions().map(aiImageCard).join("")}</div>`:`<div class="ai-empty">
       <div class="ai-empty-icon" aria-hidden="true">${ICO.ai}</div>
-      <h3>Tu primer modelo está a un clic</h3>
-      <p>${available?"Elegí una imagen del catálogo y obtené una URL con API key. No hace falta configurar servidores, GPU ni contenedores.":"Todavía no hay imágenes publicadas en el catálogo. Cuando haya una disponible vas a poder desplegarla desde acá."}</p>
-      ${available?`<button class="ai-primary" onclick="aiOpenDeploy()">Elegir una imagen</button>`:""}
+      <h3>Sin modelos disponibles</h3>
+      <p>Todavía no hay imágenes publicadas en el catálogo. Cuando haya una disponible vas a poder desplegarla desde acá.</p>
     </div>`}
   `;
 }
 function aiImageOptions(){
   return [...aiState.images].sort((a,b)=>Number(!!b.available)-Number(!!a.available)||String(a.name).localeCompare(String(b.name)));
 }
-function aiOpenDeploy(){
+function aiOpenDeploy(preId){
   if($("#aiDeployModal"))return;
   aiState.lastFocus=document.activeElement;
   const images=aiImageOptions();
-  const first=images.find(i=>i.available);
+  const first=(preId&&images.find(i=>i.id===preId&&i.available))||images.find(i=>i.available);
   if(!first){errT("No hay imágenes disponibles para desplegar.");return;}
   const cards=images.map((im,idx)=>{
     const r=im.resources||{};

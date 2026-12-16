@@ -22,6 +22,13 @@ class SiteRoutes(unittest.TestCase):
         self.assertIn('href="/consola"', r.text)
         self.assertNotIn('id="login"', r.text)
 
+    def test_landing_copy_and_lead_form_are_production_ready(self):
+        r = self.c.get("/")
+        self.assertIn("una capacidad propia de tu institución", r.text)
+        self.assertIn("fetch('/api/leads'", r.text)
+        self.assertNotIn("Mockup navegable", r.text)
+        self.assertNotIn("no envía ni almacena datos", r.text)
+
     def test_consola_is_spa(self):
         for p in ("/consola", "/consola/"):
             r = self.c.get(p)
@@ -29,7 +36,7 @@ class SiteRoutes(unittest.TestCase):
             self.assertIn('id="login"', r.text, p)
 
     def test_landing_assets(self):
-        for p, ct in (("/support.js", "javascript"), ("/assets/favicon.svg", "svg"), ("/assets/og.png", "png"), ("/assets/consola.png", "png")):
+        for p, ct in (("/support.js", "javascript"), ("/assets/favicon.svg", "svg"), ("/assets/og.png", "png"), ("/assets/consola.png", "png"), ("/assets/consola-evidencia.webp", "webp")):
             r = self.c.get(p)
             self.assertEqual(r.status_code, 200, p)
             self.assertIn(ct, r.headers["content-type"], p)

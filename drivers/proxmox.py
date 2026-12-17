@@ -527,7 +527,29 @@ class ProxmoxDriver:
         raise DriverError(409, "no hay GPUs disponibles en el cluster")
     
     async def release_gpu(self, mapping_id: str) -> None:
-        """Borra el mapping PCI (la GPU vuelve a estar libre)."""
+        """Libera una GPU: la VM pasa a BDF crudo y recién se borra el mapping.
+
+        Si se borra el mapping primero, toda VM con hostpci apuntando a él
+        queda con 'PCI device mapping not found' y ya no arranca nunca. Por
+        eso se reescribe la config de la VM al BDF real ANTES de borrar.
+        """
+        try:
+            addr = (await self._pci_mappings()).get(mapping_id, {}).get("addr")
+            if addr:
+                for vmid, cfg in (await self._all_qemu_configs()).items():
+                    for k, v in cfg.items():
+                        if str(k).startswith("hostpci") and f"mapping={mapping_id}" in str(v):
+                            raw = str(v).replace(f"mapping={mapping_id}", addr)
+                            try:
+                                await self._put(
+                                    f"/nodes/{self._node_name}/qemu/{vmid}/config",
+                                    {k: raw},
+                                )
+                            except DriverError:
+                                pass
+                            break
+        except Exception:
+            pass  # la reescritura nunca debe bloquear la liberación
         try:
             await self._delete(f"/cluster/mapping/pci/{mapping_id}")
         except DriverError:

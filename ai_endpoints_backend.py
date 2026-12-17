@@ -46,7 +46,7 @@ import scheduler as scheduler_mod
 log = logging.getLogger(__name__)
 
 DEFAULT_REGISTRY = "/var/lib/nubecita/ai-registry"
-ARTIFACT_TTL_SECONDS = int(os.environ.get("NUBECITA_AI_ARTIFACT_TTL", "3600"))
+ARTIFACT_TTL_SECONDS = int(os.environ.get("NUBECITA_AI_ARTIFACT_TTL", "14400"))
 DEFAULT_AUTOSTOP_MINUTES = int(os.environ.get("NUBECITA_AI_AUTOSTOP_MINUTES", "15"))
 AI_PUBLIC_DOMAIN = os.environ.get("AI_PUBLIC_DOMAIN", "nubecita.lat")
 
@@ -246,7 +246,9 @@ def _ai_vm_user_data(spec: ai_spec.ImageSpec, artifact_url: str = "") -> str:
     ]
     if artifact_url:
         lines += [
-            f"curl -fL --retry 6 --retry-delay 3 --retry-connrefused {shlex.quote(artifact_url)} -o /tmp/nubecita-ai-image.tar",
+            # -C - (resume) + --retry-all-errors: los artefactos pesan ~33G y
+            # un corte a mitad de la descarga debe reanudar, no reiniciar.
+            f"curl -fL -C - --retry 10 --retry-delay 5 --retry-all-errors --retry-connrefused {shlex.quote(artifact_url)} -o /tmp/nubecita-ai-image.tar",
         ]
         if spec.sha256:
             lines += [f"echo {shlex.quote(spec.sha256 + '  /tmp/nubecita-ai-image.tar')} | sha256sum -c -"]
@@ -359,9 +361,22 @@ async def _wait_for_ai_vm_endpoint(endpoint_id: str, node_id: str,
                     base = f"http://127.0.0.1:{local_port}"
                 resp = await client.get(base + (health_path or "/health"))
                 if 200 <= resp.status_code < 400:
-                    _update_endpoint(endpoint_id, status="running", error="")
-                    return
-                last_error = f"HTTP {resp.status_code}"
+                    # 200 no basta: el Engine puede responder health antes de
+                    # terminar de cargar el modelo (basalt: 200 con loaded:false).
+                    # Si el payload anuncia 'loaded', exigir loaded=true.
+                    ready = True
+                    try:
+                        payload = resp.json()
+                        if isinstance(payload, dict) and "loaded" in payload:
+                            ready = bool(payload["loaded"])
+                    except Exception:
+                        pass
+                    if ready:
+                        _update_endpoint(endpoint_id, status="running", error="")
+                        return
+                    last_error = "engine sin modelo cargado"
+                else:
+                    last_error = f"HTTP {resp.status_code}"
             except Exception as e:
                 last_error = str(e)
             await asyncio.sleep(2)
@@ -848,10 +863,11 @@ async def _proxy(path: str, request: Request):
 
 @router.get("/ai/artifacts/{token}")
 async def download_vm_artifact(token: str):
-    """Descarga one-shot del artefacto desde una VM durante cloud-init.
+    """Descarga del artefacto desde una VM durante cloud-init.
 
-    El token es una capability aleatoria de un solo uso y corta duración; no
-    expone el catálogo ni permite enumerar artefactos.
+    El token es una capability aleatoria de corta duración; no expone el
+    catálogo ni permite enumerar artefactos. Puede servir varias veces hasta
+    expirar: la descarga de ~33G puede cortarse y el cliente reanuda.
     """
     m = _app()
     token_hash = ai_spec.hash_api_key(token)
@@ -864,8 +880,9 @@ async def download_vm_artifact(token: str):
     path = Path(row["path"])
     if not path.is_file():
         raise HTTPException(404, "artefacto no disponible")
-    with m.db() as c:
-        c.execute("DELETE FROM ai_endpoint_artifacts WHERE token_hash=?", (token_hash,))
+    # NO se borra el token al servir: un corte a mitad de descarga hace que
+    # curl reanude con el mismo token; borrarlo convertiría el reintento en
+    # 404. La expiración por TTL hace la limpieza.
     return FileResponse(path, media_type="application/octet-stream", filename=path.name)
 
 
@@ -890,9 +907,8 @@ async def download_artifact(token: str, authorization: str = Header(default=""))
     path = Path(row["path"])
     if not path.is_file():
         raise HTTPException(404, "artefacto no disponible")
-    # Expiración efectiva del registro; no se borra el archivo del catálogo.
-    with m.db() as c:
-        c.execute("DELETE FROM ai_endpoint_artifacts WHERE token_hash=?", (token_hash,))
+    # El registro vence por TTL (no se borra al servir): los reintentos de
+    # descarga reanudan con el mismo token en vez de recibir 404.
     return FileResponse(path, media_type="application/octet-stream", filename=path.name)
 
 

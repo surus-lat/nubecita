@@ -133,6 +133,40 @@ async def inject_tmpfs_service(vmid: int):
         raise HTTPException(502, f"inject tmpfs falló: {r.text[:200]}")
     return r.json()
 
+
+async def write_cloudinit_snippet(vmid: int, content: str) -> str:
+    """Escribe el user-data cloud-init de una VM QEMU como snippet en el
+    storage del host, vía el worker (root en el host). Devuelve el volid
+    para cicustom (p.ej. 'INTELSSD0:snippets/nubecita-cd-6100.yaml').
+
+    F-048: PVE 8.4 NO tiene la opción 'cloudinit' en /qemu/{vmid}/config
+    (400 'Unknown option'): antes el user-data se mandaba así, el 400 se
+    tragaba en silencio y el bootstrap de los AI endpoints jamás corría
+    (el Engine nunca arrancaba → timeout de NUBECITA_AI_STARTUP_TIMEOUT).
+    El mecanismo real es cicustom=user=<storage>:snippets/<archivo>."""
+    if not INJECT_TOKEN:
+        raise HTTPException(502, "INJECT_TOKEN sin configurar: no se puede escribir el snippet cloud-init")
+    name = f"nubecita-cd-{vmid}.yaml"
+    last_err = None
+    for attempt in range(3):  # el worker puede estar reiniciando (reboot PVE)
+        try:
+            async with httpx.AsyncClient(verify=False, timeout=60) as c:
+                r = await c.post(f"{INJECT_HOST}/snippet",
+                                 headers={"Authorization": f"Bearer {INJECT_TOKEN}"},
+                                 json={"name": name, "content": content})
+            break
+        except httpx.HTTPError as e:
+            last_err = e
+            await asyncio.sleep(3 * (attempt + 1))
+    else:
+        raise HTTPException(502, f"snippet cloud-init: worker del host inalcanzable: {last_err}")
+    if r.status_code >= 400:
+        raise HTTPException(502, f"snippet cloud-init falló: {r.text[:200]}")
+    volid = (r.json() or {}).get("volid")
+    if not volid:
+        raise HTTPException(502, "worker /snippet devolvió respuesta sin volid")
+    return volid
+
 NOMAD_TOKEN = os.environ.get("NOMAD_TOKEN", "")  # opcional
 VM_ID_BASE = 6100
 SERVICE_KEY_PUB_FILE = os.environ.get("SERVICE_KEY_PUB_FILE", "/opt/sshgw/service.pub")
@@ -4802,26 +4836,40 @@ async def _handle_failed_job(job: dict, log):
     log.warning(f"job {job['id']} (vmid={vmid}) excedió MAX_ATTEMPTS, haciendo rollback")
 
     # Rollback: ensure_gone + release_gpu + sshgw_down
+    gone = False
     try:
         drv = _driver_for_node(node_id)
         await drv.ensure_gone(vmid, "qemu" if is_gpu else "lxc")
+        gone = True
     except Exception as e:
         log.error(f"ensure_gone vmid={vmid} falló: {e}")
 
     if is_gpu and mapping_id:
-        try:
-            # W4.2: usar el node_id del job
-            await _release_gpu(mapping_id, node_id=node_id)
-        except Exception as e:
-            log.error(f"release_gpu {mapping_id} falló: {e}")
+        if gone:
+            try:
+                # W4.2: usar el node_id del job
+                await _release_gpu(mapping_id, node_id=node_id)
+            except Exception as e:
+                log.error(f"release_gpu {mapping_id} falló: {e}")
+        else:
+            # F-049: la VM SIGUE VIVA en PVE (rollback incompleto) — NO
+            # liberar el mapping ni ponerlo en NULL: otro create podría
+            # reclamar la MISMA GPU física que esta VM todavía tiene puesta.
+            # Queda clamada hasta limpieza manual/reconcile (drift visible a
+            # propósito: es más seguro que una doble asignación silenciosa).
+            log.error(f"vm {vmid} sigue viva en PVE: mapping {mapping_id} NO liberado "
+                      f"(evita doble asignación de GPU)")
 
-    if host_id:
+    if host_id and gone:
         try:
             sshgw_down(vmid, host_id)
         except Exception as e:
-            log.error(f"sshgw_down vmid={vmid} falló: {e}")
+            log.error(f"sshgw_down {vmid} falló: {e}")
 
     # Marcar el recurso como failed
+    extra = {"status_reason": f"max_attempts ({jobqueue.MAX_ATTEMPTS})"}
+    if gone or not is_gpu:
+        extra["gpu_mapping"] = None
     with db() as c:
         lifecycle.transition(
             c,
@@ -4830,7 +4878,7 @@ async def _handle_failed_job(job: dict, log):
             ref_id=str(vmid),
             event="provision_fail",
             expected="provisioning",
-            extra_set={"gpu_mapping": None, "status_reason": f"max_attempts ({jobqueue.MAX_ATTEMPTS})"}
+            extra_set=extra,
         )
 
 
@@ -5235,11 +5283,23 @@ async def _create_qemu_gpu_vm(vmid: int, client: dict, body: VMCreate,
     except drivers.DriverError as e:
         raise HTTPException(e.status_code, e.detail)
 
-    # 3a) user-data cloud-init
+    # 3a) user-data cloud-init vía snippet + cicustom (F-048: PVE 8.4 no
+    # acepta la opción 'cloudinit' en /config — antes el 400 se tragaba en
+    # silencio y el user-data nunca llegaba a la VM; en los AI endpoints el
+    # bootstrap tampoco corría → el Engine jamás arrancaba).
+    ud = user_data or _gpu_cloudinit_user_data()
     try:
-        await drv.configure_qemu(vmid, {"cloudinit": user_data or _gpu_cloudinit_user_data()})
-    except drivers.DriverError:
-        pass
+        volid = await write_cloudinit_snippet(vmid, ud)
+        await drv.configure_qemu(vmid, {"cicustom": f"user={volid}"})
+        await drv.wait_config(vmid, {"cicustom": f"user={volid}"})
+    except (drivers.DriverError, HTTPException) as e:
+        if user_data:
+            # AI endpoint: sin user-data el Engine nunca arranca → fail fast
+            # con error claro en vez de quemar el timeout de arranque.
+            raise HTTPException(502, f"user-data cloud-init no aplicado en VM {vmid}: {e}")
+        # GPU común: el user-data default es 99.9% no-op (el template ya trae
+        # el driver) → best-effort, no bloquear el provisioning.
+        log.warning(f"user-data GPU default no aplicado en VM {vmid} (best-effort): {e}")
 
     # 3) arrancar
     try:

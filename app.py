@@ -5672,7 +5672,9 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
         # Import perezoso: ai_endpoints_backend importa app en runtime.
         import ai_endpoints_backend as _aib
         ai_backend = _aib
-        ai_bootstrap = ai_backend._prepare_vm_bootstrap(ai_endpoint_id)
+        ai_bootstrap = ai_backend._prepare_vm_bootstrap(
+            ai_endpoint_id, ip=ip, gw=CLOUD_GW,
+            dns=os.environ.get("NUBECITA_VM_NAMESERVER", ""))
     try:
         drv = _driver_for_node(node["id"])
         if (is_gpu or ai_endpoint_id) and getattr(drv, "kind", "pve") == "pve":

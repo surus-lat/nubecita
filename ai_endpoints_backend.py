@@ -197,7 +197,8 @@ def _register_artifact(node_id: str, path: Path) -> str:
     return token
 
 
-def _ai_vm_user_data(spec: ai_spec.ImageSpec, artifact_url: str = "") -> str:
+def _ai_vm_user_data(spec: ai_spec.ImageSpec, artifact_url: str = "",
+                     ip: str = "", gw: str = "", dns: str = "") -> str:
     """Cloud-init para cargar una imagen autocontenida y arrancar el Engine.
 
     El Engine corre como contenedor DENTRO de la VM, nunca en el host agente.
@@ -213,6 +214,35 @@ def _ai_vm_user_data(spec: ai_spec.ImageSpec, artifact_url: str = "") -> str:
         "export DEBIAN_FRONTEND=noninteractive",
         "mkdir -p /var/lib/nubecita-ai",
     ]
+    if ip:
+        # 0) Red estática autocontenida. La template trae el network-config de
+        #    cloud-init desactivado (99-disable-network-config.cfg) y no tiene
+        #    /etc/machine-id; sin esto el NIC nunca se configura, cloud-init no
+        #    aplica netplan y el bootstrap muere en "Temporary failure resolving
+        #    archive.ubuntu.com". Se escribe un .network de systemd-networkd con
+        #    la IP estática. Ojo: Gateway va en [Route], NO en [Network] — esa
+        #    clave inválida en [Network] hace que networkd rechace el archivo
+        #    entero y caiga al DHCP por defecto (que tampoco responde).
+        _net_dns = (dns or "1.1.1.1").strip()
+        lines += [
+            "rm -f /etc/cloud/cloud.cfg.d/99-disable-network-config.cfg",
+            "[ -s /etc/machine-id ] || head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \\n' > /etc/machine-id",
+            "NIC=$(ls /sys/class/net/ 2>/dev/null | grep -vx lo | head -1 || true)",
+            '[ -n "$NIC" ] || NIC=eth0',
+            "NETFILE=/etc/systemd/network/10-nubecita.network",
+            "rm -f $NETFILE /etc/systemd/network/10-eth0.network",
+            'echo "[Match]" > $NETFILE',
+            'echo "Name=$NIC" >> $NETFILE',
+            'echo "" >> $NETFILE',
+            'echo "[Network]" >> $NETFILE',
+            f'echo "Address={ip}" >> $NETFILE',
+            f'echo "DNS={_net_dns}" >> $NETFILE',
+            'echo "" >> $NETFILE',
+            'echo "[Route]" >> $NETFILE',
+            f'echo "Gateway={gw}" >> $NETFILE',
+            "systemctl restart systemd-networkd 2>/dev/null || networkctl reload 2>/dev/null || true",
+            "for _ in $(seq 1 30); do ip route show default 2>/dev/null | grep -q . && break; sleep 2; done || true",
+        ]
     _vm_dns = os.environ.get("NUBECITA_VM_NAMESERVER", "").strip()
     if _vm_dns:
         lines.append(f"rm -f /etc/resolv.conf && printf 'nameserver {_vm_dns}\\noptions timeout:2 attempts:3\\n' > /etc/resolv.conf")
@@ -293,7 +323,8 @@ def _vm_engine_host_port(vmid: int) -> int:
     return base + max(0, int(vmid) - vm_base)
 
 
-def _prepare_vm_bootstrap(endpoint_id: str) -> dict:
+def _prepare_vm_bootstrap(endpoint_id: str, ip: str = "", gw: str = "",
+                          dns: str = "") -> dict:
     """Prepara user-data + datos de publicación para la VM de un endpoint."""
     m = _app()
     with m.db() as c:
@@ -308,9 +339,17 @@ def _prepare_vm_bootstrap(endpoint_id: str) -> dict:
         if not path or not path.is_file():
             raise RuntimeError(f"artefacto no encontrado para {spec.id}")
         token = _register_artifact("*", path)
-        artifact_url = f"https://{getattr(m, 'CLOUD_DOMAIN', '') or AI_PUBLIC_DOMAIN}/ai/artifacts/{token}"
+        # Las VMs corren en la misma red que cloudapi: bajar el artefacto por la
+        # URL pública lo saca al borde de Cloudflare y lo trae de vuelta por el
+        # túnel (~12 GB/h en la práctica). NUBECITA_ARTIFACT_BASE_URL fija la base
+        # interna (ej. http://10.20.0.20:8088); sin ella, fallback al dominio público.
+        _abase = os.environ.get("NUBECITA_ARTIFACT_BASE_URL", "").strip().rstrip("/")
+        if _abase:
+            artifact_url = f"{_abase}/ai/artifacts/{token}"
+        else:
+            artifact_url = f"https://{getattr(m, 'CLOUD_DOMAIN', '') or AI_PUBLIC_DOMAIN}/ai/artifacts/{token}"
     return {
-        "user_data": _ai_vm_user_data(spec, artifact_url),
+        "user_data": _ai_vm_user_data(spec, artifact_url, ip=ip, gw=gw, dns=dns),
         "port": int(spec.port),
         "health_path": spec.health_path or "/health",
         "api": spec.api,

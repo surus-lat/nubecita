@@ -650,13 +650,14 @@ class ProxmoxDriver:
             es = d.get("exitstatus")
             if es == "OK":
                 return d
-            if es and d.get("endtime"):
-                # PVE reporta el TEXTO del error en exitstatus (nunca el
-                # literal "FAILED"): cualquier exitstatus no vacío con
-                # endtime significa que la tarea falló. (Bug real 2026-12-18:
-                # un resize fallido con "got timeout" se comparaba contra
-                # "FAILED", jamás se detectaba y cada intento gastaba el
-                # timeout entero.)
+            if es:
+                # exitstatus NO vacío = la tarea terminó con error: PVE
+                # reporta el TEXTO del error acá (nunca el literal
+                # "FAILED"). NO exigir endtime: el /tasks/<upid>/status
+                # de PVE 8 no lo retorna — el check anterior pedía
+                # endtime y cada tarea fallida gastaba el timeout
+                # entero (bug real 18/12: resize "got timeout" detectado
+                # 5 min tarde en vez de ~2s).
                 raise DriverError(502, f"tarea PVE falló: {es[:300]}")
             await asyncio.sleep(2)
         return last

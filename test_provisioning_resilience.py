@@ -57,8 +57,12 @@ class WaitTaskFailureTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_error_text_in_exitstatus_is_detected(self):
         # Caso real: qemu-img resize con "got timeout" en exitstatus.
+        # OJO: el /tasks/<upid>/status de PVE 8 NO retorna "endtime" —
+        # el mock replica la respuesta real (exitstatus + status, sin
+        # endtime); exigir endtime hacía que el fallo se detectara 5 min
+        # tarde (timeout entero) en vez de inmediato.
         drv = _driver_with_task_responses([
-            {"data": {"status": "stopped", "endtime": 1,
+            {"data": {"status": "stopped",
                       "exitstatus": "command 'qemu-img resize ... 100G' failed: got timeout"}},
         ])
         t0 = time.monotonic()
@@ -69,7 +73,7 @@ class WaitTaskFailureTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_ok_task_returns_final_status(self):
         drv = _driver_with_task_responses([
-            {"data": {"status": "stopped", "endtime": 1, "exitstatus": "OK"}},
+            {"data": {"status": "stopped", "exitstatus": "OK"}},
         ])
         out = await drv.wait_task("UPID:x", timeout=5)
         self.assertEqual(out["exitstatus"], "OK")
@@ -77,7 +81,7 @@ class WaitTaskFailureTests(unittest.IsolatedAsyncioTestCase):
     async def test_running_task_keeps_polling(self):
         drv = _driver_with_task_responses([
             {"data": {"status": "running", "exitstatus": None}},
-            {"data": {"status": "stopped", "endtime": 2, "exitstatus": "OK"}},
+            {"data": {"status": "stopped", "exitstatus": "OK"}},
         ])
         with mock.patch("asyncio.sleep", new=_nosleep):
             out = await drv.wait_task("UPID:x", timeout=5)

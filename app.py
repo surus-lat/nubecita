@@ -5014,7 +5014,10 @@ async def _reconcile_orphan_provisioning(log):
     Estas filas son huérfanas (el proceso murió antes de W3, o el job
     se perdió). Las marcamos como failed y hacemos rollback.
 
-    NO tocamos filas que tienen un job vivo asociado.
+    NO tocamos filas que tienen un job vivo asociado, ni los VMs de
+    bakes activos (builder en curso) ni las plantillas horneadas — un
+    bake frío dura ~20 min (> el umbral) y el 18/12 el sweep mató un
+    builder a mitad del docker load.
     """
     with db() as c:
         orphans = c.execute("""
@@ -5026,6 +5029,13 @@ async def _reconcile_orphan_provisioning(log):
                 SELECT 1 FROM jobs j
                 WHERE j.kind='provision_vm' AND j.resource_ref=r.ref_id
                 AND j.state NOT IN ('done', 'failed')
+            )
+            AND r.ref_id NOT IN (
+                SELECT CAST(builder_vmid AS TEXT) FROM ai_baked_templates
+                WHERE status='baking'
+                UNION ALL
+                SELECT CAST(template_vmid AS TEXT) FROM ai_baked_templates
+                WHERE status='done' AND template_vmid > 0
             )
         """).fetchall()
 

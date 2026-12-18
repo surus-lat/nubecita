@@ -166,5 +166,50 @@ class CloneLinkedTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["full"], "1")
 
 
+class TestGuestExecForm(unittest.TestCase):
+    """Regresión real 18/12: el poll del horneado jamás veía BAKED.
+
+    httpx 0.28 + AsyncClient: `data=[lista de tuplas]` arma un
+    IteratorByteStream (sync) y CADA guest_exec reventaba con
+    "Attempted to send an sync request with an AsyncClient instance."
+    — el bake completo giró ~60 min sondeando status sin comprobar nunca
+    el marker. El form ahora va urlencodeado vía content=.
+    """
+
+    def test_form_body_repite_parametro_command(self):
+        from drivers.proxmox import _exec_form_body
+        self.assertEqual(
+            _exec_form_body(["bash", "-c", "echo BAKED"]),
+            "command=bash&command=-c&command=echo+BAKED")
+
+    def test_form_body_es_async_safe(self):
+        # content=str/bytes => ByteStream (async-safe); list-of-tuples no.
+        import httpx
+        from drivers.proxmox import _exec_form_body
+        client = httpx.AsyncClient()
+        req = client.build_request(
+            "POST", "https://x.test/", content=_exec_form_body(["bash"]))
+        self.assertIsInstance(req.stream, httpx.AsyncByteStream)
+        req2 = client.build_request(
+            "POST", "https://x.test/", data=[("command", "bash")])
+        self.assertNotIsInstance(req2.stream, httpx.AsyncByteStream)
+
+
+class TestPveStatusNormalization(unittest.TestCase):
+    """PVE reporta 500 'does not exist' para config ausente: se normaliza
+    a 404 para que 'no existe' no se confunda con error transitorio."""
+
+    def test_missing_config_is_404(self):
+        from drivers.proxmox import _pve_http_status
+        self.assertEqual(
+            _pve_http_status(500, "Configuration file 'nodes/p/q/6100.conf' "
+                                  "does not exist"), 404)
+
+    def test_other_500_stays_500(self):
+        from drivers.proxmox import _pve_http_status
+        self.assertEqual(_pve_http_status(500, "internal error"), 500)
+        self.assertEqual(_pve_http_status(503, "busy"), 503)
+
+
 if __name__ == "__main__":
     unittest.main()

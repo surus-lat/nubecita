@@ -28,6 +28,7 @@ import urllib.request
 from typing import Optional
 
 import httpx
+from urllib.parse import urlencode
 
 from .base import DriverError, Capabilities
 
@@ -105,6 +106,32 @@ def _build_auth_header(token_val: str) -> str:
     return f"PVEAPIToken={_PVE_USER}!{_PVE_TOKEN}={token_val}"
 
 
+def _exec_form_body(command) -> str:
+    """Form body con parámetros `command` repetidos.
+
+    OJO (bug real 18/12): httpx 0.28 + AsyncClient SOLO acepta
+    data=dict o content=str/bytes — `data=[lista de tuplas]` arma un
+    IteratorByteStream (sync) y revienta con "Attempted to send an sync
+    request with an AsyncClient instance." en CADA llamada. Por eso el
+    form de agent/exec se arma urlencodeado a mano y va vía content=.
+    """
+    return urlencode([("command", str(c)) for c in command])
+
+
+def _pve_http_status(status_code: int, text: str) -> int:
+    """HTTP status REAL para el DriverError, normalizando el 500 de PVE.
+
+    PVE reporta 500 (no 404) cuando el config de la VM no existe — sin
+    normalizar, "no existe" era indistinguible de un error transitorio y
+    el poll del bake giró en falso ~60 min contra un builder ya destruido
+    (caso real 18/12).
+    """
+    if status_code == 500 and "does not exist" in text:
+        return 404
+    return status_code
+
+
+
 class ProxmoxDriver:
     """Driver de Proxmox VE para un nodo específico.
 
@@ -162,7 +189,7 @@ class ProxmoxDriver:
             r = await c.get(f"{self._base_url}/api2/json{path}", headers=self._headers())
         if r.status_code >= 400:
             raise DriverError(502, f"PVE error {r.status_code}: {r.text[:200]}",
-                             http_status=r.status_code)
+                             http_status=_pve_http_status(r.status_code, r.text))
         return r.json()
     
     async def _post(self, path: str, data: dict) -> dict:
@@ -171,7 +198,7 @@ class ProxmoxDriver:
             r = await c.post(f"{self._base_url}/api2/json{path}", headers=self._headers(), data=data)
         if r.status_code >= 400:
             raise DriverError(502, f"PVE error {r.status_code}: {r.text[:200]}",
-                             http_status=r.status_code)
+                             http_status=_pve_http_status(r.status_code, r.text))
         return r.json()
     
     async def _delete(self, path: str) -> dict:
@@ -180,7 +207,7 @@ class ProxmoxDriver:
             r = await c.delete(f"{self._base_url}/api2/json{path}", headers=self._headers())
         if r.status_code >= 400:
             raise DriverError(502, f"PVE error {r.status_code}: {r.text[:200]}",
-                             http_status=r.status_code)
+                             http_status=_pve_http_status(r.status_code, r.text))
         return r.json()
     
     async def _put(self, path: str, data: dict) -> dict:
@@ -189,7 +216,7 @@ class ProxmoxDriver:
             r = await c.put(f"{self._base_url}/api2/json{path}", headers=self._headers(), data=data)
         if r.status_code >= 400:
             raise DriverError(502, f"PVE error {r.status_code}: {r.text[:200]}",
-                             http_status=r.status_code)
+                             http_status=_pve_http_status(r.status_code, r.text))
         return r.json()
     
     def _get_sync(self, path: str) -> dict:
@@ -292,9 +319,12 @@ class ProxmoxDriver:
         """
         url = (f"{self._base_url}/api2/json"
                f"/nodes/{self._node_name}/qemu/{vmid}/agent/exec")
-        data = [("command", str(c)) for c in command]
         async with httpx.AsyncClient(verify=False, timeout=60) as c:
-            r = await c.post(url, headers=self._headers(), data=data)
+            r = await c.post(
+                url,
+                headers={**self._headers(),
+                         "Content-Type": "application/x-www-form-urlencoded"},
+                content=_exec_form_body(command))
         if r.status_code >= 400:
             raise DriverError(502, f"PVE guest-exec {vmid} error {r.status_code}: {r.text[:200]}")
         return {"pid": int((r.json().get("data") or {}).get("pid") or 0)}

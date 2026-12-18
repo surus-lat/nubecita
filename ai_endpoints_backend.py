@@ -535,8 +535,16 @@ async def _ai_bake_bg(image_id: str, node_id: str = "pve-1") -> None:
             try:
                 st = await drv.status(vmid, "qemu")
                 if st.get("status") != "running":
-                    err = f"builder detenido antes de cargar la imagen ({st.get('status')})"
-                    break
+                    # Dos lecturas consecutivas no-running antes de
+                    # rendirse: el builder NO se apaga solo (el user-data
+                    # de horneado no tiene poweroff), así que un stop real
+                    # es anómalo — pero una race puntual no debe matar 14
+                    # minutos de horneado (caso real 18/12).
+                    await asyncio.sleep(5)
+                    st = await drv.status(vmid, "qemu")
+                    if st.get("status") != "running":
+                        err = f"builder detenido antes de cargar la imagen ({st.get('status')})"
+                        break
                 res = await drv.guest_exec(vmid, ["bash", "-c", inspect_cmd])
                 pid = int(res.get("pid") or 0)
                 if not pid:

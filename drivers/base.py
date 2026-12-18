@@ -10,7 +10,7 @@ La interfaz es ASYNC porque la mayoría de operaciones son I/O-bound
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Protocol, Optional, Any, Literal, runtime_checkable
+from typing import Any, Literal, Optional, Protocol, runtime_checkable
 
 
 @dataclass(frozen=True)
@@ -45,10 +45,16 @@ class DriverError(Exception):
     status_code: el HTTP status a devolver (502 para errores de backend,
                  409 para conflictos, etc.)
     detail: mensaje para el usuario/admin
+    http_status: HTTP status REAL del backend (PVE/Incus) cuando el driver
+                 habla con una API — permite distinguir 404 (recurso
+                 inexistente) de errores transitorios (5xx/race). El
+                 llamador NO debe asumir que un error de transporte
+                 significa "el recurso no existe".
     """
-    def __init__(self, status_code: int, detail: str):
+    def __init__(self, status_code: int, detail: str, http_status: Optional[int] = None):
         super().__init__(detail)
         self.status_code = status_code
+        self.http_status = http_status
         self.detail = detail
 
 

@@ -161,7 +161,8 @@ class ProxmoxDriver:
         async with httpx.AsyncClient(verify=False, timeout=30) as c:
             r = await c.get(f"{self._base_url}/api2/json{path}", headers=self._headers())
         if r.status_code >= 400:
-            raise DriverError(502, f"PVE error {r.status_code}: {r.text[:200]}")
+            raise DriverError(502, f"PVE error {r.status_code}: {r.text[:200]}",
+                             http_status=r.status_code)
         return r.json()
     
     async def _post(self, path: str, data: dict) -> dict:
@@ -169,7 +170,8 @@ class ProxmoxDriver:
         async with httpx.AsyncClient(verify=False, timeout=120) as c:
             r = await c.post(f"{self._base_url}/api2/json{path}", headers=self._headers(), data=data)
         if r.status_code >= 400:
-            raise DriverError(502, f"PVE error {r.status_code}: {r.text[:200]}")
+            raise DriverError(502, f"PVE error {r.status_code}: {r.text[:200]}",
+                             http_status=r.status_code)
         return r.json()
     
     async def _delete(self, path: str) -> dict:
@@ -177,7 +179,8 @@ class ProxmoxDriver:
         async with httpx.AsyncClient(verify=False, timeout=120) as c:
             r = await c.delete(f"{self._base_url}/api2/json{path}", headers=self._headers())
         if r.status_code >= 400:
-            raise DriverError(502, f"PVE error {r.status_code}: {r.text[:200]}")
+            raise DriverError(502, f"PVE error {r.status_code}: {r.text[:200]}",
+                             http_status=r.status_code)
         return r.json()
     
     async def _put(self, path: str, data: dict) -> dict:
@@ -185,7 +188,8 @@ class ProxmoxDriver:
         async with httpx.AsyncClient(verify=False, timeout=120) as c:
             r = await c.put(f"{self._base_url}/api2/json{path}", headers=self._headers(), data=data)
         if r.status_code >= 400:
-            raise DriverError(502, f"PVE error {r.status_code}: {r.text[:200]}")
+            raise DriverError(502, f"PVE error {r.status_code}: {r.text[:200]}",
+                             http_status=r.status_code)
         return r.json()
     
     def _get_sync(self, path: str) -> dict:
@@ -240,8 +244,16 @@ class ProxmoxDriver:
         try:
             st = await self._get(f"/nodes/{self._node_name}/{kind}/{vmid}/status/current")
             return st.get("data", {}) or {}
-        except DriverError:
-            return {"status": "absent"}
+        except DriverError as e:
+            # "absent" SOLO si PVE respondió 404 (la VM no existe). Los
+            # errores transitorios (5xx, race de lock, API ocupada) se
+            # propagan: antes TODOS se transformaban en "absent" y un 5xx
+            # momentáneo en el poll del horneado mataba al builder con el
+            # docker load aún en curso (caso real 18/12: qmstop+qmdestroy
+            # de una VM sana a los ~14 min del bake).
+            if e.http_status == 404:
+                return {"status": "absent"}
+            raise
     
     async def next_free_id(self, kind: str = "lxc", base: int = 6100,
                           limit: int = 200, used: set = None) -> int:

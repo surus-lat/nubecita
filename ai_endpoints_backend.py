@@ -26,6 +26,7 @@ import hashlib
 import inspect
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -75,6 +76,36 @@ def _app():
 
 def _registry_root() -> Path:
     return Path(os.environ.get("NUBECITA_AI_IMAGE_REGISTRY", DEFAULT_REGISTRY))
+
+
+def _min_disk_gib_for_artifact(artifact_bytes: int) -> int:
+    """Mínimo de disco para el flujo docker-save de un artefacto dado.
+
+    El pico ocurre durante `docker load`: el tar completo sigue en /tmp
+    mientras se extrae la imagen (que pesa ~= el tar o más). Se estima
+    3x el tamaño del artefacto + 15G de base del OS y margen. El
+    dimensionamiento sale del dato del artefacto, no de un valor por
+    imagen (caso real 2026-12-18: spec de 100G + artefacto de 33 GiB =>
+    docker load murió con ENOSPC a mitad de la extracción)."""
+    gib = artifact_bytes / (1024 ** 3)
+    return int(math.ceil(gib * 3 + 15))
+
+
+def _ai_min_disk_gib(spec) -> int:
+    """Disco mínimo que exige el artefacto del spec (0 si no hay o no está
+    en el registry local)."""
+    if not getattr(spec, "artifact", None):
+        return 0
+    try:
+        path = spec.artifact_path(_registry_root())
+    except Exception:
+        return 0
+    if not path or not path.is_file():
+        return 0
+    try:
+        return _min_disk_gib_for_artifact(path.stat().st_size)
+    except OSError:
+        return 0
 
 
 def _load_registry() -> ai_spec.ImageRegistry:
@@ -1027,6 +1058,10 @@ async def _create_impl(body: EndpointCreate, client: dict):
     endpoint_id = _new_id()
     key = ai_spec.new_api_key()
     now = _now()
+    # El disco se dimensiona desde el tamaño REAL del artefacto (pico del
+    # flujo docker-save ~3x + base); ver _min_disk_gib_for_artifact.
+    effective_disk = max(int(spec.disk_gb), _ai_min_disk_gib(spec),
+                         8 if spec.gpu else 1)
     try:
         with m.db() as c:
             c.execute(
@@ -1037,7 +1072,8 @@ async def _create_impl(body: EndpointCreate, client: dict):
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'provisioning',
                            ?, ?, ?)""",
                 (endpoint_id, client["id"], name, spec.id, spec.image, spec.engine,
-                 spec.model, spec.api, spec.port, spec.cpu, spec.ram_mb, spec.disk_gb,
+                 spec.model, spec.api, spec.port, spec.cpu, spec.ram_mb,
+                 effective_disk,
                  spec.gpu, spec.gpu_model, ai_spec.hash_api_key(key), autostop, now, now),
             )
     except Exception as e:
@@ -1051,7 +1087,7 @@ async def _create_impl(body: EndpointCreate, client: dict):
     vm_body = m.VMCreate(
         cpu=max(1, int(spec.cpu)),
         ram_gb=max(1, (int(spec.ram_mb) + 1023) // 1024),
-        disk_gb=max(int(spec.disk_gb), 8 if spec.gpu else 1),
+        disk_gb=effective_disk,
         name=vm_name,
         image=os.environ.get("NUBECITA_AI_VM_IMAGE", "ubuntu-24.04"),
         gpu=bool(spec.gpu),

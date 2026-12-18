@@ -17,6 +17,7 @@ import sys
 import tempfile
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 _TMP = tempfile.mkdtemp(prefix="nubecita_prov_res_")
@@ -196,6 +197,54 @@ class VmLivenessTests(unittest.IsolatedAsyncioTestCase):
                         await aib._wait_for_ai_vm_endpoint(
                             "ep-x", "pve-1", 1, upstream_host="127.0.0.1", vmid=0)
         self.assertIn("no quedó healthy", str(cm.exception))
+
+
+class TestDiskSizing(unittest.TestCase):
+    """El disco se dimensiona desde el tamaño REAL del artefacto.
+
+    Caso real 2026-12-18: spec de 100G + artefacto de 33 GiB => el pico
+    del flujo docker-save (tar + imagen extraída) superó el disco y
+    `docker load` murió con ENOSPC a mitad de la extracción."""
+
+    def test_min_disk_for_real_artifact(self):
+        # basalt-qwen4-35b: 35.548.423.680 bytes ≈ 33.12 GiB → 115G
+        self.assertEqual(aib._min_disk_gib_for_artifact(35_548_423_680), 115)
+
+    def test_min_disk_scales_with_artifact(self):
+        self.assertEqual(aib._min_disk_gib_for_artifact(1024 ** 3), 18)
+        self.assertEqual(aib._min_disk_gib_for_artifact(100 * 1024 ** 3), 315)
+
+    def test_spec_without_artifact_needs_nothing(self):
+        class _S:
+            artifact = ""
+        self.assertEqual(aib._ai_min_disk_gib(_S()), 0)
+
+    def test_spec_artifact_missing_from_registry_is_zero(self):
+        class _S:
+            artifact = "no-existe.tar"
+
+            def artifact_path(self, root):
+                return Path(root) / "no-existe.tar"
+
+        with mock.patch.dict(os.environ, {"NUBECITA_AI_IMAGE_REGISTRY": _TMP}):
+            self.assertEqual(aib._ai_min_disk_gib(_S()), 0)
+
+    def test_spec_artifact_present_sizes_from_real_bytes(self):
+        class _S:
+            artifact = "img.tar"
+
+            def artifact_path(self, root):
+                return Path(root) / "img.tar"
+
+        p = os.path.join(_TMP, "img.tar")
+        with open(p, "wb") as f:
+            f.seek(10 * 1024 ** 3 - 1)  # archivo sparse de ~10 GiB
+            f.write(b"\0")
+        try:
+            with mock.patch.dict(os.environ, {"NUBECITA_AI_IMAGE_REGISTRY": _TMP}):
+                self.assertEqual(aib._ai_min_disk_gib(_S()), 45)  # 30+15
+        finally:
+            os.unlink(p)
 
 
 if __name__ == "__main__":

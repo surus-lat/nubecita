@@ -506,7 +506,11 @@ class ProxmoxDriver:
     async def claim_gpu(self, prefer_model: str = "") -> dict:
         """Reserva una GPU libre: crea el mapping PCI y devuelve {gpu, mapping_id}."""
         inv = await self.gpu_inventory()
-        free = self._gpu_pick_order([g for g in inv if g["in_use_by"] is None], prefer_model)
+        # GPUs evitadas al reclamar (p.ej. inestables bajo carga VFIO):
+        # NUBECITA_GPU_AVOID="0000:a1:00.0,0000:xx:00.0" (BDF exactos de PVE).
+        # Default vacío => sin filtrado (comportamiento intacto).
+        avoid = {a.strip() for a in os.environ.get("NUBECITA_GPU_AVOID", "").split(",") if a.strip()}
+        free = self._gpu_pick_order([g for g in inv if g["in_use_by"] is None and g["addr"] not in avoid], prefer_model)
         if not free:
             raise DriverError(409, "no hay GPUs disponibles en el cluster")
         last_err = None

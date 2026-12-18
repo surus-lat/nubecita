@@ -63,6 +63,10 @@ class EndpointCreate(BaseModel):
     autostop_minutes: Optional[int] = Field(default=None, ge=0, le=10080)
 
 
+class ChatRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=8000)
+
+
 def _app():
     if _m is None:
         raise RuntimeError("ai_endpoints_backend no inicializado")
@@ -1062,6 +1066,49 @@ async def _get_impl(endpoint_id: str, client: dict):
     return _serialize(_row_for_user(endpoint_id, client))
 
 
+async def _chat_impl(endpoint_id: str, message: str, client: dict):
+    """Mini-chat de la consola: reenvía el mensaje al motor del endpoint.
+
+    La consola ya está autenticada (token de usuario), así que este proxy
+    evita pedir la API key del endpoint y evita problemas de CORS: el
+    navegador habla same-origin con cloudapi y cloudapi habla con el motor
+    de la VM por la red interna.
+    """
+    row = _row_for_user(endpoint_id, client)
+    if row["status"] != "running":
+        raise HTTPException(409, f"el endpoint no está activo (estado {row['status']})")
+    host = row.get("upstream_host") or ""
+    port = int(row.get("host_port") or 0)
+    if not host or not port:
+        raise HTTPException(503, "el endpoint no tiene un motor registrado")
+    base = f"http://{host}:{port}"
+    async with httpx.AsyncClient(timeout=180) as hc:
+        model = row.get("model") or ""
+        try:
+            mg = await hc.get(base + "/v1/models")
+            if mg.status_code == 200:
+                data = mg.json().get("data") or []
+                if data and data[0].get("id"):
+                    model = data[0]["id"]
+        except Exception:
+            pass
+        if not model:
+            raise HTTPException(502, "el motor no reportó ningún modelo")
+        r = await hc.post(base + "/v1/chat/completions", json={
+            "model": model,
+            "messages": [{"role": "user", "content": message}],
+        })
+    if r.status_code != 200:
+        raise HTTPException(502, f"el motor respondió {r.status_code}: {r.text[:200]}")
+    data = r.json()
+    reply = ""
+    try:
+        reply = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+    except Exception:
+        reply = ""
+    return {"reply": reply, "model": model}
+
+
 async def _stop_impl(endpoint_id: str, client: dict):
     row = _row_for_user(endpoint_id, client)
     if row["status"] == "stopped":
@@ -1265,6 +1312,9 @@ def install(app_module) -> None:
     async def get_route(endpoint_id: str, client=auth_dep):
         return await _get_impl(endpoint_id, client)
 
+    async def chat_route(endpoint_id: str, body: ChatRequest, client=auth_dep):
+        return await _chat_impl(endpoint_id, body.message, client)
+
     async def stop_route(endpoint_id: str, client=auth_dep):
         return await _stop_impl(endpoint_id, client)
 
@@ -1288,6 +1338,7 @@ def install(app_module) -> None:
     router.add_api_route("/ai/endpoints/{endpoint_id}", get_route, methods=["GET"])
     router.add_api_route("/ai/endpoints/{endpoint_id}/stop", stop_route, methods=["POST"])
     router.add_api_route("/ai/endpoints/{endpoint_id}", delete_route, methods=["DELETE"])
+    router.add_api_route("/ai/endpoints/{endpoint_id}/chat", chat_route, methods=["POST"])
     m.app.include_router(router)
     m.app.include_router(agent_router, prefix="/agent")
 

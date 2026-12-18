@@ -509,6 +509,16 @@ body.has-nav #contentWrap{margin-left:var(--nav-w);transition:margin-left .18s e
 .ai-empty p{max-width:480px;margin:0 auto 15px;color:var(--mut);font-size:12px;line-height:1.55}
 .ai-load-error{padding:16px;background:var(--panel);border:1px solid var(--line);border-radius:12px}
 .ai-load-error p{margin:0 0 10px;color:var(--bad);font-size:13px}
+.ai-minichat{margin-top:12px;border-top:1px solid var(--line);padding-top:10px}
+.ai-minichat-label{display:block;font-size:11px;font-weight:650;margin-bottom:6px;color:var(--mut)}
+.ai-chat-log{max-height:230px;min-height:56px;overflow:auto;display:flex;flex-direction:column;gap:6px;padding:8px;border:1px solid var(--line);border-radius:8px;background:var(--panel2)}
+.ai-chat-msg{font-size:12.5px;line-height:1.45;padding:6px 9px;border-radius:8px;max-width:88%;white-space:pre-wrap;word-break:break-word}
+.ai-chat-msg.user{align-self:flex-end;background:var(--acc);color:#fff}
+.ai-chat-msg.assistant{align-self:flex-start;background:var(--panel3);color:var(--txt)}
+.ai-chat-msg.error{align-self:flex-start;background:var(--acc-dim);color:var(--bad)}
+.ai-chat-form{display:flex;gap:6px;margin-top:8px}
+.ai-chat-form input{flex:1;min-width:0}
+.ai-chat-thinking{opacity:.65;font-style:italic}
 .ai-modal{width:min(760px,94vw);max-height:90vh;overflow:auto}
 .ai-modal h3{margin-bottom:5px;padding-right:32px}
 .ai-modal>.x{position:absolute;top:12px;right:12px;width:30px;height:30px;min-height:30px;padding:0;
@@ -2125,13 +2135,7 @@ function aiCard(e){
       ${chips.map(c=>`<span class="ai-chip">${c}</span>`).join("")}
       <span class="ai-chip">${esc(e.engine||"motor incluido")}</span>
     </div>
-    ${running?`<div class="ai-connect">
-      <span class="ai-connect-label">URL de la API</span>
-      <div class="ai-copyline">
-        <code id="aiUrl-${esc(e.id)}" title="${esc(url)}">${esc(url||"Disponible al activarse")}</code>
-        <button class="sm" onclick="aiCopyEl('aiUrl-${esc(e.id)}',this)" aria-label="Copiar URL de ${esc(e.name)}">Copiar</button>
-      </div>
-    </div>`:e.status==="stopped"?`<div class="ai-connect">
+    ${!running&&e.status==="stopped"?`<div class="ai-connect">
       <span class="ai-connect-label">Sin cómputo activo</span>
       <p class="ai-field-help">No recibe requests mientras está detenido. Para usar esta configuración, desplegá un endpoint nuevo.</p>
     </div>`:""}
@@ -2144,7 +2148,7 @@ function aiCard(e){
     </dl>
     ${e.error?`<details class="ai-error-detail"><summary>Ver detalle del error</summary><div style="margin-top:6px">${esc(e.error)}</div></details>`:""}
     <div class="ai-actions">
-      ${running?`<button class="ghost sm" onclick="aiOpenConnect('${esc(e.id)}')">Cómo conectar</button>`:`<span class="hint">${e.status==="stopped"?"Sin cómputo activo":""}</span>`}
+      ${running?`<button class="ghost sm" onclick="aiOpenConnect('${esc(e.id)}')">Cómo usarlo</button>`:`<span class="hint">${e.status==="stopped"?"Sin cómputo activo":""}</span>`}
       <span class="spacer"></span>
       ${running?`<button class="ghost sm" onclick="aiStop('${esc(e.id)}',${jsq(e.name)},this)">Detener</button>`:""}
       <button class="danger sm" onclick="aiDelete('${esc(e.id)}',${jsq(e.name)},this)" aria-label="Eliminar ${esc(e.name)}">Eliminar</button>
@@ -2170,13 +2174,7 @@ function aiImageCard(im){
     badge=st[0];cls=st[1];
     const running=primary.status==="running";
     const url=aiEndpointUrl(primary);
-    body=running?`<div class="ai-connect">
-      <span class="ai-connect-label">URL de la API</span>
-      <div class="ai-copyline">
-        <code id="aiUrl-${esc(primary.id)}" title="${esc(url)}">${esc(url||"Disponible al activarse")}</code>
-        <button class="sm" onclick="aiCopyEl('aiUrl-${esc(primary.id)}',this)" aria-label="Copiar URL de ${esc(primary.name)}">Copiar</button>
-      </div>
-    </div>`:`<div class="ai-connect">
+    body=running?"":`<div class="ai-connect">
       <span class="ai-connect-label">${primary.status==="stopped"?"Sin cómputo activo":primary.status==="failed"?"Despliegue con error":"Desplegando…"}</span>
       <p class="ai-field-help">${primary.status==="stopped"?"Este endpoint está detenido. Desplegá uno nuevo para volver a usarlo.":primary.status==="failed"?"El despliegue no pudo completarse. Eliminalo y desplegá uno nuevo para reintentar.":"Estamos levantando el modelo. En unos minutos vas a poder conectarlo."}</p>
     </div>`;
@@ -2404,7 +2402,7 @@ function aiOpenConnect(id){
     <h3 id="aiConnectTitle">Conectar a ${esc(ep.name)}</h3>
     <p class="ai-modal-intro">Usá cualquier cliente compatible con OpenAI. La key es la que guardaste al crear el endpoint.</p>
     <div class="ai-credential">
-      <label>URL base</label>
+      <label>URL de la API</label>
       <div class="ai-copyline"><code id="aiConnectUrl">${esc(url)}</code><button class="sm" onclick="aiCopyEl('aiConnectUrl',this)">Copiar</button></div>
     </div>
     <div class="ai-credential">
@@ -2420,12 +2418,51 @@ function aiOpenConnect(id){
   -d '{"model":"${esc(model)}","input":"Hola"}'</pre>
       <button class="ghost sm copybtn" onclick="aiCopyEl('aiConnectCurl',this)">Copiar</button>
     </div>
+    <div class="ai-minichat">
+      <label class="ai-minichat-label" for="aiChatInput">Probar en vivo</label>
+      <div class="ai-chat-log" id="aiChatLog" aria-live="polite"></div>
+      <form class="ai-chat-form" onsubmit="return aiChatSend(event,'${esc(ep.id)}')">
+        <input id="aiChatInput" type="text" placeholder="Escribí un mensaje para probar el endpoint…" autocomplete="off" maxlength="2000">
+        <button class="sm primary" id="aiChatBtn" type="submit">Probar</button>
+      </form>
+      <p class="ai-field-help">El mensaje va directo al endpoint en vivo; la consola ya está autenticada, no hace falta la API key.</p>
+    </div>
     <div class="mfoot"><span class="msg">${esc(aiApiLabel(ep.api))}</span><button class="primary" onclick="aiCloseConnect()">Cerrar</button></div>
   </div>`;
   document.body.appendChild(host);
   setTimeout(()=>host.querySelector("button.primary")?.focus(),0);
 }
 function aiCloseConnect(){$("#aiConnectModal")?.remove();aiRestoreFocus();}
+function aiChatAppend(role,text,raw){
+  const log=$("aiChatLog");if(!log)return null;
+  const d=document.createElement("div");
+  d.className="ai-chat-msg "+role;
+  if(raw)d.innerHTML=text;else d.textContent=text;
+  log.appendChild(d);log.scrollTop=log.scrollHeight;
+  return d;
+}
+async function aiChatSend(ev,id){
+  ev.preventDefault();
+  const input=$("aiChatInput"),btn=$("aiChatBtn");
+  if(!input||!btn||btn.disabled)return false;
+  const text=input.value.trim();
+  if(!text)return false;
+  aiChatAppend("user",text,false);
+  input.value="";btn.disabled=true;
+  const old=btn.textContent;btn.textContent="…";
+  const thinking=aiChatAppend("assistant","pensando…",true);
+  thinking.classList.add("ai-chat-thinking");
+  try{
+    const r=await api("/ai/endpoints/"+encodeURIComponent(id)+"/chat","POST",{message:text});
+    thinking.remove();
+    aiChatAppend("assistant",r.reply||"(respuesta vacía)",false);
+  }catch(e){
+    thinking.remove();
+    aiChatAppend("error",e.message||"El endpoint no respondió.",false);
+  }
+  btn.disabled=false;btn.textContent=old;input.focus();
+  return false;
+}
 async function aiStop(id,name,btn){
   if(!confirm(`¿Detener “${name}”?\n\nDeja de consumir cómputo y de facturarse. En esta versión no se puede reanudar: para volver a usarlo, desplegá un endpoint nuevo.`))return;
   busy(btn,"Deteniendo…");

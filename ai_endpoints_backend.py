@@ -42,6 +42,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from pydantic import BaseModel, Field
 
 import ai_endpoints as ai_spec
+import lifecycle
 import scheduler as scheduler_mod
 
 log = logging.getLogger(__name__)
@@ -568,12 +569,13 @@ async def _ai_bake_bg(image_id: str, node_id: str = "pve-1") -> None:
                 await drv.destroy(vmid, "qemu")
             except Exception:
                 pass
+        # Ratchet F-4: escrituras de status van por lifecycle (CAS), nunca
+        # SQL crudo. ok => force_delete (provisioning->deleted); si no,
+        # provision_fail (provisioning->failed).
         with m.db() as c:
-            c.execute(
-                "UPDATE resources SET status=? WHERE kind='vm' AND ref_id=? "
-                "AND managed_by=?",
-                ("deleted" if ok else "failed", str(vmid), f"ai:bake:{image_id}"),
-            )
+            lifecycle.transition(
+                c, client_id="admin", kind="vm", ref_id=str(vmid),
+                event="force_delete" if ok else "provision_fail")
 
 
 def _prepare_vm_bootstrap(endpoint_id: str, ip: str = "", gw: str = "",

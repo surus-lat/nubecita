@@ -280,9 +280,18 @@ def _ai_vm_user_data(spec: ai_spec.ImageSpec, artifact_url: str = "",
     ]
     if artifact_url:
         lines += [
-            # -C - (resume) + --retry-all-errors: los artefactos pesan ~33G y
-            # un corte a mitad de la descarga debe reanudar, no reiniciar.
-            f"curl -fL -C - --retry 10 --retry-delay 5 --retry-all-errors --retry-connrefused {shlex.quote(artifact_url)} -o /tmp/nubecita-ai-image.tar",
+            # Los artefactos pesan ~35G y un corte a mitad debe REANUDAR
+            # (-C -), no reiniciar. Bucle propio en vez de --retry*:
+            # --retry-all-errors requiere curl >= 7.71 y la template 20.04
+            # trae 7.68 -> 'option unknown' mataba el bootstrap completo y
+            # el engine nunca arrancaba (caso real 2026-12-18, e2e GPU).
+            # Los flags de abajo (-f -L -C - -o) existen en cualquier curl.
+            "_ok=0",
+            "for _i in $(seq 1 12); do",
+            f"  curl -fL -C - {shlex.quote(artifact_url)} -o /tmp/nubecita-ai-image.tar && _ok=1 && break",
+            "  sleep 5",
+            "done",
+            '[ "$_ok" = 1 ] || { echo "descarga del artefacto fallo" >&2; exit 1; }',
         ]
         if spec.sha256:
             lines += [f"echo {shlex.quote(spec.sha256 + '  /tmp/nubecita-ai-image.tar')} | sha256sum -c -"]

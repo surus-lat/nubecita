@@ -365,6 +365,9 @@ def main():
         ("test_containers.py", "test_containers"),  # Apache-2.0 Docker container driver
         ("test_vision_e2e.py", "test_vision_e2e"),  # paridad de visión: enroll/GPU/SSH/leads/installers
         ("test_ecosystem_15.py", "test_ecosystem_15"),  # issue #15: Incus/export/reservas/OIDC/metrics/SBOM
+        ("test_ai_endpoints_manifest.py", "test_ai_endpoints_manifest"),  # AI endpoints: validación de manifiestos
+        ("test_ai_endpoints_backend.py", "test_ai_endpoints_backend"),  # AI endpoints: CRUD/cuotas/autostop/proxy/streaming
+        ("test_ai_endpoints_agent.py", "test_ai_endpoints_agent"),  # AI endpoints: contrato VM/QEMU/túnel del agente
     ]
     for test_file, name in tests:
         try:

@@ -428,6 +428,12 @@ async def credit_billing_loop():
                     await _reconcile_orphan_provisioning(log)
                 except Exception as e:
                     log.error(f"reconcile orphan provisioning falló: {e}")
+            # F-050: reconcile de AI endpoints colgados en provisioning
+            if tick % 10 == 0:
+                try:
+                    await _reconcile_stuck_ai_endpoints(log)
+                except Exception as e:
+                    log.error(f"reconcile stuck AI endpoints falló: {e}")
             with db() as c:
                 rows = c.execute("SELECT * FROM resources WHERE kind IN ('vm','container','ai_endpoint') AND status='running'").fetchall()
             for r in rows:
@@ -4880,6 +4886,62 @@ async def _handle_failed_job(job: dict, log):
             expected="provisioning",
             extra_set=extra,
         )
+    # F-050: si el job era de un AI endpoint, cerrarlo también — si no queda
+    # colgado en 'provisioning' para siempre (incidente ep-f3db22dd 17/12:
+    # job abortado a mano, endpoint stuck 8h).
+    ep_id = payload.get("ai_endpoint_id") or ""
+    if ep_id:
+        try:
+            import ai_endpoints_backend as _aib
+            _aib._update_endpoint(ep_id, status="failed",
+                                  error=f"provisioning falló (max attempts, job {job['id']})")
+        except Exception as e:
+            log.error(f"F-050: no se pudo marcar endpoint {ep_id} failed: {e}")
+
+
+async def _reconcile_stuck_ai_endpoints(log):
+    """F-050: cierra AI endpoints colgados en 'provisioning'.
+
+    Un endpoint queda stuck si su job de provisioning murió de formas que no
+    pasan por el manejo normal: abort manual (lease_owner 'manual:*'), crash
+    del proceso, o fila de recurso cerrada a failed/deleted por cirugía.
+    Regla: status='provisioning' + SIN job activo para su vmid + sin fila de
+    recurso viva en provisioning => failed. Ventana de gracia 20 min (el
+    provisioning legítimo puede tardar ~15 min con GPU).
+    """
+    with db() as c:
+        rows = c.execute("""
+            SELECT e.id, e.vmid, e.updated_at FROM ai_endpoints e
+            WHERE e.status='provisioning'
+        """).fetchall()
+    if not rows:
+        return
+    now = time.time()
+    for e in rows:
+        vmid = int(e["vmid"] or 0)
+        upd = float(e["updated_at"] or 0)
+        if not vmid or (now - upd) < 1200:  # gracia 20 min
+            continue
+        with db() as c:
+            has_job = c.execute("""
+                SELECT 1 FROM jobs j
+                WHERE j.kind='provision_vm' AND j.resource_ref=?
+                AND j.state NOT IN ('done','failed') LIMIT 1
+            """, (str(vmid),)).fetchone()
+            res_alive = c.execute("""
+                SELECT 1 FROM resources r
+                WHERE r.kind='vm' AND r.ref_id=? AND r.status='provisioning' LIMIT 1
+            """, (str(vmid),)).fetchone()
+        if has_job or res_alive:
+            continue
+        log.warning(f"F-050: endpoint {e['id']} (vmid {vmid}) colgado en provisioning "
+                    f"sin job ni recurso vivo -> failed")
+        try:
+            import ai_endpoints_backend as _aib
+            _aib._update_endpoint(e["id"], status="failed",
+                                  error="provisioning colgado: job/recurso muertos (sweep F-050)")
+        except Exception as ex:
+            log.error(f"F-050: no se pudo cerrar endpoint {e['id']}: {ex}")
 
 
 async def _provision_vm_from_job(job: dict, payload: dict, owner: str = None):

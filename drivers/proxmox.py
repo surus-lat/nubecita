@@ -265,6 +265,35 @@ class ProxmoxDriver:
             return i
         raise DriverError(500, "no hay vmid libre")
     
+    # ─── Plantillas horneadas + guest-exec (fast path AI < 5 min) ────────
+
+    async def make_template(self, vmid: int) -> dict:
+        """Convierte la VM (detenida) en plantilla: POST /{vmid}/template."""
+        return await self._post(f"/nodes/{self._node_name}/qemu/{vmid}/template", {})
+
+    async def guest_exec(self, vmid: int, command: list) -> dict:
+        """Ejecuta un comando en el guest vía QEMU guest agent.
+
+        PVE espera los argumentos como parámetros `command` repetidos (httpx
+        los arma desde una lista de tuplas). Devuelve {"pid": N}; el
+        resultado se lee con guest_exec_status.
+        """
+        url = (f"{self._base_url}/api2/json"
+               f"/nodes/{self._node_name}/qemu/{vmid}/agent/exec")
+        data = [("command", str(c)) for c in command]
+        async with httpx.AsyncClient(verify=False, timeout=60) as c:
+            r = await c.post(url, headers=self._headers(), data=data)
+        if r.status_code >= 400:
+            raise DriverError(502, f"PVE guest-exec {vmid} error {r.status_code}: {r.text[:200]}")
+        return {"pid": int((r.json().get("data") or {}).get("pid") or 0)}
+
+    async def guest_exec_status(self, vmid: int, pid: int) -> dict:
+        """Resultado de un guest_exec: {exited, exitcode, out-data, ...}."""
+        path = (f"/nodes/{self._node_name}/qemu/{vmid}/agent/exec-status"
+                f"?pid={int(pid)}")
+        res = await self._get(path)
+        return res.get("data") or {}
+
     # ─── Ciclo de vida ────────────────────────────────────────────────────
     
     async def start(self, vmid: int, kind: str = "") -> dict:
@@ -663,10 +692,20 @@ class ProxmoxDriver:
         """Crea un LXC."""
         return await self._post(f"/nodes/{self._node_name}/lxc", data)
     
-    async def clone_qemu(self, template_vmid: int, new_vmid: int, name: str) -> dict:
-        """Clona una VM QEMU desde un template."""
+    async def clone_qemu(self, template_vmid: int, new_vmid: int, name: str,
+                         linked: bool = False) -> dict:
+        """Clona una VM QEMU desde un template.
+
+        linked=True hace clone ENLAZADO (backing file sobre el disco del
+        template): instantáneo y thin — los deploys desde una plantilla
+        horneada (imagen docker precargada, 100G+) no pagan la conversión
+        completa del disco. El template es inmutable por definición, así que
+        la cadena de backing es segura; el resize posterior opera sobre el
+        overlay enlazado. Default False = full (comportamiento histórico).
+        """
         return await self._post(f"/nodes/{self._node_name}/qemu/{template_vmid}/clone", {
-            "newid": str(new_vmid), "full": "1", "target": self._node_name,
+            "newid": str(new_vmid), "full": "0" if linked else "1",
+            "target": self._node_name,
             "name": re.sub(r"-+$", "", (name or "")[:15]) or f"vm{new_vmid}"
         })
     

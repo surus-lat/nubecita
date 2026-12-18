@@ -233,10 +233,19 @@ def _register_artifact(node_id: str, path: Path) -> str:
 
 
 def _ai_vm_user_data(spec: ai_spec.ImageSpec, artifact_url: str = "",
-                     ip: str = "", gw: str = "", dns: str = "") -> str:
+                     ip: str = "", gw: str = "", dns: str = "",
+                     bake: bool = False) -> str:
     """Cloud-init para cargar una imagen autocontenida y arrancar el Engine.
 
     El Engine corre como contenedor DENTRO de la VM, nunca en el host agente.
+
+    bake=True genera la variante de horneado (POST /ai/images/{id}/bake):
+    sin GPU ni Engine — sólo red + docker + carga de la imagen. El fetch es
+    CONDICIONAL en ambos modos: si la plantilla ya trae la imagen precargada
+    el bloque entero se saltea. Eso es lo que baja un deploy con GPU de
+    ~40 min a < 5 min (caso real 2026-12-18, threshold de Moni): descargar
+    35G + sha256 + docker load POR VM no entra en 5 minutos con ninguna
+    red; la plantilla horneada paga ese costo una sola vez.
     """
     env_args = " ".join(shlex.quote(f"{k}={v}") for k, v in sorted(spec.env.items()))
     cmd = " ".join(shlex.quote(x) for x in (spec.command or []))
@@ -287,6 +296,9 @@ def _ai_vm_user_data(spec: ai_spec.ImageSpec, artifact_url: str = "",
         "  apt-get install -y docker.io curl ca-certificates",
         "  systemctl enable --now docker || true",
         "fi",
+    ]
+    if not bake:
+        lines += [
         f"GPU_REQUIRED={gpu}",
         "GPU_ARGS=''",
         "if [ \"$GPU_REQUIRED\" = 1 ]; then",
@@ -310,7 +322,9 @@ def _ai_vm_user_data(spec: ai_spec.ImageSpec, artifact_url: str = "",
         "fi",
     ]
     if artifact_url:
-        lines += [
+        # Guard genérico: imagen precargada (plantilla horneada) -> skip del
+        # fetch completo; plantilla cold -> descarga+sha256+load como siempre.
+        fetch = [
             # Los artefactos pesan ~35G y un corte a mitad debe REANUDAR
             # (-C -), no reiniciar. Bucle propio en vez de --retry*:
             # --retry-all-errors requiere curl >= 7.71 y la template 20.04
@@ -325,16 +339,18 @@ def _ai_vm_user_data(spec: ai_spec.ImageSpec, artifact_url: str = "",
             '[ "$_ok" = 1 ] || { echo "descarga del artefacto fallo" >&2; exit 1; }',
         ]
         if spec.sha256:
-            lines += [f"echo {shlex.quote(spec.sha256 + '  /tmp/nubecita-ai-image.tar')} | sha256sum -c -"]
-        lines += [
+            fetch.append(f"echo {shlex.quote(spec.sha256 + '  /tmp/nubecita-ai-image.tar')} | sha256sum -c -")
+        fetch += [
             "docker load -i /tmp/nubecita-ai-image.tar",
             "rm -f /tmp/nubecita-ai-image.tar",
         ]
+        lines += [f"if ! docker image inspect {image} >/dev/null 2>&1; then"] + fetch + ["fi"]
     else:
         lines += [
             f"if ! docker image inspect {image} >/dev/null 2>&1; then docker pull {image}; fi",
         ]
-    lines += [
+    if not bake:
+        lines += [
         "docker rm -f nubecita-ai-engine >/dev/null 2>&1 || true",
         "docker run -d --restart=always --name nubecita-ai-engine --network host $GPU_ARGS "
         + (f"-e {env_args} " if env_args else "")
@@ -367,6 +383,199 @@ def _vm_engine_host_port(vmid: int) -> int:
     return base + max(0, int(vmid) - vm_base)
 
 
+def _artifact_download_url(spec: ai_spec.ImageSpec) -> str:
+    """URL para bajar el artefacto de un spec ('' si no tiene).
+
+    Las VMs corren en la misma red que cloudapi: bajar el artefacto por la
+    URL pública lo saca al borde de Cloudflare y lo trae de vuelta por el
+    túnel (~12 GB/h en la práctica). NUBECITA_ARTIFACT_BASE_URL fija la base
+    interna (ej. http://10.20.0.20:8088); sin ella, fallback al dominio
+    público.
+    """
+    if not spec.artifact:
+        return ""
+    path = spec.artifact_path(_registry_root())
+    if not path or not path.is_file():
+        raise RuntimeError(f"artefacto no encontrado para {spec.id}")
+    token = _register_artifact("*", path)
+    m = _app()
+    _abase = os.environ.get("NUBECITA_ARTIFACT_BASE_URL", "").strip().rstrip("/")
+    if _abase:
+        return f"{_abase}/ai/artifacts/{token}"
+    return f"https://{getattr(m, 'CLOUD_DOMAIN', '') or AI_PUBLIC_DOMAIN}/ai/artifacts/{token}"
+
+
+def _baked_template_vmid(image_id: str) -> int:
+    """template_vmid de un horneado 'done' para image_id, o 0 si no lo hay.
+
+    Fast path de provisioning (threshold 5 min, 2026-12-18): si existe una
+    plantilla horneada con la imagen docker ya cargada, el endpoint arranca
+    desde ella y el bootstrap se saltea descarga+load por el guard
+    condicional de _ai_vm_user_data.
+    """
+    try:
+        with _app().db() as c:
+            row = c.execute(
+                "SELECT template_vmid FROM ai_baked_templates "
+                "WHERE image_id=? AND status='done'", (image_id,)
+            ).fetchone()
+        return int(row["template_vmid"] or 0) if row else 0
+    except Exception:
+        # Tabla ausente (DB anterior a esta versión) o DB ilesible: cold path.
+        return 0
+
+
+# ---------------------------------------------------------------------------
+# Horneado de plantillas (fast path < 5 min, 2026-12-18)
+# ---------------------------------------------------------------------------
+# Un deploy con GPU tardaba ~40 min porque CADA VM descargaba el artefacto
+# (35G), verificaba sha256 y hacía `docker load`. Ninguna red achica eso
+# dentro del threshold de 5 min de Moni. La solución generalista: hornear una
+# plantilla PVE con la imagen docker YA cargada (una sola vez, vía
+# POST /ai/images/{id}/bake, admin), y que el provisioning clone desde esa
+# plantilla — el guard condicional de _ai_vm_user_data saltea descarga+load
+# en cada deploy posterior. Sin cambios de comportamiento en el cold path.
+
+AI_BAKE_TIMEOUT_MIN = int(os.environ.get("NUBECITA_AI_BAKE_TIMEOUT_MIN", "90"))
+AI_BAKE_POLL_EVERY = 30
+_bake_tasks: set = set()  # refs fuertes para que el GC no mate las tasks
+
+
+def _bake_row(image_id: str):
+    with _app().db() as c:
+        row = c.execute("SELECT * FROM ai_baked_templates WHERE image_id=?",
+                        (image_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def _set_bake(image_id: str, **kw) -> None:
+    if not kw:
+        return
+    sets = ", ".join(f"{k}=?" for k in kw)
+    with _app().db() as c:
+        c.execute(
+            f"UPDATE ai_baked_templates SET {sets}, updated_at=? WHERE image_id=?",
+            (*kw.values(), _now(), image_id),
+        )
+
+
+async def _ai_bake_bg(image_id: str, node_id: str = "pve-1") -> None:
+    """Hornea una plantilla con la imagen docker del spec ya cargada.
+
+    VM builder (clone linked del template base, SIN GPU) -> arranque ->
+    cloud-init baja y carga la imagen -> se sondea qga
+    (`docker image inspect`) -> al aparecer: stop + make_template -> fila
+    'done' con template_vmid. Timeout o fallo -> 'failed' + destroy builder.
+
+    NO pasa por la cola de provision jobs: un bake ocupa ~20 min y
+    bloquearía todo el provisioning de clientes. El estado vive en
+    ai_baked_templates y install() reconcilia 'baking' huérfanos al
+    reiniciar (el worker de bake no sobrevive reinicios).
+    """
+    log = logging.getLogger("cloudapi.ai_bake")
+    m = _app()
+    drv = m._driver_for_node(node_id)
+    spec = _load_registry().images.get(image_id)
+    if spec is None:
+        _set_bake(image_id, status="failed", error=f"imagen {image_id} no existe")
+        return
+    try:
+        artifact_url = _artifact_download_url(spec)
+    except RuntimeError as e:
+        _set_bake(image_id, status="failed", error=str(e))
+        return
+    # vmid del builder: el primer libre desde la base, con la fila de
+    # resources como candado de unicidad (mismo patrón atómico que create_vm;
+    # managed_by='ai:bake:<id>' lo distingue de las VMs de clientes).
+    disk_gb = _ai_min_disk_gib(spec) or 40
+    vmid = 0
+    with m.db() as c:
+        for cand in range(m.VM_ID_BASE, m.VM_ID_BASE + 300):
+            cur = c.execute(
+                "INSERT INTO resources (client_id, kind, ref_id, name, cpu, ram_mb, "
+                "disk_gb, status, host_id, gpu_mapping, gpu_model, node_id, "
+                "interruptible, managed_by) "
+                "SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS ("
+                "  SELECT 1 FROM resources WHERE kind='vm' AND ref_id=? "
+                "  AND status NOT IN ('deleted','failed'))",
+                ("admin", "vm", str(cand), f"ai-bake-{image_id}"[:64], 4, 8192,
+                 disk_gb, "provisioning", "", "", "", node_id, 0,
+                 f"ai:bake:{image_id}", str(cand)),
+            )
+            if cur.rowcount:
+                vmid = cand
+                break
+    if not vmid:
+        _set_bake(image_id, status="failed",
+                  error="sin vmid libre para el builder")
+        return
+    _set_bake(image_id, builder_vmid=vmid, node_id=node_id,
+              status="baking", error="")
+    ip = f"{m.VM_NET_PREFIX}.{vmid - m.VM_ID_BASE + 2}/24"
+    user_data = _ai_vm_user_data(
+        spec, artifact_url, ip=ip, gw=m.CLOUD_GW,
+        dns=os.environ.get("NUBECITA_VM_NAMESERVER", ""), bake=True)
+    body = m.VMCreate(cpu=4, ram_gb=8, disk_gb=disk_gb,
+                      name=f"ai-bake-{image_id}"[:15], gpu=False)
+    ok = False
+    err = ""
+    try:
+        await m._create_qemu_gpu_vm(vmid, {"id": "admin", "ssh_key": ""}, body,
+                                    body.name, ip, "", node_id=node_id,
+                                    user_data=user_data)
+        await m._start_qemu_vm_fail_fast(drv, vmid)
+        # Sondeo: ¿la imagen ya está dentro del guest? (qga puede tardar un
+        # par de minutos en levantar; los errores acá son transitorios).
+        inspect_cmd = (f"docker image inspect {shlex.quote(spec.image)} "
+                       ">/dev/null 2>&1 && echo BAKED")
+        deadline = time.time() + AI_BAKE_TIMEOUT_MIN * 60
+        while time.time() < deadline:
+            await asyncio.sleep(AI_BAKE_POLL_EVERY)
+            try:
+                st = await drv.status(vmid, "qemu")
+                if st.get("status") != "running":
+                    err = f"builder detenido antes de cargar la imagen ({st.get('status')})"
+                    break
+                res = await drv.guest_exec(vmid, ["bash", "-c", inspect_cmd])
+                pid = int(res.get("pid") or 0)
+                if not pid:
+                    continue
+                await asyncio.sleep(5)
+                out = await drv.guest_exec_status(vmid, pid)
+                if "BAKED" in str(out.get("out-data") or ""):
+                    ok = True
+                    break
+            except Exception as e:  # qga no levantó todavía / API transitoria
+                log.warning("bake %s poll: %s", image_id, e)
+        if ok:
+            try:
+                await drv.stop(vmid, "qemu")
+            except Exception:
+                pass
+            await drv.make_template(vmid)
+            _set_bake(image_id, status="done", template_vmid=vmid, error="")
+            log.info("bake %s listo: plantilla %d", image_id, vmid)
+        else:
+            _set_bake(image_id, status="failed",
+                      error=err or f"timeout tras {AI_BAKE_TIMEOUT_MIN} min")
+    except Exception as e:
+        err = str(e)[:300]
+        _set_bake(image_id, status="failed", error=err)
+        log.error("bake %s fallo: %s", image_id, e)
+    finally:
+        if not ok:
+            try:
+                await drv.destroy(vmid, "qemu")
+            except Exception:
+                pass
+        with m.db() as c:
+            c.execute(
+                "UPDATE resources SET status=? WHERE kind='vm' AND ref_id=? "
+                "AND managed_by=?",
+                ("deleted" if ok else "failed", str(vmid), f"ai:bake:{image_id}"),
+            )
+
+
 def _prepare_vm_bootstrap(endpoint_id: str, ip: str = "", gw: str = "",
                           dns: str = "") -> dict:
     """Prepara user-data + datos de publicación para la VM de un endpoint."""
@@ -377,21 +586,7 @@ def _prepare_vm_bootstrap(endpoint_id: str, ip: str = "", gw: str = "",
         raise RuntimeError("AI endpoint no encontrado")
     row = dict(row)
     spec = _load_registry().get(row["image_id"])
-    artifact_url = ""
-    if spec.artifact:
-        path = spec.artifact_path(_registry_root())
-        if not path or not path.is_file():
-            raise RuntimeError(f"artefacto no encontrado para {spec.id}")
-        token = _register_artifact("*", path)
-        # Las VMs corren en la misma red que cloudapi: bajar el artefacto por la
-        # URL pública lo saca al borde de Cloudflare y lo trae de vuelta por el
-        # túnel (~12 GB/h en la práctica). NUBECITA_ARTIFACT_BASE_URL fija la base
-        # interna (ej. http://10.20.0.20:8088); sin ella, fallback al dominio público.
-        _abase = os.environ.get("NUBECITA_ARTIFACT_BASE_URL", "").strip().rstrip("/")
-        if _abase:
-            artifact_url = f"{_abase}/ai/artifacts/{token}"
-        else:
-            artifact_url = f"https://{getattr(m, 'CLOUD_DOMAIN', '') or AI_PUBLIC_DOMAIN}/ai/artifacts/{token}"
+    artifact_url = _artifact_download_url(spec)
     return {
         "user_data": _ai_vm_user_data(spec, artifact_url, ip=ip, gw=gw, dns=dns),
         "port": int(spec.port),
@@ -400,6 +595,8 @@ def _prepare_vm_bootstrap(endpoint_id: str, ip: str = "", gw: str = "",
         "model": spec.model,
         "gpu": bool(spec.gpu),
         "gpu_model": spec.gpu_model,
+        # Fast path < 5 min: plantilla horneada si existe (0 = cold path).
+        "template_vmid": _baked_template_vmid(spec.id),
     }
 
 
@@ -1374,10 +1571,33 @@ def install(app_module) -> None:
             ON ai_endpoints (client_id, api_key_hash, status)
         """)
 
+    # Estado de horneado de plantillas (fast path < 5 min de provisioning).
+    # Una fila por image_id: status baking/done/failed + vmid de la plantilla
+    # terminada. 'baking' huérfanos (proceso reiniciado a mitad) se marcan
+    # failed acá mismo: el task de bake no sobrevive reinicios y el upsert de
+    # la ruta permite re-hornear sin cirugía.
+    with m.db() as c:
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS ai_baked_templates (
+                image_id TEXT PRIMARY KEY,
+                template_vmid INTEGER NOT NULL DEFAULT 0,
+                builder_vmid INTEGER NOT NULL DEFAULT 0,
+                node_id TEXT NOT NULL DEFAULT 'pve-1',
+                status TEXT NOT NULL DEFAULT 'baking',
+                error TEXT NOT NULL DEFAULT '',
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            )
+        """)
+        c.execute("UPDATE ai_baked_templates SET status='failed', "
+                  "error='worker reiniciado durante el horneado', updated_at=? "
+                  "WHERE status='baking'", (_now(),))
+
     # Rutas con la dependencia de autenticación real de nubecita.  Se definen
     # wrappers en vez de Depends(lambda) para que OpenAPI/TestClient funcionen
     # exactamente igual que el resto de los endpoints.
     auth_dep = Depends(m.current_client)
+    admin_dep = m.admin_auth
 
     async def images_route(client=auth_dep):
         try:
@@ -1422,6 +1642,72 @@ def install(app_module) -> None:
     router.add_api_route("/ai/endpoints/{endpoint_id}/stop", stop_route, methods=["POST"])
     router.add_api_route("/ai/endpoints/{endpoint_id}", delete_route, methods=["DELETE"])
     router.add_api_route("/ai/endpoints/{endpoint_id}/chat", chat_route, methods=["POST"])
+
+    # --- Horneado de plantillas (admin): POST/GET/DELETE ---
+    async def bake_post_route(image_id: str, node_id: str = "pve-1",
+                              _admin=Depends(admin_dep)):
+        registry = _load_registry()
+        if image_id not in registry.images:
+            raise HTTPException(404, f"imagen {image_id} no existe")
+        if not registry.images[image_id].artifact:
+            raise HTTPException(400, "la imagen no tiene artefacto que horneear")
+        row = _bake_row(image_id)
+        if row and row["status"] == "baking":
+            raise HTTPException(409, "horneado ya en curso")
+        if row and row["status"] == "done":
+            return {"status": "done", "image_id": image_id,
+                    "template_vmid": row["template_vmid"], "duplicate": True}
+        now = _now()
+        with m.db() as c:
+            c.execute(
+                "INSERT INTO ai_baked_templates (image_id, template_vmid, "
+                "builder_vmid, node_id, status, error, created_at, updated_at) "
+                "VALUES (?, 0, 0, ?, 'baking', '', ?, ?) "
+                "ON CONFLICT(image_id) DO UPDATE SET status='baking', error='', "
+                "node_id=excluded.node_id, updated_at=excluded.updated_at",
+                (image_id, node_id, now, now),
+            )
+        task = asyncio.create_task(_ai_bake_bg(image_id, node_id))
+        _bake_tasks.add(task)
+        task.add_done_callback(_bake_tasks.discard)
+        return {"status": "baking", "image_id": image_id}
+
+    async def bake_status_route(image_id: str, _admin=Depends(admin_dep)):
+        row = _bake_row(image_id)
+        if not row:
+            raise HTTPException(404, "sin horneado para esa imagen")
+        return row
+
+    async def bake_delete_route(image_id: str, _admin=Depends(admin_dep)):
+        row = _bake_row(image_id)
+        if not row:
+            raise HTTPException(404, "sin horneado para esa imagen")
+        if row["status"] == "baking":
+            raise HTTPException(409, "horneado en curso; esperar a que termine")
+        # Destruye plantilla y builder viejos (best-effort) y borra la fila.
+        for vid in (row["template_vmid"], row["builder_vmid"]):
+            vid = int(vid or 0)
+            if not vid:
+                continue
+            try:
+                drv = m._driver_for_node(row["node_id"] or "pve-1")
+                st = await drv.status(vid, "qemu")
+                if st.get("status") == "running":
+                    await drv.stop(vid, "qemu")
+                await drv.destroy(vid, "qemu")
+            except Exception:
+                pass
+        with m.db() as c:
+            c.execute("DELETE FROM ai_baked_templates WHERE image_id=?",
+                      (image_id,))
+        return {"status": "deleted", "image_id": image_id}
+
+    router.add_api_route("/ai/images/{image_id}/bake", bake_post_route,
+                         methods=["POST"])
+    router.add_api_route("/ai/images/{image_id}/bake", bake_status_route,
+                         methods=["GET"])
+    router.add_api_route("/ai/images/{image_id}/bake", bake_delete_route,
+                         methods=["DELETE"])
     m.app.include_router(router)
     m.app.include_router(agent_router, prefix="/agent")
 

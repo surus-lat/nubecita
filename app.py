@@ -4906,8 +4906,11 @@ async def _reconcile_stuck_ai_endpoints(log):
     pasan por el manejo normal: abort manual (lease_owner 'manual:*'), crash
     del proceso, o fila de recurso cerrada a failed/deleted por cirugía.
     Regla: status='provisioning' + SIN job activo para su vmid + sin fila de
-    recurso viva en provisioning => failed. Ventana de gracia 20 min (el
-    provisioning legítimo puede tardar ~15 min con GPU).
+    recurso viva en provisioning => failed. Ventana de gracia 6 min: el
+    deadline duro de provisioning es 5 min (Moni 2026-12-18) — con plantilla
+    horneada el flujo legítimo entra y si no, falla solo vía
+    NUBECITA_AI_STARTUP_TIMEOUT; 1 min extra de margen. (Antes: 20 min, que
+    dejaba zombies visibles un tercio de la jornada.)
     """
     with db() as c:
         rows = c.execute("""
@@ -4920,7 +4923,7 @@ async def _reconcile_stuck_ai_endpoints(log):
     for e in rows:
         vmid = int(e["vmid"] or 0)
         upd = float(e["updated_at"] or 0)
-        if not vmid or (now - upd) < 1200:  # gracia 20 min
+        if not vmid or (now - upd) < 360:  # gracia = deadline 5 min + margen
             continue
         with db() as c:
             has_job = c.execute("""
@@ -5292,7 +5295,7 @@ async def _start_qemu_vm_fail_fast(drv, vmid: int) -> None:
 
 async def _create_qemu_gpu_vm(vmid: int, client: dict, body: VMCreate,
                               name: str, ip: str, mapping_id: str, node_id: str = "pve-1",
-                              user_data: str = "") -> str:
+                              user_data: str = "", template_vid: int = 0) -> str:
     """Crea una QEMU de VM (con GPU passthrough si hay mapping) + cloud-init.
 
     Las VMs de AI endpoint también son QEMU aunque la imagen no pida GPU; en
@@ -5300,9 +5303,17 @@ async def _create_qemu_gpu_vm(vmid: int, client: dict, body: VMCreate,
     """
     drv = _driver_for_node(node_id)
 
-    # 1) clone linked del template QEMU base (queda detenida)
+    # 1) clone del template QEMU (queda detenida). Fast path < 5 min (18/12):
+    # si el AI bootstrap trae template_vmid (plantilla horneada con la imagen
+    # docker precargada vía POST /ai/images/{id}/bake), se clonea desde ESA y
+    # el guard condicional de cloud-init saltea descarga+sha256+load. Sin
+    # plantilla horneada, cold path = template base (comportamiento previo).
+    src_vmid = int(template_vid or 0) or GPU_TEMPLATE_VID
     try:
-        clone = await drv.clone_qemu(GPU_TEMPLATE_VID, vmid, name)
+        # Fast path: plantilla horneada => clone ENLAZADO (instantáneo/thin).
+        # Cold path (template base) sigue con full clone, byte-idéntico.
+        clone = await drv.clone_qemu(src_vmid, vmid, name,
+                                     linked=bool(int(template_vid or 0)))
         if isinstance(clone, dict) and clone.get("data"):
             await drv.wait_task(clone["data"])
     except drivers.DriverError as e:
@@ -5781,6 +5792,7 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
             observed = await _create_qemu_gpu_vm(
                 vmid, client, body, name, ip, mapping_id,
                 node_id=node["id"],
+                template_vid=int((ai_bootstrap or {}).get("template_vmid", 0) or 0),
                 user_data=((ai_bootstrap or {}).get("user_data", "")
                            or ("" if ai_endpoint_id else _gpu_cloudinit_user_data())),
             )

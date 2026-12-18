@@ -382,18 +382,54 @@ def _endpoint_status(endpoint_id: str) -> str:
     return row["status"] if row else "deleted"
 
 
+_VM_LIVENESS_CHECK_EVERY = 15  # cada ~30s (el loop de health sondea cada 2s)
+
+
+async def _vm_still_running(node_id: str, vmid: int) -> bool:
+    """True si la VM sigue corriendo en su nodo.
+
+    Beneficio de la duda ante errores transitorios de API (True): solo
+    'stopped' o una VM que ya no existe cuentan como muertas.
+    """
+    if not vmid:
+        return True
+    try:
+        drv = _app()._driver_for_node(node_id)
+        st = await drv.status(vmid, "qemu")
+        return st.get("status") == "running"
+    except Exception as e:
+        det = f"{getattr(e, 'detail', '')} {e}"
+        if "does not exist" in det or "404" in det:
+            return False
+        return True
+
+
 async def _wait_for_ai_vm_endpoint(endpoint_id: str, node_id: str,
                                   host_port: int, upstream_host: str = "",
-                                  health_path: str = "/health") -> None:
-    """Espera activamente a que el Engine responda su health check."""
+                                  health_path: str = "/health",
+                                  vmid: int = 0) -> None:
+    """Espera activamente a que el Engine responda su health check.
+
+    Con vmid>0 además verifica cada ~30s que la VM siga viva: si PVE la
+    dejó stopped o explotó, fail-fast con error claro en vez de sondear un
+    engine imposible hasta el timeout entero (caso real 2026-12-18: start
+    colgado por VFIO + 3h de polling silencioso con lease renovándose).
+    """
     m = _app()
     timeout = float(os.environ.get("NUBECITA_AI_STARTUP_TIMEOUT", "240"))
     deadline = time.monotonic() + timeout
     last_error = ""
+    checks = 0
     async with httpx.AsyncClient(timeout=httpx.Timeout(5.0, connect=3.0)) as client:
         while time.monotonic() < deadline:
+            checks += 1
             if _endpoint_status(endpoint_id) == "stopped":
                 raise _AIEndpointStopped()
+            if vmid and checks % _VM_LIVENESS_CHECK_EVERY == 0:
+                if not await _vm_still_running(node_id, vmid):
+                    raise RuntimeError(
+                        f"la VM {vmid} dejó de correr durante el provisioning "
+                        f"(último error del Engine: {last_error[:200] or 'sin datos'})")
             try:
                 if upstream_host:
                     base = f"http://{upstream_host}:{int(host_port)}"
@@ -428,7 +464,8 @@ async def _wait_for_ai_vm_endpoint(endpoint_id: str, node_id: str,
 
 async def _prepare_and_wait_ai_vm(endpoint_id: str, node_id: str,
                                   host_port: int, upstream_host: str = "",
-                                  bootstrap: Optional[dict] = None) -> bool:
+                                  bootstrap: Optional[dict] = None,
+                                  vmid: int = 0) -> bool:
     """Paso post-creación: publica el puerto y espera el Engine.
 
     Devuelve True si el Engine queda running y False si el usuario pidió
@@ -442,6 +479,7 @@ async def _prepare_and_wait_ai_vm(endpoint_id: str, node_id: str,
         await _wait_for_ai_vm_endpoint(
             endpoint_id, node_id, host_port, upstream_host,
             bootstrap.get("health_path") or "/health",
+            vmid=vmid,
         )
         return True
     except _AIEndpointStopped:

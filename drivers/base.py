@@ -221,7 +221,13 @@ class NodeDriver(Protocol):
         ...
 
     async def wait_task(self, upid: str, timeout: int = 180) -> dict:
-        """Espera el UPID hasta terminarse (para backends con tareas async)."""
+        """Espera el UPID hasta terminarse (para backends con tareas async).
+
+        Contratos: éxito → status final; tarea fallida → DriverError (PVE
+        reporta el texto del error en exitstatus); timeout de espera → lo
+        último visto (puede ser {}): los consumidores que dependen del
+        resultado verifican el estado final por su cuenta.
+        """
         ...
 
     async def get_config(self, vmid: int, kind: str = "qemu") -> dict:

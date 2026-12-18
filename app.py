@@ -5256,6 +5256,40 @@ fi
         "  - /opt/nvidia-setup.sh\n"
     )
 
+async def _start_qemu_vm_fail_fast(drv, vmid: int) -> None:
+    """Arranca una VM QEMU con fail-fast acotado.
+
+    Un start que falla NO debe tragarse en silencio: si la VM no arranca,
+    todo el provisioning posterior (engine, health check) espera en vano.
+    Caso real 2026-12-18: `qm start` colgado por VFIO (PVE responde
+    "got timeout"), la excepción se tragaba con `except DriverError: pass`
+    y el health-wait sondeó un engine imposible durante el timeout entero
+    (3h de zombie con el lease renovándose).
+
+    Política: máximo 2 intentos (el primer fallo suele ser estado
+    transitorio del dispositivo — PVE necesita liberar el mapping entre
+    intentos); si tras el reintento la VM sigue sin correr, HTTPException
+    502 con el motivo de PVE, que el job reporta a la consola.
+    """
+    last_err = ""
+    for attempt in (1, 2):
+        try:
+            await drv.start(vmid, "qemu")
+            return
+        except drivers.DriverError as e:
+            last_err = str(e.detail)
+            log.warning(f"start vm {vmid} (intento {attempt}) falló: {e}")
+            try:
+                st = await drv.status(vmid, "qemu")
+                if st.get("status") == "running":
+                    return  # el error fue cosmético: la VM arrancó igual
+            except drivers.DriverError:
+                pass
+            if attempt == 1:
+                await asyncio.sleep(15)
+    raise HTTPException(502, f"la VM {vmid} no arrancó en PVE: {last_err[:300]}")
+
+
 async def _create_qemu_gpu_vm(vmid: int, client: dict, body: VMCreate,
                               name: str, ip: str, mapping_id: str, node_id: str = "pve-1",
                               user_data: str = "") -> str:
@@ -5363,11 +5397,9 @@ async def _create_qemu_gpu_vm(vmid: int, client: dict, body: VMCreate,
         # el driver) → best-effort, no bloquear el provisioning.
         log.warning(f"user-data GPU default no aplicado en VM {vmid} (best-effort): {e}")
 
-    # 3) arrancar
-    try:
-        await drv.start(vmid, "qemu")
-    except drivers.DriverError:
-        pass
+    # 3) arrancar — fail-fast acotado (ver _start_qemu_vm_fail_fast):
+    # un start que falla no debe convertirse en un endpoint zombi.
+    await _start_qemu_vm_fail_fast(drv, vmid)
 
     # 3b) verificación defensiva: comprobar la IP via guest-agent
     try:
@@ -5762,6 +5794,7 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
                     ai_endpoint_id, node["id"], int(ai_bootstrap["port"]),
                     upstream_host=ip.split("/")[0],
                     bootstrap=ai_bootstrap,
+                    vmid=vmid,
                 )
                 if not ready:
                     ai_stop_requested = True

@@ -2434,7 +2434,7 @@ function aiOpenConnect(id){
 }
 function aiCloseConnect(){$("#aiConnectModal")?.remove();aiRestoreFocus();}
 function aiChatAppend(role,text,raw){
-  const log=$("aiChatLog");if(!log)return null;
+  const log=$("#aiChatLog");if(!log)return null;
   const d=document.createElement("div");
   d.className="ai-chat-msg "+role;
   if(raw)d.innerHTML=text;else d.textContent=text;
@@ -2443,7 +2443,7 @@ function aiChatAppend(role,text,raw){
 }
 async function aiChatSend(ev,id){
   ev.preventDefault();
-  const input=$("aiChatInput"),btn=$("aiChatBtn");
+  const input=$("#aiChatInput"),btn=$("#aiChatBtn");
   if(!input||!btn||btn.disabled)return false;
   const text=input.value.trim();
   if(!text)return false;

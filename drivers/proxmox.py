@@ -338,6 +338,7 @@ class ProxmoxDriver:
         # detener
         try:
             await self._post(f"/nodes/{self._node_name}/{kind}/{vmid}/status/stop", {})
+            stopped = False
             for _ in range(10):
                 try:
                     st = await self._get(f"/nodes/{self._node_name}/{kind}/{vmid}/status/current")
@@ -346,11 +347,31 @@ class ProxmoxDriver:
                         if not await self._vm_exists(vmid):
                             return
                         kind = (await self.exists_map()).get(str(vmid), kind)
+                        stopped = True  # kind re-detectado: seguir al destroy
                         break
                     raise
                 if (st.get("data") or {}).get("status") == "stopped":
+                    stopped = True
                     break
                 await asyncio.sleep(3)
+            if not stopped and kind == "qemu":
+                # F-049: el stop graceful puede tardar más que la espera
+                # (VMs QEMU con docker adentro). Escalar a forceStop ANTES
+                # del destroy: si la VM llega al delete todavía 'running',
+                # PVE responde 400 y la VM queda HUÉRFANA en PVE con el
+                # ledger ya cerrado (incidente VM 6100, 17/12).
+                await self._post(f"/nodes/{self._node_name}/{kind}/{vmid}/status/stop",
+                                 {"forceStop": 1})
+                for _ in range(20):
+                    try:
+                        st = await self._get(f"/nodes/{self._node_name}/{kind}/{vmid}/status/current")
+                    except DriverError as e:
+                        if self._missing(e):
+                            return
+                        raise
+                    if (st.get("data") or {}).get("status") == "stopped":
+                        break
+                    await asyncio.sleep(3)
         except DriverError as e:
             if self._missing(e):
                 if not await self._vm_exists(vmid):
@@ -614,7 +635,7 @@ class ProxmoxDriver:
         """Clona una VM QEMU desde un template."""
         return await self._post(f"/nodes/{self._node_name}/qemu/{template_vmid}/clone", {
             "newid": str(new_vmid), "full": "1", "target": self._node_name,
-            "name": name[:15]
+            "name": re.sub(r"-+$", "", (name or "")[:15]) or f"vm{new_vmid}"
         })
     
     async def configure_qemu(self, vmid: int, data: dict) -> dict:

@@ -12,6 +12,7 @@ os.environ.setdefault("HARVESTER_TOKEN_VAL", "test-token")
 
 spec = importlib.util.spec_from_file_location("app_mod", os.path.join(os.path.dirname(__file__), "app.py"))
 app_mod = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = app_mod
 spec.loader.exec_module(app_mod)
 
 NODE = {"id": "hv-1", "kind": "harvester",

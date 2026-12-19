@@ -18,7 +18,9 @@ Diseño (limpio y vendor-neutral):
 - La adopción crea la fila `resources` del cliente (billing/cuota/GPU
   arrancan ahí) y no toca el cold path: si no hay VM warm, `_create_impl`
   cae a `create_vm` como siempre.
-- Feature flag: `NUBECITA_AI_WARM_POOL_SIZE` (default 1; 0 desactiva).
+- Feature flag: `NUBECITA_AI_WARM_POOL_SIZE` (default 0 = opt-in; >0 habilita).
+  El SLA de provisioning <5min lo cumple el COLD path por sí solo (19/12); el
+  pool es un acelerador opcional y consume una GPU en idle mientras lo usás.
 - Re-warm diferido: la reposición corre en background cada
   `NUBECITA_AI_WARM_POOL_INTERVAL` segundos, nunca en el camino del deploy.
 
@@ -91,9 +93,9 @@ def _ensure_schema() -> None:
 def pool_size() -> int:
     """Cuántas VMs warm mantener por imagen horneada. 0 desactiva el pool."""
     try:
-        return max(0, int(os.environ.get("NUBECITA_AI_WARM_POOL_SIZE", "1")))
+        return max(0, int(os.environ.get("NUBECITA_AI_WARM_POOL_SIZE", "0")))
     except ValueError:
-        return 1
+        return 0
 
 
 def enabled() -> bool:

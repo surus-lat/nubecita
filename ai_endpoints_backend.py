@@ -382,6 +382,13 @@ def _ai_vm_user_data(spec: ai_spec.ImageSpec, artifact_url: str = "",
     return (
         "#cloud-config\n"
         "package_update: false\n"
+        # wait-online (2m05s) y gdm (~10s) son el cuello del boot userspace en
+        # las VMs AI (medido 19/12: systemd-analyze 2m20s userspace, y el
+        # engine paga ~2min esperando network-online.target). bootcmd corre
+        # temprano en CADA boot: enmascararlos antes de que docker/bootstrap
+        # los esperen. mask es persistente y no-op si la unidad no existe.
+        "bootcmd:\n"
+        "  - [ bash, -c, 'systemctl mask --now systemd-networkd-wait-online.service gdm3.service gdm.service 2>/dev/null || true' ]\n"
         "write_files:\n"
         "  - path: /opt/nubecita-ai/bootstrap.sh\n"
         "    permissions: '0755'\n"

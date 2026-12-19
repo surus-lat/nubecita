@@ -13,6 +13,7 @@ Tres bugs encadenados dejaron un AI endpoint de GPU en 'provisioning' 3 horas:
 Este archivo fija los tres fixes.
 """
 import os
+import shutil
 import sys
 import tempfile
 import time
@@ -148,6 +149,20 @@ class _AliveDriver:
 
 class VmLivenessTests(unittest.IsolatedAsyncioTestCase):
     """Fix 3: el health-wait debe enterarse si la VM murió/desapareció."""
+
+    @classmethod
+    def setUpClass(cls):
+        # app.DB es global: en corrida conjunta otra suite lo puede dejar
+        # apuntando a un directorio borrado (test_drivers re-reload app sin
+        # CLOUDAPI_DB) → DB propia por clase, patrón WarmPoolTest.
+        cls._prev_db = app.DB
+        cls._dir = tempfile.mkdtemp(prefix="nubecita_vml_class_")
+        app.DB = os.path.join(cls._dir, "cloud.db")
+
+    @classmethod
+    def tearDownClass(cls):
+        app.DB = cls._prev_db
+        shutil.rmtree(cls._dir, ignore_errors=True)
 
     def setUp(self):
         # Tabla mínima para _endpoint_status (db() no crea el esquema).

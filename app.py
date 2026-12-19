@@ -5359,6 +5359,20 @@ async def _create_qemu_gpu_vm(vmid: int, client: dict, body: VMCreate,
         if got_mb < want_mb * 0.98:
             raise HTTPException(500, f"resize a {want_mb}M falló: el disco quedó {got_mb}M")
 
+    # 1c) cache de host en el disco: cache=none (default PVE) => O_DIRECT =>
+    # cada boot del engine re-lee el modelo (~30G) de NVMe + descompresión
+    # zlib del backing qcow2 (113.5s medidos 19/12). cache=writeback deja que
+    # el page-cache del host sirva esos bloques en re-boots (es reclaimable,
+    # sin riesgo real de OOM). Best-effort: si el storage lo rechaza, sigue
+    # el default sin romper el provisioning.
+    try:
+        _cfg0 = await drv.get_config(vmid, "qemu")
+        _sc = _cfg0.get("scsi0") or ""
+        if _sc and "cache=" not in _sc:
+            await drv.configure_qemu(vmid, {"scsi0": _sc + ",cache=writeback"})
+    except drivers.DriverError:
+        pass
+
     # 2) update config
     ipcfg = f"ip={ip.split('/')[0]}/24,gw={CLOUD_GW}"
 

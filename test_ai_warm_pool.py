@@ -89,6 +89,10 @@ class WarmPoolTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls._prev_db = app.DB
+        # El pool es opt-in (default 0 = desactivado): estos tests lo ejercitan,
+        # así que lo habilitan a nivel de clase y restauran el valor al salir.
+        cls._prev_pool_flag = os.environ.get("NUBECITA_AI_WARM_POOL_SIZE")
+        os.environ["NUBECITA_AI_WARM_POOL_SIZE"] = "1"
         cls._dir = tempfile.mkdtemp(prefix="nubecita_wp_class_")
         app.DB = os.path.join(cls._dir, "cloud.db")
         # resources la crea el schema de app.py en el arranque (import-time);
@@ -117,6 +121,10 @@ class WarmPoolTest(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         app.DB = cls._prev_db
+        if cls._prev_pool_flag is None:
+            os.environ.pop("NUBECITA_AI_WARM_POOL_SIZE", None)
+        else:
+            os.environ["NUBECITA_AI_WARM_POOL_SIZE"] = cls._prev_pool_flag
         shutil.rmtree(cls._dir, ignore_errors=True)
 
     def setUp(self):
@@ -149,7 +157,7 @@ class WarmPoolTest(unittest.TestCase):
             self.assertTrue(wp.enabled())
             self.assertEqual(wp.pool_size(), 3)
             os.environ["NUBECITA_AI_WARM_POOL_SIZE"] = "basura"
-            self.assertEqual(wp.pool_size(), 1)  # fallback al default
+            self.assertEqual(wp.pool_size(), 0)  # fallback al default (pool opt-in)
         finally:
             if orig is None:
                 os.environ.pop("NUBECITA_AI_WARM_POOL_SIZE", None)

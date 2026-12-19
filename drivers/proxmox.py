@@ -313,9 +313,10 @@ class ProxmoxDriver:
     async def guest_exec(self, vmid: int, command: list) -> dict:
         """Ejecuta un comando en el guest vía QEMU guest agent.
 
-        PVE espera los argumentos como parámetros `command` repetidos (httpx
-        los arma desde una lista de tuplas). Devuelve {"pid": N}; el
-        resultado se lee con guest_exec_status.
+        PVE espera los argumentos como parámetros `command` repetidos; el
+        form se arma con _exec_form_body y va vía content= (ver su docstring:
+        data=list-of-tuplas NO es async-safe en httpx 0.28). Devuelve
+        {"pid": N}; el resultado se lee con guest_exec_status.
         """
         url = (f"{self._base_url}/api2/json"
                f"/nodes/{self._node_name}/qemu/{vmid}/agent/exec")
@@ -356,6 +357,29 @@ class ProxmoxDriver:
         await self._post(f"/nodes/{self._node_name}/{kind}/{vmid}/status/stop", {})
         return {"vmid": vmid, "status": "stopping"}
     
+    async def wait_stopped(self, vmid: int, kind: str = "qemu",
+                           timeout: int = 60) -> None:
+        """Espera a que la VM deje de estar corriendo.
+
+        stop() es fire-and-forget (PVE responde 'stopping' y qemu tarda
+        segundos en salir): acciones que exigen VM detenida —p.ej.
+        convertir a plantilla— revientan con 500 si corren apenas después
+        del stop (bug real 18/12, a 20 min de horneado). Los errores de
+        status son transitorios: se ignoran y se sigue esperando.
+        """
+        loop = asyncio.get_event_loop()
+        deadline = loop.time() + timeout
+        while loop.time() < deadline:
+            try:
+                st = await self.status(vmid, kind)
+                if st.get("status") != "running":
+                    return
+            except DriverError:
+                pass
+            await asyncio.sleep(2)
+        # Sin raise: si la VM sigue viva, make_template/llamador real
+        # superficies el error con su propio mensaje de PVE.
+
     async def restart(self, vmid: int, kind: str = "") -> dict:
         """Reinicia una VM/container (stop + start)."""
         await self.stop(vmid, kind)

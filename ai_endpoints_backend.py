@@ -512,6 +512,13 @@ async def _ai_bake_bg(image_id: str, node_id: str = "pve-1") -> None:
         return
     _set_bake(image_id, builder_vmid=vmid, node_id=node_id,
               status="baking", error="")
+    # Un bake fallido anterior puede dejar el vmid ocupado en PVE (el
+    # builder sobrevive si falla DESPUÉS del horneado exitoso): limpiamos
+    # antes de crear — idempotente si no existe.
+    try:
+        await drv.ensure_gone(vmid)
+    except Exception:
+        pass
     ip = f"{m.VM_NET_PREFIX}.{vmid - m.VM_ID_BASE + 2}/24"
     user_data = _ai_vm_user_data(
         spec, artifact_url, ip=ip, gw=m.CLOUD_GW,
@@ -561,6 +568,10 @@ async def _ai_bake_bg(image_id: str, node_id: str = "pve-1") -> None:
                 await drv.stop(vmid, "qemu")
             except Exception:
                 pass
+            # stop() es fire-and-forget: sin esperar a que qemu salga,
+            # PVE rechaza la conversión (bug real 18/12: 500 "you can't
+            # convert a VM to template if VM is running").
+            await drv.wait_stopped(vmid, "qemu")
             await drv.make_template(vmid)
             _set_bake(image_id, status="done", template_vmid=vmid, error="")
             log.info("bake %s listo: plantilla %d", image_id, vmid)

@@ -211,5 +211,72 @@ class TestPveStatusNormalization(unittest.TestCase):
         self.assertEqual(_pve_http_status(503, "busy"), 503)
 
 
+class TestStopBeforeTemplate(unittest.TestCase):
+    """Bug real 18/12 (bake #3): tras BAKED, el task hacía stop +
+    make_template de inmediato — stop() es fire-and-forget y PVE rechazó
+    la conversión con 500 "you can't convert a VM to template if VM is
+    running", a 20 min de horneado exitoso. Fix: wait_stopped() del
+    driver entre ambos + limpieza del vmid reutilizado antes de crear
+    (un bake anterior puede dejar el builder vivo)."""
+
+    def _src(self, *parts):
+        import os
+        here = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(here, *parts)) as f:
+            return f.read()
+
+    def test_bake_espera_stop_antes_de_template(self):
+        src = self._src("ai_endpoints_backend.py")
+        i_stop = src.find("await drv.stop(")
+        i_wait = src.find("await drv.wait_stopped(", i_stop)
+        i_tpl = src.find("await drv.make_template(", i_wait)
+        self.assertTrue(0 < i_stop < i_wait < i_tpl,
+                        "el camino ok debe ser stop -> wait_stopped -> make_template")
+
+    def test_bake_limpia_vmid_reutilizado_antes_de_crear(self):
+        src = self._src("ai_endpoints_backend.py")
+        i_set = src.find('status="baking", error="")')
+        i_gone = src.find("await drv.ensure_gone(vmid)", i_set)
+        self.assertGreater(i_gone, i_set,
+                           "un builder de un bake anterior debe limpiarse antes del create")
+
+    def test_wait_stopped_espera_a_que_deje_de_estar_running(self):
+        import asyncio as _aio
+        from unittest import mock
+        from drivers.proxmox import ProxmoxDriver, DriverError
+
+        class _Fake:
+            def __init__(self, seq):
+                self.seq = list(seq)
+                self.calls = 0
+
+            async def status(self, vmid, kind):
+                self.calls += 1
+                item = self.seq.pop(0) if self.seq else {"status": "running"}
+                if isinstance(item, Exception):
+                    raise item
+                return item
+
+        async def main():
+            async def run(seq):
+                fake = _Fake(seq)
+                with mock.patch.object(_aio, "sleep", new=mock.AsyncMock()):
+                    await ProxmoxDriver.wait_stopped(fake, 6100, "qemu", timeout=60)
+                return fake
+
+            fake = await run([{"status": "running"}, {"status": "running"},
+                              {"status": "stopped"}])
+            assert fake.calls == 3, fake.calls
+            # error transitorio de status: se ignora y se sigue esperando
+            fake = await run([DriverError(502, "x"), {"status": "stopped"}])
+            assert fake.calls == 2, fake.calls
+            # timeout=0: no bloquee nunca (el llamador real superficies el error)
+            fake = _Fake([{"status": "running"}])
+            await ProxmoxDriver.wait_stopped(fake, 6100, "qemu", timeout=0)
+            assert fake.calls == 0
+
+        _aio.run(main())
+
+
 if __name__ == "__main__":
     unittest.main()

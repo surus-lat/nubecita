@@ -343,28 +343,68 @@ def _ai_vm_user_data(spec: ai_spec.ImageSpec, artifact_url: str = "",
     ]
     if artifact_url:
         # Guard genérico: imagen precargada (plantilla horneada) -> skip del
-        # fetch completo; plantilla cold -> descarga+sha256+load como siempre.
-        fetch = [
-            # Los artefactos pesan ~35G y un corte a mitad debe REANUDAR
-            # (-C -), no reiniciar. Bucle propio en vez de --retry*:
-            # --retry-all-errors requiere curl >= 7.71 y la template 20.04
-            # trae 7.68 -> 'option unknown' mataba el bootstrap completo y
-            # el engine nunca arrancaba (caso real 2026-12-18, e2e GPU).
-            # Los flags de abajo (-f -L -C - -o) existen en cualquier curl.
-            "_ok=0",
-            "for _i in $(seq 1 12); do",
-            f"  curl -fL -C - {shlex.quote(artifact_url)} -o /tmp/nubecita-ai-image.tar && _ok=1 && break",
-            "  sleep 5",
-            "done",
-            '[ "$_ok" = 1 ] || { echo "descarga del artefacto fallo" >&2; exit 1; }',
-        ]
+        # fetch completo; plantilla cold -> descarga+sha256+load+verify.
+        #
+        # Los artefactos pesan ~35G y un corte a mitad debe REANUDAR
+        # (-C -), no reiniciar. Bucle propio en vez de --retry*:
+        # --retry-all-errors requiere curl >= 7.71 y la template 20.04
+        # trae 7.68 -> 'option unknown' mataba el bootstrap completo y
+        # el engine nunca arrancaba (caso real 2026-12-18, e2e GPU).
+        # Los flags de abajo (-f -L -C - -o) existen en cualquier curl.
+        #
+        # FIX integridad 19/12: reanudar con -C - hereda basura si un corte
+        # anterior dejó el tar corrupto, y el sha256 posterior al download
+        # mataba el bootstrap sin self-healing. Ahora el sha256 se valida
+        # tras CADA descarga completa; si no matchea, el tar se invalida
+        # (rm) y se re-descarga de cero (cap del bucle). Tras el load,
+        # spec.verify (content check — mismo mecanismo que el path de bake)
+        # detecta imágenes corruptas que `docker image inspect` da por
+        # válidas (falso positivo diag96: docker 26.x sobre tar generado
+        # con 20.10.24 deja libs en 0B). El skip guard incorpora verify.
+        tar = "/tmp/nubecita-ai-image.tar"
+        iq = shlex.quote(image)
+        fetch = ["_ok=0"]
         if spec.sha256:
-            fetch.append(f"echo {shlex.quote(spec.sha256 + '  /tmp/nubecita-ai-image.tar')} | sha256sum -c -")
-        fetch += [
-            "docker load -i /tmp/nubecita-ai-image.tar",
-            "rm -f /tmp/nubecita-ai-image.tar",
-        ]
-        lines += [f"if ! docker image inspect {image} >/dev/null 2>&1; then"] + fetch + ["fi"]
+            q_url = shlex.quote(artifact_url)
+            q_sha = shlex.quote(f"{spec.sha256}  {tar}")
+            fetch += [
+                "for _i in $(seq 1 12); do",
+                f"  curl -fL -C - {q_url} -o {tar} "
+                f"&& echo {q_sha} | sha256sum -c - >/dev/null 2>&1 && _ok=1 && break",
+                f'  echo "intento $_i: descarga o sha256 invalidos; re-descarga de cero" >&2',
+                f"  rm -f {tar}",
+                "  sleep 5",
+                "done",
+            ]
+        else:
+            fetch += [
+                "for _i in $(seq 1 12); do",
+                f"  curl -fL -C - {shlex.quote(artifact_url)} -o {tar} && _ok=1 && break",
+                "  sleep 5",
+                "done",
+            ]
+        fetch.append('[ "$_ok" = 1 ] || { echo "descarga del artefacto fallo (integridad)" >&2; exit 1; }')
+        if spec.verify:
+            vq = shlex.quote(spec.verify)
+            fetch += [
+                f"docker load -i {tar}",
+                f"rm -f {tar}",
+                f"if ! docker run --rm --entrypoint /bin/sh {iq} -c {vq}; then",
+                "  echo 'verify de contenido fallo: imagen corrupta; se borra para re-fetch' >&2",
+                f"  docker rmi -f {iq} >/dev/null 2>&1 || true",
+                "  exit 1",
+                "fi",
+            ]
+        else:
+            fetch += [
+                f"docker load -i {tar}",
+                f"rm -f {tar}",
+            ]
+        guard = f"docker image inspect {iq} >/dev/null 2>&1"
+        if spec.verify:
+            guard += (f" && docker run --rm --entrypoint /bin/sh {iq} "
+                      f"-c {shlex.quote(spec.verify)} >/dev/null 2>&1")
+        lines += [f"if ! {guard}; then"] + fetch + ["fi"]
     else:
         lines += [
             f"if ! docker image inspect {image} >/dev/null 2>&1; then docker pull {image}; fi",
@@ -684,6 +724,19 @@ def _register_ai_vm_runtime(endpoint_id: str, node_id: str, host_port: int,
                      upstream_host=upstream_host or "", error="")
     # El estado de la VM (provisioning/running/stopped) lo administra el
     # worker de nubecita; acá sólo registramos el destino del endpoint.
+
+
+def _touch_ai_endpoint(endpoint_id: str) -> None:
+    """Renueva last_request_at SOLO cuando el engine RESPONDIÓ (aunque sea
+    con un 4xx/5xx del motor). Antes el proxy lo renovaba antes de enviar:
+    un engine muerto bajo tráfico renovaba el timer en cada request,
+    evadía el autostop y seguía facturando (deuda 19/12)."""
+    try:
+        with m.db() as c:
+            c.execute("UPDATE ai_endpoints SET last_request_at=? WHERE id=?",
+                      (_now(), endpoint_id))
+    except Exception:
+        pass
 
 
 class _AIEndpointStopped(Exception):
@@ -1133,9 +1186,9 @@ async def _proxy(path: str, request: Request):
         log.warning("ai endpoint %s: no se pudo abrir destino: %s", row["id"], e)
         return _openai_error(503, "nodo del AI endpoint no disponible", "api_error", "node_unavailable")
 
-    now = _now()
-    with m.db() as c:
-        c.execute("UPDATE ai_endpoints SET last_request_at=? WHERE id=?", (now, row["id"]))
+    # last_request_at se renueva SOLO cuando el engine responde (ver
+    # _touch_ai_endpoint más abajo): renovar antes de enviar mantenía vivo
+    # un endpoint con el motor muerto bajo tráfico (autostop/billing).
 
     suffix = path.lstrip("/")
     url = f"{base_url}/v1/"
@@ -1192,6 +1245,7 @@ async def _proxy(path: str, request: Request):
                 log.warning("ai endpoint %s: upstream error: %s", row["id"], e)
                 return _openai_error(502, "error conectando con el AI endpoint",
                                      "api_error", "upstream_error")
+            _touch_ai_endpoint(row["id"])  # el engine respondió (aunque sea 404/405/501)
             if upstream.status_code not in {404, 405, 501}:
                 if _is_event_stream(upstream):
                     # Native Responses streaming: no bufferizamos el SSE.
@@ -1226,6 +1280,7 @@ async def _proxy(path: str, request: Request):
             log.warning("ai endpoint %s: chat fallback error: %s", row["id"], e)
             return _openai_error(502, "error conectando con el AI endpoint",
                                  "api_error", "upstream_error")
+        _touch_ai_endpoint(row["id"])  # el engine respondió
         if upstream.status_code >= 400:
             content = upstream.content
             headers = _response_headers(upstream)
@@ -1258,6 +1313,7 @@ async def _proxy(path: str, request: Request):
         log.warning("ai endpoint %s: upstream error: %s", row["id"], e)
         return _openai_error(502, "error conectando con el AI endpoint", "api_error", "upstream_error")
 
+    _touch_ai_endpoint(row["id"])  # el engine respondió (headers recibidas)
     return _stream_upstream_response(client, upstream)
 
 

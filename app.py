@@ -5002,11 +5002,22 @@ async def _provision_vm_from_job(job: dict, payload: dict, owner: str = None):
         with db() as c:
             return jobqueue.fence(c, job_id=job_id, owner=owner)
 
-    # Llamar a _provision_vm_bg que ya tiene toda la lógica
-    await _provision_vm_bg(client_id, vmid, name, ip, host_id, is_gpu, mapping_id, BodyProxy(),
+    # Llamar a _provision_vm_bg que ya tiene toda la lógica.
+    # FIX job/endpoint 19/12: _provision_vm_bg NO re-lanza las excepciones
+    # (cierra el ciclo y devuelve el estado final). Sin este chequeo el job
+    # terminaba 'done' aunque el provisioning hubiera fallado (endpoint
+    # 'failed', VM destruida) — caso real job 332. Los demás estados no son
+    # fallo: 'aborted' = fence perdido (otro owner escribe el estado),
+    # 'stopped'/'deleted' = el usuario stop/destroyó en pleno provisioning.
+    result = await _provision_vm_bg(client_id, vmid, name, ip, host_id, is_gpu, mapping_id, BodyProxy(),
                           {"id": node_id}, can_commit=can_commit,
                           ai_endpoint_id=payload.get("ai_endpoint_id", ""),
                           managed_by=payload.get("managed_by", ""))
+    if result.get("status") == "failed":
+        raise RuntimeError(
+            f"provisioning falló (vmid {vmid}): el worker cerró el ciclo en "
+            f"estado failed — revisar el error del endpoint/recurso"
+        )
 
 
 async def _reconcile_orphan_provisioning(log):

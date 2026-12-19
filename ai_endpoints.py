@@ -170,6 +170,13 @@ class ImageSpec:
             sha256 = str(sha256).lower().removeprefix("sha256:")
             if not _SHA256_RE.match(sha256):
                 raise ManifestError(f"{image_id}: sha256 inválido")
+        if artifact and not sha256:
+            # Integridad obligatoria cuando hay artifact: sin sha256, un tar
+            # corrupto (corte + reanudación con curl -C -) pasa desapercibido
+            # hasta docker load (deuda 19/12). Las imágenes actuales la cumplen.
+            raise ManifestError(
+                f"{image_id}: artifact requiere sha256 (integridad del artefacto obligatoria)"
+            )
         autostop = _int(data.get("autostop_minutes"), 0, f"{image_id}.autostop_minutes")
         visibility = str(data.get("visibility") or "public").strip().lower()
         if visibility not in ("public", "private"):

@@ -30,6 +30,7 @@ class TestManifest(unittest.TestCase):
             "port": 8080,
             "health_path": "/health",
             "artifact": "artifacts/llama.tar",
+            "sha256": "b" * 64,
             "resources": {"cpu": 8, "ram_mb": 16384, "disk_gb": 30,
                           "gpu": 1, "gpu_model": "RTX A5000", "vram_mb": 16000},
         }

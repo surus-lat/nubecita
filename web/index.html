@@ -439,10 +439,10 @@ body.has-nav #contentWrap{margin-left:var(--nav-w);transition:margin-left .18s e
   color:var(--acc2);margin-bottom:7px}
 .ai-hero h2{font:650 24px/1.15 var(--disp);letter-spacing:-.025em;margin:0 0 7px}
 .ai-hero p{margin:0;max-width:700px;color:#5f5360;font-size:13px;line-height:1.55}
-.ai-hero .ai-primary{flex:0 0 auto;min-height:42px;padding:10px 17px;font-weight:650}
+.ai-hero .ai-primary{flex:0 0 auto;min-height:44px;padding:10px 17px;font-weight:650}
 .ai-primary{display:inline-flex;align-items:center;justify-content:center;gap:6px;border:1px solid var(--acc);
   border-radius:8px;background:var(--acc);color:#fff;cursor:pointer;font:600 13px var(--body);
-  transition:background .15s,border-color .15s,transform .05s}
+  min-height:44px;transition:background .15s,border-color .15s,transform .05s}
 .ai-primary:hover:not(:disabled){background:var(--acc2);border-color:var(--acc2)}
 .ai-primary:active:not(:disabled){transform:translateY(1px)}
 .ai-primary:disabled{opacity:.48;cursor:not-allowed}
@@ -499,8 +499,15 @@ body.has-nav #contentWrap{margin-left:var(--nav-w);transition:margin-left .18s e
 .ai-facts dd{font-size:12px;margin:0;color:var(--txt);overflow-wrap:anywhere}
 .ai-actions{display:flex;align-items:center;gap:7px;flex-wrap:wrap;border-top:1px solid var(--line2);padding-top:11px;margin-top:auto}
 .ai-actions .spacer{flex:1}
+.ai-actions .sm{min-height:44px;display:inline-flex;align-items:center;justify-content:center}
 .ai-error-detail{font-size:11px;color:var(--bad);background:color-mix(in srgb,var(--bad) 7%,transparent);
   border-radius:8px;padding:8px 10px;overflow-wrap:anywhere}
+.ai-error-detail summary{cursor:pointer;min-height:44px;display:flex;align-items:center}
+/* Controles de AI: área táctil mínima de 44 px (incluye modal y chat). */
+.ai-actions button,.ai-chat-form button,.ai-chat-form input,
+.modal .cbox.ai-modal button,
+.modal .cbox.ai-modal input:not([type=radio]):not([type=checkbox]){min-height:44px}
+.modal .cbox.ai-modal>.x{width:44px;height:44px}
 .ai-empty{text-align:center;padding:34px 22px;background:var(--panel);border:1px dashed var(--line);
   border-radius:13px}
 .ai-empty-icon{width:44px;height:44px;margin:0 auto 11px;display:grid;place-items:center;
@@ -519,7 +526,7 @@ body.has-nav #contentWrap{margin-left:var(--nav-w);transition:margin-left .18s e
 .ai-chat-form{display:flex;gap:6px;margin-top:8px}
 .ai-chat-form input{flex:1;min-width:0}
 .ai-chat-thinking{opacity:.65;font-style:italic}
-.ai-modal{width:min(760px,94vw);max-height:90vh;overflow:auto}
+.modal .cbox.ai-modal{width:min(760px,94vw);max-height:90vh;overflow:auto}
 .ai-modal h3{margin-bottom:5px;padding-right:32px}
 .ai-modal>.x{position:absolute;top:12px;right:12px;width:30px;height:30px;min-height:30px;padding:0;
   display:grid;place-items:center;border:1px solid var(--line);border-radius:7px;background:var(--panel);
@@ -527,13 +534,13 @@ body.has-nav #contentWrap{margin-left:var(--nav-w);transition:margin-left .18s e
 .ai-modal>.x:hover{background:var(--hover);color:var(--txt);border-color:var(--mut)}
 .ai-modal input::placeholder{color:#9b8d96;opacity:1}
 .ai-modal-intro{margin:0 0 16px;color:var(--mut);font-size:12px;line-height:1.5}
-.ai-image-list{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:9px;border:0;padding:0;margin:0 0 16px;min-width:0}
-@media (max-width:640px){.ai-image-list{grid-template-columns:1fr}}
+.ai-image-list{display:grid;grid-template-columns:1fr;gap:7px;border:0;padding:0;margin:0 0 16px;min-width:0}
 .ai-image-list legend{font-size:12px;font-weight:650;color:var(--txt);padding:0;margin-bottom:7px}
 .ai-image-card{position:relative;display:block;margin:0;cursor:pointer}
 .ai-image-card input{position:absolute;opacity:0;pointer-events:none}
-.ai-image-body{display:block;height:100%;box-sizing:border-box;border:1px solid var(--line);
-  border-radius:10px;background:var(--panel2);padding:12px;transition:border-color .15s,background .15s}
+.ai-image-body{display:grid;grid-template-columns:minmax(160px,.9fr) minmax(220px,1.1fr);gap:3px 14px;
+  align-items:center;height:100%;box-sizing:border-box;border:1px solid var(--line);
+  border-radius:10px;background:var(--panel2);padding:10px 12px;transition:border-color .15s,background .15s}
 .ai-image-card:hover .ai-image-body{border-color:var(--line3)}
 .ai-image-card input:checked+.ai-image-body{border-color:var(--acc);background:var(--acc-dim);
   box-shadow:0 0 0 1px var(--acc)}
@@ -541,13 +548,23 @@ body.has-nav #contentWrap{margin-left:var(--nav-w);transition:margin-left .18s e
 .ai-image-card:has(input:disabled){opacity:.82;cursor:not-allowed;background:var(--bg);border-style:dashed}
 .ai-image-card input:disabled~.ai-image-body{cursor:not-allowed}
 .ai-image-card:has(input:disabled) .ai-image-body{background:var(--bg);border-style:dashed}
-.ai-unavailable{color:#8a3c4c;font-weight:500}
-.ai-image-name{display:flex;align-items:center;flex-wrap:wrap;gap:6px;font-weight:650;font-size:12px;color:var(--txt)}
+.ai-image-name{grid-column:1;grid-row:1;display:flex;align-items:center;flex-wrap:wrap;gap:6px;
+  font-weight:650;font-size:12px;color:var(--txt)}
 .ai-image-check{display:grid;place-items:center;width:16px;height:16px;border:1px solid var(--line3);
   border-radius:50%;font-size:10px;color:transparent;flex:0 0 auto}
 .ai-image-card input:checked+.ai-image-body .ai-image-check{background:var(--acc);border-color:var(--acc);color:#fff}
-.ai-image-model{font-size:11px;color:var(--mut);margin:5px 0 8px;overflow-wrap:anywhere}
+.ai-image-model{grid-column:1;grid-row:2;font-size:11px;color:var(--mut);margin:0;overflow-wrap:anywhere}
+.ai-image-body>.ai-chips{grid-column:2;grid-row:1/span 2}
+.ai-image-body>.ai-image-desc{display:none}
+.ai-image-body>.ai-unavailable{grid-column:1/-1;grid-row:3;display:block;font-size:11px;color:#8a3c4c;
+  font-weight:500;line-height:1.45;margin:4px 0 0}
 .ai-image-desc{font-size:11px;color:var(--mut);line-height:1.45;margin:8px 0 0}
+.ai-model-review{display:flex;align-items:flex-start;gap:14px;border:1px solid color-mix(in srgb,var(--acc) 35%,var(--line));
+  background:var(--acc-dim);border-radius:10px;padding:12px 13px;margin-bottom:14px}
+.ai-model-review-copy{display:flex;flex:1;min-width:0;flex-direction:column;gap:5px}
+.ai-model-review-copy strong{font-size:15px;line-height:1.3}
+.ai-model-review .ai-image-model{margin:0;grid-column:auto;grid-row:auto}
+.ai-model-review button{flex:0 0 auto;min-height:40px}
 .ai-form-row{display:grid;grid-template-columns:1fr 190px;gap:12px;align-items:start}
 .ai-form-row .fld{margin:0}
 .ai-form-row label{font-size:12px}
@@ -566,15 +583,33 @@ body.has-nav #contentWrap{margin-left:var(--nav-w);transition:margin-left .18s e
 .ai-snippet .copybtn{position:absolute;right:7px;top:7px}
 .ai-modal .ai-success-icon{width:38px;height:38px;border-radius:50%;display:grid;place-items:center;
   color:var(--ok);background:color-mix(in srgb,var(--ok) 12%,transparent);font-size:20px;margin-bottom:9px}
+.ai-modal .ai-success-icon.pending{color:var(--warn);background:color-mix(in srgb,var(--warn) 12%,transparent)}
+.ai-modal .ai-success-icon.failed{color:var(--bad);background:color-mix(in srgb,var(--bad) 12%,transparent)}
 .ai-sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;
   clip:rect(0,0,0,0);white-space:nowrap;border:0}
+@media(max-width:900px){
+  .ai-steps,.ai-stats{display:none}
+  .ai-hero{padding:16px;gap:12px}
+  .ai-hero h2{font-size:21px}
+  .ai-hero p{font-size:12px}
+  .ai-section-head{margin-top:14px}
+  .ai-eyebrow,.ai-status,.ai-chip,.ai-facts dt,.ai-connect-label,
+  .ai-error-detail,.ai-minichat-label,.ai-image-model{font-size:12px}
+}
 @media(max-width:800px){
-  .ai-hero{align-items:flex-start;flex-direction:column;padding:18px}
-  .ai-hero .ai-primary{width:100%}
-  .ai-steps,.ai-stats{grid-template-columns:1fr}
+  .ai-hero{align-items:flex-start;flex-direction:column}
+  .ai-hero .ai-primary{width:100%;min-height:46px}
   .ai-grid{grid-template-columns:1fr}
-  .ai-image-list{grid-template-columns:1fr}
+  .ai-image-body{grid-template-columns:1fr}
+  .ai-image-body>.ai-chips{grid-column:1;grid-row:auto}
+  .ai-image-name{font-size:13px}
+  .ai-image-desc,.ai-field-help,.ai-deploy-note,.ai-key-warning{font-size:12px}
   .ai-form-row{grid-template-columns:1fr}
+  .ai-model-review{flex-direction:column}
+  .ai-model-review button{width:100%;min-height:44px}
+  .ai-modal h3{font-size:19px}
+  .ai-modal-intro{font-size:13px}
+  .ai-credential label,.ai-snippet label{font-size:12px}
 }
 @media(prefers-reduced-motion:reduce){.ai-status.provisioning:before{animation:none}}
 </style>
@@ -2028,14 +2063,6 @@ async function copyText(txt,btn){
 }
 
 /* ── AI Endpoints: modelos autocontenidos, sin exponer infraestructura ── */
-const aiState={images:[],endpoints:[],loaded:false,loading:false,deploying:false,lastFocus:null};
-function aiRestoreFocus(){
-  const el=aiState.lastFocus;aiState.lastFocus=null;
-  try{
-    if(el&&document.contains(el))el.focus();
-    else $("#aiRoot .ai-primary")?.focus();
-  }catch(e){}
-}
 document.addEventListener("keydown",e=>{
   if(e.key!=="Tab")return;
   const modal=document.querySelector(".modal.show .ai-modal");
@@ -2047,12 +2074,21 @@ document.addEventListener("keydown",e=>{
   if(e.shiftKey&&document.activeElement===first){e.preventDefault();last.focus();}
   else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first.focus();}
 });
+/* AI_TESTABLE_BEGIN */
+const aiState={images:[],endpoints:[],loaded:false,loading:false,deploying:false,lastFocus:null,createdId:null};
 const AI_STATUS={
   running:["Activo","running"],
   provisioning:["Desplegando","provisioning"],
   stopped:["Detenido","stopped"],
   failed:["Error","failed"]
 };
+function aiRestoreFocus(){
+  const el=aiState.lastFocus;aiState.lastFocus=null;
+  try{
+    if(el&&document.contains(el))el.focus();
+    else $("#aiRoot .ai-primary")?.focus();
+  }catch(e){}
+}
 function aiStatus(s){return AI_STATUS[s]||[s||"Desconocido","stopped"];}
 function aiRam(mb){
   const n=+mb||0;
@@ -2075,7 +2111,8 @@ function aiAgo(s){
   return aiDate(s);
 }
 function aiApiLabel(api){
-  return api==="openai"?"OpenAI · Chat Completions":"OpenAI · Responses";
+  if(api==="openai"||api==="chat_completions")return "OpenAI · Chat Completions";
+  return "OpenAI · Responses";
 }
 function aiEndpointUrl(e){
   const u=e&&(e.url||e.public_url||"");
@@ -2106,16 +2143,18 @@ async function aiRender(opts={}){
     aiState.endpoints=Array.isArray(endpoints)?endpoints:(endpoints&&Array.isArray(endpoints.endpoints)?endpoints.endpoints:[]);
     aiState.loaded=true;
     aiDraw();
+    aiSyncCreated();
     root.setAttribute("aria-busy","false");
   }catch(e){
     if(!aiState.loaded||!opts.silent)aiSetError(e.message);
   }finally{aiState.loading=false;}
 }
-function aiCard(e){
+function aiEndpointCard(e){
   const [label,cls]=aiStatus(e.status);
   const r=e.resources||{};
-  const url=aiEndpointUrl(e);
   const running=e.status==="running";
+  const provisioning=e.status==="provisioning";
+  const failed=e.status==="failed";
   const usage=e.usage_credits??e.credits_used;
   const chips=[
     r.gpu?`${esc(r.gpu_model||"GPU")}${r.gpu>1?` ×${r.gpu}`:""}`:"CPU",
@@ -2123,6 +2162,21 @@ function aiCard(e){
     `${aiRam(r.ram_mb)} RAM`,
     `${r.disk_gb||"—"} GB disco`
   ];
+  let actions="";
+  if(running){
+    actions=`<button class="ghost sm" onclick="aiOpenConnect(${jsq(e.id)})">Cómo usarlo</button>
+      <span class="spacer"></span>
+      <button class="ghost sm" onclick="aiStop(${jsq(e.id)},${jsq(e.name)},this)">Detener</button>
+      <button class="danger sm" onclick="aiDelete(${jsq(e.id)},${jsq(e.name)},this)" aria-label="Eliminar ${esc(e.name)}">Eliminar</button>`;
+  }else if(provisioning){
+    actions=`<span class="hint">Buscando capacidad y levantando el modelo…</span>
+      <span class="spacer"></span>
+      <button class="danger sm" onclick="aiCancelDeploy(${jsq(e.id)},${jsq(e.name)},this)">Cancelar despliegue</button>`;
+  }else{
+    actions=`${failed?`<button class="ai-primary" onclick="aiOpenDeploy(${jsq(e.image_id)})">Reintentar</button>`:`<button class="ai-primary" onclick="aiOpenDeploy(${jsq(e.image_id)})">Desplegar de nuevo</button>`}
+      <span class="spacer"></span>
+      <button class="danger sm" onclick="aiDelete(${jsq(e.id)},${jsq(e.name)},this)" aria-label="Eliminar ${esc(e.name)}">Eliminar</button>`;
+  }
   return `<article class="ai-card" aria-label="Endpoint ${esc(e.name)}">
     <div class="ai-card-top">
       <div class="ai-card-title">
@@ -2131,14 +2185,11 @@ function aiCard(e){
       </div>
       <span class="ai-status ${cls}">${esc(label)}</span>
     </div>
+    ${provisioning?`<div class="ai-connect"><span class="ai-connect-label">Despliegue en curso</span><p class="ai-field-help">La API key ya está guardada. El endpoint va a quedar listo cuando el modelo responda.</p></div>`:""}
     <div class="ai-chips" aria-label="Recursos asignados">
       ${chips.map(c=>`<span class="ai-chip">${c}</span>`).join("")}
       <span class="ai-chip">${esc(e.engine||"motor incluido")}</span>
     </div>
-    ${!running&&e.status==="stopped"?`<div class="ai-connect">
-      <span class="ai-connect-label">Sin cómputo activo</span>
-      <p class="ai-field-help">No recibe requests mientras está detenido. Para usar esta configuración, desplegá un endpoint nuevo.</p>
-    </div>`:""}
     <dl class="ai-facts">
       <div><dt>Compatibilidad</dt><dd>${esc(aiApiLabel(e.api))}</dd></div>
       <div><dt>Autostop</dt><dd>${+e.autostop_minutes>0?`Tras ${e.autostop_minutes} min sin uso`:"Desactivado"}</dd></div>
@@ -2147,68 +2198,36 @@ function aiCard(e){
       <div><dt>Creado</dt><dd>${aiDate(e.created_at)}</dd></div>
     </dl>
     ${e.error?`<details class="ai-error-detail"><summary>Ver detalle del error</summary><div style="margin-top:6px">${esc(e.error)}</div></details>`:""}
-    <div class="ai-actions">
-      ${running?`<button class="ghost sm" onclick="aiOpenConnect('${esc(e.id)}')">Cómo usarlo</button>`:`<span class="hint">${e.status==="stopped"?"Sin cómputo activo":""}</span>`}
-      <span class="spacer"></span>
-      ${running?`<button class="ghost sm" onclick="aiStop('${esc(e.id)}',${jsq(e.name)},this)">Detener</button>`:""}
-      <button class="danger sm" onclick="aiDelete('${esc(e.id)}',${jsq(e.name)},this)" aria-label="Eliminar ${esc(e.name)}">Eliminar</button>
-    </div>
+    <div class="ai-actions">${actions}</div>
   </article>`;
 }
+function aiCard(e){return aiEndpointCard(e);}
 function aiImageCard(im){
   const r=im.resources||{};
-  const eps=aiState.endpoints.filter(e=>e.image_id===im.id);
-  const rank={running:0,provisioning:1,failed:2,stopped:3};
-  const epsSorted=[...eps].sort((a,b)=>(rank[a.status]??9)-(rank[b.status]??9)||(+b.created_at||0)-(+a.created_at||0));
-  const primary=epsSorted[0]||null;
-  const extra=epsSorted.length-1;
   const chips=[
     r.gpu?`${esc(r.gpu_model||"GPU")}${r.gpu>1?` ×${r.gpu}`:""}`:"CPU",
     `${r.cpu||"—"} vCPU`,
     `${aiRam(r.ram_mb)} RAM`,
     `${r.disk_gb||"—"} GB disco`
   ];
-  let badge="",cls="",body="",actions;
-  if(primary){
-    const st=aiStatus(primary.status);
-    badge=st[0];cls=st[1];
-    const running=primary.status==="running";
-    const url=aiEndpointUrl(primary);
-    body=running?"":`<div class="ai-connect">
-      <span class="ai-connect-label">${primary.status==="stopped"?"Sin cómputo activo":primary.status==="failed"?"Despliegue con error":"Desplegando…"}</span>
-      <p class="ai-field-help">${primary.status==="stopped"?"Este endpoint está detenido. Desplegá uno nuevo para volver a usarlo.":primary.status==="failed"?"El despliegue no pudo completarse. Eliminalo y desplegá uno nuevo para reintentar.":"Estamos levantando el modelo. En unos minutos vas a poder conectarlo."}</p>
-    </div>`;
-    actions=`<div class="ai-actions">
-      ${running?`<button class="ghost sm" onclick="aiOpenConnect('${esc(primary.id)}')">Cómo usarlo</button>`:""}
-      <span class="spacer"></span>
-      ${running?`<button class="ghost sm" onclick="aiStop('${esc(primary.id)}',${jsq(primary.name)},this)">Detener</button>`:""}
-      ${!running&&primary.status!=="provisioning"&&im.available?`<button class="ai-primary" onclick="aiOpenDeploy('${esc(im.id)}')">Desplegar</button>`:""}
-      ${primary.status!=="provisioning"?`<button class="danger sm" onclick="aiDelete('${esc(primary.id)}',${jsq(primary.name)},this)" aria-label="Eliminar ${esc(primary.name)}">Eliminar</button>`:""}
-    </div>`;
-  } else if(!im.available){
-    badge="No disponible";cls="stopped";
-    actions=`<div class="ai-actions"><span class="hint">${esc(im.unavailable_reason||"Esta imagen todavía no está disponible para desplegar.")}</span></div>`;
-  } else {
-    actions=`<div class="ai-actions">
-      <button class="ai-primary" onclick="aiOpenDeploy('${esc(im.id)}')">Desplegar</button>
-    </div>`;
-  }
+  const badge=im.available?"":"No disponible";
+  const actions=im.available
+    ?`<button class="ai-primary" onclick="aiOpenDeploy(${jsq(im.id)})">Desplegar</button>`
+    :`<span class="hint">${esc(im.unavailable_reason||"Esta imagen todavía no está disponible para desplegar.")}</span>`;
   return `<article class="ai-card" aria-label="Modelo ${esc(im.name||im.id)}">
     <div class="ai-card-top">
       <div class="ai-card-title">
         <h3>${esc(im.name||im.id)}</h3>
         <div class="ai-model" title="${esc(im.model||"")}">${esc(im.model||"Modelo incluido")}${im.engine?` · ${esc(im.engine)}`:""}</div>
       </div>
-      ${badge?`<span class="ai-status ${cls}">${esc(badge)}</span>`:""}
+      ${badge?`<span class="ai-status stopped">${badge}</span>`:""}
     </div>
     ${im.description?`<p class="ai-image-desc">${esc(im.description)}</p>`:""}
     <div class="ai-chips" aria-label="Requerimientos">
       ${chips.map(c=>`<span class="ai-chip">${c}</span>`).join("")}
       <span class="ai-chip">${esc(aiApiLabel(im.api))}</span>
     </div>
-    ${extra>0?`<p class="ai-field-help">Tenés ${extra+1} endpoints de este modelo desplegados.</p>`:""}
-    ${body}
-    ${actions}
+    <div class="ai-actions">${actions}</div>
   </article>`;
 }
 function aiDraw(){
@@ -2241,7 +2260,9 @@ function aiDraw(){
       <div class="ai-stat"><div class="ai-stat-k">Imágenes disponibles</div><div class="ai-stat-v">${available}</div><div class="ai-stat-s">motor + modelo incluidos</div></div>
       <div class="ai-stat"><div class="ai-stat-k">Con autostop</div><div class="ai-stat-v">${autostop}</div><div class="ai-stat-s">se apagan al quedar sin uso</div></div>
     </div>
-    <div class="ai-section-head"><h3>Modelos Disponibles</h3><span class="hint">${images.length?`${images.length} modelo${images.length===1?"":"s"} en el catálogo`:"Sin modelos en el catálogo"}</span></div>
+    ${endpoints.length?`<div class="ai-section-head"><h2>Mis endpoints</h2><span class="hint">${endpoints.length} endpoint${endpoints.length===1?"":"s"}</span></div>
+    <div class="ai-grid">${sorted.map(aiEndpointCard).join("")}</div>`:""}
+    <div class="ai-section-head"><h2>Catálogo de modelos</h2><span class="hint">${images.length?`${images.length} modelo${images.length===1?"":"s"} para desplegar`:"Sin modelos en el catálogo"}</span></div>
     ${images.length?`<div class="ai-grid">${aiImageOptions().map(aiImageCard).join("")}</div>`:`<div class="ai-empty">
       <div class="ai-empty-icon" aria-hidden="true">${ICO.ai}</div>
       <h3>Sin modelos disponibles</h3>
@@ -2252,57 +2273,85 @@ function aiDraw(){
 function aiImageOptions(){
   return [...aiState.images].sort((a,b)=>Number(!!b.available)-Number(!!a.available)||String(a.name).localeCompare(String(b.name)));
 }
+function aiImageOption(im,selectedId){
+  const r=im.resources||{};
+  const disabled=!im.available;
+  const checked=!disabled&&im.id===selectedId;
+  return `<label class="ai-image-card">
+    <input type="radio" name="aiImage" value="${esc(im.id)}" ${checked?"checked":""} ${disabled?"disabled":""} onchange="aiImageChanged(true)">
+    <span class="ai-image-body">
+      <span class="ai-image-name"><span class="ai-image-check" aria-hidden="true">✓</span>${esc(im.name||im.id)}${disabled?`<span class="ai-status stopped">No disponible</span>`:""}</span>
+      <span class="ai-image-model">${esc(im.model||"Modelo incluido")} · ${esc(im.engine||"")}</span>
+      <span class="ai-chips">
+        <span class="ai-chip">${r.gpu?esc(r.gpu_model||"GPU"):"CPU"}</span>
+        <span class="ai-chip"><b>${r.cpu||"—"}</b> vCPU</span>
+        <span class="ai-chip"><b>${aiRam(r.ram_mb)}</b> RAM</span>
+        <span class="ai-chip">${aiApiLabel(im.api)}</span>
+      </span>
+      ${im.description?`<span class="ai-image-desc">${esc(im.description)}</span>`:""}
+      ${disabled?`<span class="ai-image-desc ai-unavailable">${esc(im.unavailable_reason||"Esta imagen todavía no está disponible para desplegar.")}</span>`:""}
+    </span>
+  </label>`;
+}
+function aiPickerContent(first,images,pickerOpen){
+  if(pickerOpen){
+    return `<fieldset class="ai-image-list">
+      <legend>1. Elegí una imagen</legend>
+      ${images.map(im=>aiImageOption(im,first?.id)).join("")}
+    </fieldset>`;
+  }
+  const r=first.resources||{};
+  return `<div class="ai-model-review">
+    <input type="hidden" name="aiImage" value="${esc(first.id)}">
+    <div class="ai-model-review-copy">
+      <span class="ai-connect-label">Modelo elegido</span>
+      <strong>${esc(first.name||first.id)}</strong>
+      <span class="ai-image-model">${esc(first.model||"Modelo incluido")}${first.engine?` · ${esc(first.engine)}`:""}</span>
+      <span class="ai-chips">
+        <span class="ai-chip">${r.gpu?esc(r.gpu_model||"GPU"):"CPU"}</span>
+        <span class="ai-chip"><b>${r.cpu||"—"}</b> vCPU</span>
+        <span class="ai-chip"><b>${aiRam(r.ram_mb)}</b> RAM</span>
+        <span class="ai-chip">${aiApiLabel(first.api)}</span>
+      </span>
+    </div>
+    <button type="button" class="ghost sm" onclick="aiShowModelPicker()">Cambiar modelo</button>
+  </div>`;
+}
+function aiAutostopHelp(){
+  return "Tras esos minutos sin requests, se detiene y deja de facturar. Hoy, para volver a usarlo, hay que crear otro endpoint. 0 = nunca se detiene.";
+}
+function aiDeployContent(first,images,pickerOpen){
+  return `<div id="aiModelPicker">${aiPickerContent(first,images,pickerOpen)}</div>
+    <div class="ai-form-row">
+      <div class="fld">
+        <label for="aiName">Nombre del endpoint <span class="muted">(opcional)</span></label>
+        <input id="aiName" name="name" maxlength="48" autocomplete="off" placeholder="ej.: mi-modelo" pattern="[a-z0-9](?:[a-z0-9-]{0,46}[a-z0-9])?">
+        <p class="ai-field-help">Minúsculas, números y guiones. Se usa en la URL. Si lo dejás vacío, generamos uno.</p>
+      </div>
+      <div class="fld">
+        <label for="aiAutostop">Autostop</label>
+        <div style="display:flex;align-items:center;gap:7px"><input id="aiAutostop" type="number" min="0" max="10080" step="1" value="${first.autostop_minutes??15}" style="width:90px" aria-describedby="aiAutostopHelp"><span class="muted" style="font-size:12px">min</span></div>
+        <p class="ai-field-help" id="aiAutostopHelp">${aiAutostopHelp()}</p>
+      </div>
+    </div>
+    <div class="ai-deploy-note" id="aiDeployNote"><span aria-hidden="true">ⓘ</span><span>Al desplegar se busca capacidad disponible y se levanta el modelo. Puede tardar unos minutos. La API key se muestra una sola vez al finalizar.</span></div>`;
+}
 function aiOpenDeploy(preId){
   if($("#aiDeployModal"))return;
   aiState.lastFocus=document.activeElement;
   const images=aiImageOptions();
-  const first=(preId&&images.find(i=>i.id===preId&&i.available))||images.find(i=>i.available);
+  const requested=preId&&images.find(i=>i.id===preId&&i.available);
+  const first=requested||images.find(i=>i.available);
   if(!first){errT("No hay imágenes disponibles para desplegar.");return;}
-  const cards=images.map((im,idx)=>{
-    const r=im.resources||{};
-    const disabled=!im.available;
-    const checked=!disabled&&im.id===first.id;
-    return `<label class="ai-image-card">
-      <input type="radio" name="aiImage" value="${esc(im.id)}" ${checked?"checked":""} ${disabled?"disabled":""} onchange="aiImageChanged()">
-      <span class="ai-image-body">
-        <span class="ai-image-name"><span class="ai-image-check" aria-hidden="true">✓</span>${esc(im.name||im.id)}${disabled?`<span class="ai-status stopped">No disponible</span>`:""}</span>
-        <span class="ai-image-model">${esc(im.model||"Modelo incluido")} · ${esc(im.engine||"")}</span>
-        <span class="ai-chips">
-          <span class="ai-chip">${r.gpu?esc(r.gpu_model||"GPU"):"CPU"}</span>
-          <span class="ai-chip"><b>${r.cpu||"—"}</b> vCPU</span>
-          <span class="ai-chip"><b>${aiRam(r.ram_mb)}</b> RAM</span>
-          <span class="ai-chip">${aiApiLabel(im.api)}</span>
-        </span>
-        ${im.description?`<span class="ai-image-desc">${esc(im.description)}</span>`:""
-        }
-        ${disabled?`<span class="ai-image-desc ai-unavailable">${esc(im.unavailable_reason||"Esta imagen todavía no está disponible para desplegar.")}</span>`:""}
-      </span>
-    </label>`;
-  }).join("");
+  const pickerOpen=!requested;
   const host=document.createElement("div");
   host.id="aiDeployModal";host.className="modal show";
   host.innerHTML=`<div class="cbox ai-modal" role="dialog" aria-modal="true" aria-labelledby="aiDeployTitle" aria-describedby="aiDeployIntro">
-    <button class="x" onclick="aiCloseDeploy()" aria-label="Cerrar">×</button>
+    <button class="x" type="button" onclick="aiCloseDeploy()" aria-label="Cerrar">×</button>
     <h3 id="aiDeployTitle">Desplegar un modelo</h3>
     <p class="ai-modal-intro" id="aiDeployIntro">No tenés que elegir imagen Docker, motor, GPU ni parámetros. La imagen ya contiene todo lo necesario.</p>
     <form id="aiDeployForm" onsubmit="aiSubmit(event)">
-      <fieldset class="ai-image-list">
-        <legend>1. Elegí una imagen</legend>
-        ${cards}
-      </fieldset>
-      <div class="ai-form-row">
-        <div class="fld">
-          <label for="aiName">2. Nombre del endpoint <span class="muted">(opcional)</span></label>
-          <input id="aiName" name="name" maxlength="48" autocomplete="off" placeholder="ej.: mi-modelo" pattern="[a-z0-9](?:[a-z0-9-]{0,46}[a-z0-9])?">
-          <p class="ai-field-help">Minúsculas, números y guiones. Se usa en la URL. Si lo dejás vacío, generamos uno.</p>
-        </div>
-        <div class="fld">
-          <label for="aiAutostop">Autostop</label>
-          <div style="display:flex;align-items:center;gap:7px"><input id="aiAutostop" type="number" min="0" max="10080" step="1" value="${first.autostop_minutes??15}" style="width:90px" aria-describedby="aiAutostopHelp"><span class="muted" style="font-size:12px">min</span></div>
-          <p class="ai-field-help" id="aiAutostopHelp">Sin requests, se apaga para no gastar de más. 0 = nunca.</p>
-        </div>
-      </div>
-      <div class="ai-deploy-note" id="aiDeployNote"><span aria-hidden="true">ⓘ</span><span>Al desplegar se busca capacidad disponible y se levanta el modelo. Puede tardar unos minutos. La API key se muestra una sola vez al finalizar.</span></div>
+      ${aiDeployContent(first,images,pickerOpen)}
       <div class="mfoot">
         <span class="msg" id="aiDeployMsg" role="status"></span>
         <button type="button" class="ghost" onclick="aiCloseDeploy()">Cancelar</button>
@@ -2312,12 +2361,25 @@ function aiOpenDeploy(preId){
   </div>`;
   document.body.appendChild(host);
   aiState.deploying=false;
-  setTimeout(()=>{(host.querySelector('input[name="aiImage"]:checked')||$("#aiName"))?.focus();},0);
+  setTimeout(()=>{
+    const target=pickerOpen?host.querySelector('input[name="aiImage"]:checked'):$("#aiName");
+    target?.focus();
+  },0);
 }
-function aiImageChanged(){
+function aiShowModelPicker(){
+  const wrap=$("#aiModelPicker");if(!wrap)return;
+  const current=$("#aiModelPicker input[name=aiImage]")?.value;
+  const images=aiImageOptions();
+  const first=images.find(i=>i.id===current)||images.find(i=>i.available);
+  wrap.innerHTML=aiPickerContent(first,images,true);
+  setTimeout(()=>wrap.querySelector('input[name="aiImage"]:checked')?.focus(),0);
+}
+function aiImageChanged(collapse){
   const checked=document.querySelector('input[name="aiImage"]:checked');
   const im=aiState.images.find(x=>x.id===checked?.value);
-  if(im){const a=$("#aiAutostop");if(a)a.value=im.autostop_minutes??15;}
+  if(!im)return;
+  const a=$("#aiAutostop");if(a)a.value=im.autostop_minutes??15;
+  if(collapse){const wrap=$("#aiModelPicker");if(wrap)wrap.innerHTML=aiPickerContent(im,aiImageOptions(),false);}
 }
 function aiCloseDeploy(){
   if(aiState.deploying)return;
@@ -2356,40 +2418,94 @@ async function aiSubmit(ev){
     setMsg(msg,e.message||"No se pudo desplegar el modelo.","err");
   }
 }
-function aiShowCreated(ep){
-  if(!ep)return;
+function aiCreatedTitle(ep){
+  const name=ep?.name||"Tu endpoint";
+  if(ep?.status==="running")return `${name} está listo`;
+  if(ep?.status==="failed")return `${name}: el despliegue falló`;
+  return `${name}: endpoint creado; estamos preparando el modelo`;
+}
+function aiCreatedIntro(ep){
+  if(ep?.status==="running")return "Ya podés conectar tu aplicación. La API key es secreta: guardala ahora en un lugar seguro.";
+  if(ep?.status==="failed")return "No pudimos completar el despliegue. Guardá la API key y revisá el detalle del error en Mis endpoints.";
+  return "El endpoint ya existe, pero el modelo todavía se está preparando. Guardá la API key: cuando figure Activo en Mis endpoints, ya vas a poder conectarlo.";
+}
+function aiCurlSnippet(url,model,apiKey){
+  const key=apiKey||"TU_API_KEY";
+  const payload=JSON.stringify({model:String(model||""),input:"Hola"}).replace(/'/g,"'\\''");
+  return `curl ${url}/responses \\
+  -H "Authorization: Bearer ${key}" \\
+  -H "Content-Type: application/json" \\
+  -d '${payload}'`;
+}
+function aiCreatedUrlBlock(ep){
   const url=aiEndpointUrl(ep);
-  const key=ep.api_key||"";
-  const model=ep.model||ep.image_id||"";
-  const host=document.createElement("div");
-  host.id="aiKeyModal";host.className="modal show";
-  host.innerHTML=`<div class="cbox ai-modal" role="dialog" aria-modal="true" aria-labelledby="aiKeyTitle">
-    <div class="ai-success-icon" aria-hidden="true">✓</div>
-    <h3 id="aiKeyTitle">${esc(ep.name||"Tu endpoint")} está listo</h3>
-    <p class="ai-modal-intro">Ya podés conectar tu aplicación. La API key es secreta: guardala ahora en un lugar seguro.</p>
-    <div class="ai-key-warning"><strong>Esta clave no se vuelve a mostrar.</strong> Si la perdés, vas a tener que eliminar el endpoint y crear uno nuevo.</div>
-    <div class="ai-credential">
+  const ready=ep?.status==="running";
+  const label=ready&&url?url:(ready?"La URL no está disponible todavía":"Disponible cuando el endpoint esté activo");
+  return `<div class="ai-credential" id="aiCreatedUrlBlock">
       <label>URL de la API</label>
-      <div class="ai-copyline"><code id="aiCreatedUrl">${esc(url)}</code><button class="sm" onclick="aiCopyEl('aiCreatedUrl',this)">Copiar</button></div>
-    </div>
+      <div class="ai-copyline"><code id="aiCreatedUrl">${esc(label)}</code>${ready&&url?`<button class="sm" onclick="aiCopyEl('aiCreatedUrl',this)">Copiar</button>`:""}</div>
+    </div>`;
+}
+function aiCreatedTest(ep,key){
+  const ready=ep?.status==="running";
+  const url=aiEndpointUrl(ep);
+  const model=ep?.model||ep?.image_id||"";
+  if(!ready||!url){
+    return `<div class="ai-deploy-note" id="aiCreatedTest"><span aria-hidden="true">ⓘ</span><span>El ejemplo para probar con curl va a aparecer acá cuando el endpoint esté activo.</span></div>`;
+  }
+  return `<div class="ai-snippet" id="aiCreatedTest">
+      <label style="display:block;font-size:11px;font-weight:650;margin-bottom:4px">Probar con curl</label>
+      <pre id="aiCurl">${esc(aiCurlSnippet(url,model,key))}</pre>
+      <button class="ghost sm copybtn" onclick="aiCopyEl('aiCurl',this)">Copiar</button>
+    </div>`;
+}
+function aiCreatedBody(ep){
+  const key=ep.api_key||"";
+  return `<p class="ai-modal-intro" id="aiCreatedIntro">${esc(aiCreatedIntro(ep))}</p>
+    <div class="ai-key-warning"><strong>Guardá esta clave: no se vuelve a mostrar.</strong> Si la perdés, vas a tener que eliminar el endpoint y crear uno nuevo.</div>
+    ${aiCreatedUrlBlock(ep)}
     ${key?`<div class="ai-credential">
       <label>API key</label>
       <div class="ai-copyline"><code id="aiCreatedKey">${esc(key)}</code><button class="sm" onclick="aiCopyEl('aiCreatedKey',this)">Copiar</button></div>
     </div>`:"<p class=\"ai-key-warning\">El servidor no devolvió la API key. No la inventes: consultá al equipo de nubecita.</p>"}
-    <div class="ai-snippet">
-      <label style="display:block;font-size:11px;font-weight:650;margin-bottom:4px">Probar con curl</label>
-      <pre id="aiCurl">curl ${esc(url)}/responses \\
-  -H "Authorization: Bearer ${esc(key||"TU_API_KEY")}" \\
-  -H "Content-Type: application/json" \\
-  -d '{"model":"${esc(model)}","input":"Hola"}'</pre>
-      <button class="ghost sm copybtn" onclick="aiCopyEl('aiCurl',this)">Copiar</button>
-    </div>
+    ${aiCreatedTest(ep,key)}`;
+}
+function aiShowCreated(ep){
+  if(!ep)return;
+  aiState.createdId=ep.id||null;
+  const host=document.createElement("div");
+  host.id="aiKeyModal";host.className="modal show";
+  const state=ep.status==="running"?"ready":ep.status==="failed"?"failed":"pending";
+  host.innerHTML=`<div class="cbox ai-modal" role="dialog" aria-modal="true" aria-labelledby="aiKeyTitle" aria-describedby="aiCreatedIntro">
+    <div class="ai-success-icon${state==="ready"?"":` ${state}`}" aria-hidden="true">${state==="ready"?"✓":state==="failed"?"!":"◷"}</div>
+    <h3 id="aiKeyTitle">${esc(aiCreatedTitle(ep))}</h3>
+    <div id="aiCreatedBody">${aiCreatedBody(ep)}</div>
     <div class="mfoot"><span class="msg">Guardá la clave antes de cerrar.</span><button class="primary" onclick="aiCloseKey()">Entendido</button></div>
   </div>`;
   document.body.appendChild(host);
   setTimeout(()=>host.querySelector("button.primary")?.focus(),0);
 }
-function aiCloseKey(){$("#aiKeyModal")?.remove();aiRestoreFocus();}
+function aiSyncCreated(){
+  const id=aiState.createdId;
+  if(!id||!$("#aiKeyModal"))return;
+  const ep=aiState.endpoints.find(e=>e.id===id);
+  if(!ep)return;
+  const title=$("#aiKeyTitle"),intro=$("#aiCreatedIntro");
+  if(title)title.textContent=aiCreatedTitle(ep);
+  if(intro)intro.textContent=aiCreatedIntro(ep);
+  const state=ep.status==="running"?"ready":ep.status==="failed"?"failed":"pending";
+  const icon=$("#aiKeyModal .ai-success-icon");
+  if(icon){
+    icon.className=`ai-success-icon${state==="ready"?"":` ${state}`}`;
+    icon.textContent=state==="ready"?"✓":state==="failed"?"!":"◷";
+  }
+  const key=$("#aiCreatedKey")?.textContent||"";
+  const urlBlock=$("#aiCreatedUrlBlock");
+  if(urlBlock)urlBlock.outerHTML=aiCreatedUrlBlock(ep);
+  const testBlock=$("#aiCreatedTest");
+  if(testBlock)testBlock.outerHTML=aiCreatedTest(ep,key);
+}
+function aiCloseKey(){aiState.createdId=null;$("#aiKeyModal")?.remove();aiRestoreFocus();}
 function aiOpenConnect(id){
   const ep=aiState.endpoints.find(e=>e.id===id);if(!ep)return;
   aiState.lastFocus=document.activeElement;
@@ -2412,16 +2528,13 @@ function aiOpenConnect(id){
     <p class="ai-field-help">Por seguridad, la API key sólo se muestra al crear el endpoint. Si la perdiste, eliminalo y desplegá uno nuevo.</p>
     <div class="ai-snippet">
       <label style="display:block;font-size:11px;font-weight:650;margin-bottom:4px">Ejemplo con curl</label>
-      <pre id="aiConnectCurl">curl ${esc(url)}/responses \\
-  -H "Authorization: Bearer TU_API_KEY" \\
-  -H "Content-Type: application/json" \\
-  -d '{"model":"${esc(model)}","input":"Hola"}'</pre>
+      <pre id="aiConnectCurl">${esc(aiCurlSnippet(url,model))}</pre>
       <button class="ghost sm copybtn" onclick="aiCopyEl('aiConnectCurl',this)">Copiar</button>
     </div>
     <div class="ai-minichat">
       <label class="ai-minichat-label" for="aiChatInput">Probar en vivo</label>
       <div class="ai-chat-log" id="aiChatLog" aria-live="polite"></div>
-      <form class="ai-chat-form" onsubmit="return aiChatSend(event,'${esc(ep.id)}')">
+      <form class="ai-chat-form" onsubmit="return aiChatSend(event,${jsq(ep.id)})">
         <input id="aiChatInput" type="text" placeholder="Escribí un mensaje para probar el endpoint…" autocomplete="off" maxlength="2000">
         <button class="sm primary" id="aiChatBtn" type="submit">Probar</button>
       </form>
@@ -2481,7 +2594,16 @@ async function aiDelete(id,name,btn){
     await aiRender({silent:true});
   }catch(e){errT(e.message);unbusy(btn);}
 }
-
+async function aiCancelDeploy(id,name,btn){
+  if(!confirm(`¿Cancelar el despliegue de “${name}”?\n\nSe detiene la preparación y se libera la capacidad reservada.`))return;
+  busy(btn,"Cancelando…");
+  try{
+    await api(`/ai/endpoints/${encodeURIComponent(id)}`,"DELETE");
+    okT(`${name}: despliegue cancelado`);
+    await aiRender({silent:true});
+  }catch(e){errT(e.message);unbusy(btn);}
+}
+/* AI_TESTABLE_END */
 /* ── pestaña Documentación API ── */
 function apiRow(m,path,desc){
   return `<tr><td class="mono" style="font-size:12px;white-space:nowrap">${m}</td><td class="mono" style="font-size:12px">${esc(path)}</td><td>${desc}</td></tr>`;

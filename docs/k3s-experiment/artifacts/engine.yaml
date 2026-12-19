@@ -1,0 +1,35 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: basalt-engine
+  namespace: k3s-exp
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: basalt-engine}
+  template:
+    metadata:
+      labels: {app: basalt-engine}
+    spec:
+      runtimeClassName: nvidia
+      hostNetwork: true
+      containers:
+      - name: engine
+        image: nubecita/basalt-qwen4-35b:0.2
+        imagePullPolicy: IfNotPresent
+        workingDir: /root/Basalt-Ampere
+        command: ["/root/Basalt-Ampere/.venv-conv/bin/python","-m","serve.server","--model","/models/Qwen4-35B-A3B-abliterated.basalt","--engine-bin","/root/Basalt-Ampere/bin/basalt","--gpu","0","--port","8830","--host","0.0.0.0","--max-context","262144","--max-running","3","--kv","int8","--ple-io","ram"]
+        env:
+        - name: LD_LIBRARY_PATH
+          value: /opt/compat-lib
+        - name: PYTHONUNBUFFERED
+          value: "1"
+        - name: HOME
+          value: /root
+        - name: NVIDIA_VISIBLE_DEVICES
+          value: "all"
+        ports:
+        - containerPort: 8830
+        resources:
+          limits:
+            nvidia.com/gpu: "1"

@@ -370,6 +370,7 @@ def main():
         ("test_ai_endpoints_agent.py", "test_ai_endpoints_agent"),  # AI endpoints: contrato VM/QEMU/túnel del agente
         ("test_provisioning_resilience.py", "test_provisioning_resilience"),  # provisioning: wait_task/start fail-fast/liveness VM (caso 2026-12-18)
         ("test_ai_bake.py", "test_ai_bake"),  # AI: bake de plantillas + fetch condicional (fast path < 5 min)
+        ("test_ai_warm_pool.py", "test_ai_warm_pool"),  # AI: warm pool GPU (adopcion/evict/backoff) — deploy < 5 min
     ]
     for test_file, name in tests:
         try:

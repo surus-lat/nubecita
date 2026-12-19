@@ -10,7 +10,7 @@ La interfaz es ASYNC porque la mayoría de operaciones son I/O-bound
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Protocol, Optional, Any, Literal, runtime_checkable
+from typing import Any, Literal, Optional, Protocol, runtime_checkable
 
 
 @dataclass(frozen=True)
@@ -45,10 +45,16 @@ class DriverError(Exception):
     status_code: el HTTP status a devolver (502 para errores de backend,
                  409 para conflictos, etc.)
     detail: mensaje para el usuario/admin
+    http_status: HTTP status REAL del backend (PVE/Incus) cuando el driver
+                 habla con una API — permite distinguir 404 (recurso
+                 inexistente) de errores transitorios (5xx/race). El
+                 llamador NO debe asumir que un error de transporte
+                 significa "el recurso no existe".
     """
-    def __init__(self, status_code: int, detail: str):
+    def __init__(self, status_code: int, detail: str, http_status: Optional[int] = None):
         super().__init__(detail)
         self.status_code = status_code
+        self.http_status = http_status
         self.detail = detail
 
 
@@ -221,7 +227,13 @@ class NodeDriver(Protocol):
         ...
 
     async def wait_task(self, upid: str, timeout: int = 180) -> dict:
-        """Espera el UPID hasta terminarse (para backends con tareas async)."""
+        """Espera el UPID hasta terminarse (para backends con tareas async).
+
+        Contratos: éxito → status final; tarea fallida → DriverError (PVE
+        reporta el texto del error en exitstatus); timeout de espera → lo
+        último visto (puede ser {}): los consumidores que dependen del
+        resultado verifican el estado final por su cuenta.
+        """
         ...
 
     async def get_config(self, vmid: int, kind: str = "qemu") -> dict:

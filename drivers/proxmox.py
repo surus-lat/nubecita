@@ -28,6 +28,7 @@ import urllib.request
 from typing import Optional
 
 import httpx
+from urllib.parse import urlencode
 
 from .base import DriverError, Capabilities
 
@@ -105,6 +106,32 @@ def _build_auth_header(token_val: str) -> str:
     return f"PVEAPIToken={_PVE_USER}!{_PVE_TOKEN}={token_val}"
 
 
+def _exec_form_body(command) -> str:
+    """Form body con parámetros `command` repetidos.
+
+    OJO (bug real 18/12): httpx 0.28 + AsyncClient SOLO acepta
+    data=dict o content=str/bytes — `data=[lista de tuplas]` arma un
+    IteratorByteStream (sync) y revienta con "Attempted to send an sync
+    request with an AsyncClient instance." en CADA llamada. Por eso el
+    form de agent/exec se arma urlencodeado a mano y va vía content=.
+    """
+    return urlencode([("command", str(c)) for c in command])
+
+
+def _pve_http_status(status_code: int, text: str) -> int:
+    """HTTP status REAL para el DriverError, normalizando el 500 de PVE.
+
+    PVE reporta 500 (no 404) cuando el config de la VM no existe — sin
+    normalizar, "no existe" era indistinguible de un error transitorio y
+    el poll del bake giró en falso ~60 min contra un builder ya destruido
+    (caso real 18/12).
+    """
+    if status_code == 500 and "does not exist" in text:
+        return 404
+    return status_code
+
+
+
 class ProxmoxDriver:
     """Driver de Proxmox VE para un nodo específico.
 
@@ -161,7 +188,8 @@ class ProxmoxDriver:
         async with httpx.AsyncClient(verify=False, timeout=30) as c:
             r = await c.get(f"{self._base_url}/api2/json{path}", headers=self._headers())
         if r.status_code >= 400:
-            raise DriverError(502, f"PVE error {r.status_code}: {r.text[:200]}")
+            raise DriverError(502, f"PVE error {r.status_code}: {r.text[:200]}",
+                             http_status=_pve_http_status(r.status_code, r.text))
         return r.json()
     
     async def _post(self, path: str, data: dict) -> dict:
@@ -169,7 +197,8 @@ class ProxmoxDriver:
         async with httpx.AsyncClient(verify=False, timeout=120) as c:
             r = await c.post(f"{self._base_url}/api2/json{path}", headers=self._headers(), data=data)
         if r.status_code >= 400:
-            raise DriverError(502, f"PVE error {r.status_code}: {r.text[:200]}")
+            raise DriverError(502, f"PVE error {r.status_code}: {r.text[:200]}",
+                             http_status=_pve_http_status(r.status_code, r.text))
         return r.json()
     
     async def _delete(self, path: str) -> dict:
@@ -177,7 +206,8 @@ class ProxmoxDriver:
         async with httpx.AsyncClient(verify=False, timeout=120) as c:
             r = await c.delete(f"{self._base_url}/api2/json{path}", headers=self._headers())
         if r.status_code >= 400:
-            raise DriverError(502, f"PVE error {r.status_code}: {r.text[:200]}")
+            raise DriverError(502, f"PVE error {r.status_code}: {r.text[:200]}",
+                             http_status=_pve_http_status(r.status_code, r.text))
         return r.json()
     
     async def _put(self, path: str, data: dict) -> dict:
@@ -185,7 +215,8 @@ class ProxmoxDriver:
         async with httpx.AsyncClient(verify=False, timeout=120) as c:
             r = await c.put(f"{self._base_url}/api2/json{path}", headers=self._headers(), data=data)
         if r.status_code >= 400:
-            raise DriverError(502, f"PVE error {r.status_code}: {r.text[:200]}")
+            raise DriverError(502, f"PVE error {r.status_code}: {r.text[:200]}",
+                             http_status=_pve_http_status(r.status_code, r.text))
         return r.json()
     
     def _get_sync(self, path: str) -> dict:
@@ -240,8 +271,16 @@ class ProxmoxDriver:
         try:
             st = await self._get(f"/nodes/{self._node_name}/{kind}/{vmid}/status/current")
             return st.get("data", {}) or {}
-        except DriverError:
-            return {"status": "absent"}
+        except DriverError as e:
+            # "absent" SOLO si PVE respondió 404 (la VM no existe). Los
+            # errores transitorios (5xx, race de lock, API ocupada) se
+            # propagan: antes TODOS se transformaban en "absent" y un 5xx
+            # momentáneo en el poll del horneado mataba al builder con el
+            # docker load aún en curso (caso real 18/12: qmstop+qmdestroy
+            # de una VM sana a los ~14 min del bake).
+            if e.http_status == 404:
+                return {"status": "absent"}
+            raise
     
     async def next_free_id(self, kind: str = "lxc", base: int = 6100,
                           limit: int = 200, used: set = None) -> int:
@@ -265,6 +304,39 @@ class ProxmoxDriver:
             return i
         raise DriverError(500, "no hay vmid libre")
     
+    # ─── Plantillas horneadas + guest-exec (fast path AI < 5 min) ────────
+
+    async def make_template(self, vmid: int) -> dict:
+        """Convierte la VM (detenida) en plantilla: POST /{vmid}/template."""
+        return await self._post(f"/nodes/{self._node_name}/qemu/{vmid}/template", {})
+
+    async def guest_exec(self, vmid: int, command: list) -> dict:
+        """Ejecuta un comando en el guest vía QEMU guest agent.
+
+        PVE espera los argumentos como parámetros `command` repetidos; el
+        form se arma con _exec_form_body y va vía content= (ver su docstring:
+        data=list-of-tuplas NO es async-safe en httpx 0.28). Devuelve
+        {"pid": N}; el resultado se lee con guest_exec_status.
+        """
+        url = (f"{self._base_url}/api2/json"
+               f"/nodes/{self._node_name}/qemu/{vmid}/agent/exec")
+        async with httpx.AsyncClient(verify=False, timeout=60) as c:
+            r = await c.post(
+                url,
+                headers={**self._headers(),
+                         "Content-Type": "application/x-www-form-urlencoded"},
+                content=_exec_form_body(command))
+        if r.status_code >= 400:
+            raise DriverError(502, f"PVE guest-exec {vmid} error {r.status_code}: {r.text[:200]}")
+        return {"pid": int((r.json().get("data") or {}).get("pid") or 0)}
+
+    async def guest_exec_status(self, vmid: int, pid: int) -> dict:
+        """Resultado de un guest_exec: {exited, exitcode, out-data, ...}."""
+        path = (f"/nodes/{self._node_name}/qemu/{vmid}/agent/exec-status"
+                f"?pid={int(pid)}")
+        res = await self._get(path)
+        return res.get("data") or {}
+
     # ─── Ciclo de vida ────────────────────────────────────────────────────
     
     async def start(self, vmid: int, kind: str = "") -> dict:
@@ -285,6 +357,29 @@ class ProxmoxDriver:
         await self._post(f"/nodes/{self._node_name}/{kind}/{vmid}/status/stop", {})
         return {"vmid": vmid, "status": "stopping"}
     
+    async def wait_stopped(self, vmid: int, kind: str = "qemu",
+                           timeout: int = 60) -> None:
+        """Espera a que la VM deje de estar corriendo.
+
+        stop() es fire-and-forget (PVE responde 'stopping' y qemu tarda
+        segundos en salir): acciones que exigen VM detenida —p.ej.
+        convertir a plantilla— revientan con 500 si corren apenas después
+        del stop (bug real 18/12, a 20 min de horneado). Los errores de
+        status son transitorios: se ignoran y se sigue esperando.
+        """
+        loop = asyncio.get_event_loop()
+        deadline = loop.time() + timeout
+        while loop.time() < deadline:
+            try:
+                st = await self.status(vmid, kind)
+                if st.get("status") != "running":
+                    return
+            except DriverError:
+                pass
+            await asyncio.sleep(2)
+        # Sin raise: si la VM sigue viva, make_template/llamador real
+        # superficies el error con su propio mensaje de PVE.
+
     async def restart(self, vmid: int, kind: str = "") -> dict:
         """Reinicia una VM/container (stop + start)."""
         await self.stop(vmid, kind)
@@ -558,6 +653,15 @@ class ProxmoxDriver:
         queda con 'PCI device mapping not found' y ya no arranca nunca. Por
         eso se reescribe la config de la VM al BDF real ANTES de borrar.
         """
+        # Regla dura: el mapping SOLO se borra si TODAS las VMs que lo
+        # referencian fueron reescritas al BDF crudo con éxito. Si una
+        # reescritura falla (p.ej. token sin permiso root para fijar hostpci
+        # en BDF crudo -> PVE 500 'only root can set hostpci0'), el mapping SE
+        # CONSERVA para que la VM siga booteando con 'mapping=<id>' en vez de
+        # quedar colgada con 'PCI device mapping not found' para siempre
+        # (bug real 2026-12-18: el rollback borró el mapping y la VM 6101
+        # quedó irrecuperable).
+        rewrite_ok = True
         try:
             addr = (await self._pci_mappings()).get(mapping_id, {}).get("addr")
             if addr:
@@ -571,14 +675,15 @@ class ProxmoxDriver:
                                     {k: raw},
                                 )
                             except DriverError:
-                                pass
+                                rewrite_ok = False  # el mapping DEBE quedar vivo
                             break
         except Exception:
-            pass  # la reescritura nunca debe bloquear la liberación
-        try:
-            await self._delete(f"/cluster/mapping/pci/{mapping_id}")
-        except DriverError:
-            pass  # ya no existe
+            rewrite_ok = False  # sin certeza: conservador, no borrar el mapping
+        if rewrite_ok:
+            try:
+                await self._delete(f"/cluster/mapping/pci/{mapping_id}")
+            except DriverError:
+                pass  # ya no existe
     
     # ─── Capacidad y salud ────────────────────────────────────────────────
     
@@ -621,8 +726,15 @@ class ProxmoxDriver:
             es = d.get("exitstatus")
             if es == "OK":
                 return d
-            if es == "FAILED":
-                raise DriverError(502, f"tarea PVE falló: {d.get('message', '')[:300]}")
+            if es:
+                # exitstatus NO vacío = la tarea terminó con error: PVE
+                # reporta el TEXTO del error acá (nunca el literal
+                # "FAILED"). NO exigir endtime: el /tasks/<upid>/status
+                # de PVE 8 no lo retorna — el check anterior pedía
+                # endtime y cada tarea fallida gastaba el timeout
+                # entero (bug real 18/12: resize "got timeout" detectado
+                # 5 min tarde en vez de ~2s).
+                raise DriverError(502, f"tarea PVE falló: {es[:300]}")
             await asyncio.sleep(2)
         return last
     
@@ -657,10 +769,20 @@ class ProxmoxDriver:
         """Crea un LXC."""
         return await self._post(f"/nodes/{self._node_name}/lxc", data)
     
-    async def clone_qemu(self, template_vmid: int, new_vmid: int, name: str) -> dict:
-        """Clona una VM QEMU desde un template."""
+    async def clone_qemu(self, template_vmid: int, new_vmid: int, name: str,
+                         linked: bool = False) -> dict:
+        """Clona una VM QEMU desde un template.
+
+        linked=True hace clone ENLAZADO (backing file sobre el disco del
+        template): instantáneo y thin — los deploys desde una plantilla
+        horneada (imagen docker precargada, 100G+) no pagan la conversión
+        completa del disco. El template es inmutable por definición, así que
+        la cadena de backing es segura; el resize posterior opera sobre el
+        overlay enlazado. Default False = full (comportamiento histórico).
+        """
         return await self._post(f"/nodes/{self._node_name}/qemu/{template_vmid}/clone", {
-            "newid": str(new_vmid), "full": "1", "target": self._node_name,
+            "newid": str(new_vmid), "full": "0" if linked else "1",
+            "target": self._node_name,
             "name": re.sub(r"-+$", "", (name or "")[:15]) or f"vm{new_vmid}"
         })
     

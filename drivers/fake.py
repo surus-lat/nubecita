@@ -296,8 +296,17 @@ class FakeDriver:
         out = dest_path or os.path.join(tempfile.gettempdir(), f"nubecita-vm-{vmid}.qcow2")
         # Cabecera mínima QCOW2 (QFI\xfb v3) para tests de salida verificada (SCS)
         header = b"QFI\xfb" + (3).to_bytes(4, "big") + b"\x00" * 64
-        with open(out, "wb") as f:
-            f.write(header)
+        try:
+            with open(out, "wb") as f:
+                f.write(header)
+        except OSError:
+            # Residual de otro usuario en el tempdir compartido (corrió el
+            # gate como root y ahora corre como cideploy): path único.
+            fd, out = tempfile.mkstemp(prefix=f"nubecita-vm-{vmid}-",
+                                       suffix=".qcow2",
+                                       dir=tempfile.gettempdir())
+            with os.fdopen(fd, "wb") as f:
+                f.write(header)
         return {"vmid": vmid, "format": "qcow2", "path": out, "size_bytes": len(header)}
 
 

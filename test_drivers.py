@@ -228,6 +228,80 @@ class TestProxmoxDriverMock(unittest.TestCase):
         result = asyncio.run(d.exists_map())
         self.assertEqual(result, {"6100": "lxc", "6101": "qemu"})
 
+    def test_release_gpu_keeps_mapping_when_rewrite_fails(self):
+        """Regresión bug 2026-12-18: si reescribir hostpci al BDF crudo
+        falla (PVE 500 'only root can set hostpci0' con token no-root), el
+        mapping PCI DEBE conservarse para que la VM siga booteando con
+        'mapping=<id>' en vez de quedar irrecuperable con 'PCI device
+        mapping not found' para siempre."""
+        from drivers.proxmox import ProxmoxDriver
+        from drivers.base import DriverError
+
+        d = ProxmoxDriver({"id": "pve-1"})
+        deleted = []
+
+        async def mock_pci_mappings():
+            return {"map-test": {"addr": "0000:c1:00.0"}}
+
+        async def mock_all_qemu_configs():
+            return {"901": {"hostpci0": "mapping=map-test,pci=1"}}
+
+        async def mock_put_fail(path, data):
+            raise DriverError(
+                500, "only root can set 'hostpci0' config for non-mapped devices")
+
+        async def mock_delete(path):
+            deleted.append(path)
+            return {}
+
+        d._pci_mappings = mock_pci_mappings
+        d._all_qemu_configs = mock_all_qemu_configs
+        d._put = mock_put_fail
+        d._delete = mock_delete
+
+        asyncio.run(d.release_gpu("map-test"))
+
+        # La reescritura falló => rewrite_ok=False => el mapping NO se borra.
+        self.assertEqual(
+            deleted, [],
+            "el mapping PCI no debe borrarse si la reescritura al BDF falla")
+
+    def test_release_gpu_deletes_mapping_when_rewrite_ok(self):
+        """Camino feliz: si la reescritura al BDF crudo tiene éxito, el
+        mapping PCI SÍ se borra (ya no queda VM referenciándolo)."""
+        from drivers.proxmox import ProxmoxDriver
+
+        d = ProxmoxDriver({"id": "pve-1"})
+        deleted = []
+        put_calls = []
+
+        async def mock_pci_mappings():
+            return {"map-test": {"addr": "0000:c1:00.0"}}
+
+        async def mock_all_qemu_configs():
+            return {"901": {"hostpci0": "mapping=map-test,pci=1"}}
+
+        async def mock_put_ok(path, data):
+            put_calls.append((path, data))
+            return {}
+
+        async def mock_delete(path):
+            deleted.append(path)
+            return {}
+
+        d._pci_mappings = mock_pci_mappings
+        d._all_qemu_configs = mock_all_qemu_configs
+        d._put = mock_put_ok
+        d._delete = mock_delete
+
+        asyncio.run(d.release_gpu("map-test"))
+
+        # La config de la VM se reescribió del mapping= al BDF crudo...
+        self.assertEqual(len(put_calls), 1)
+        self.assertEqual(put_calls[0][1], {"hostpci0": "0000:c1:00.0,pci=1"})
+        # ...y recién entonces se borró el mapping.
+        self.assertEqual(deleted, ["/cluster/mapping/pci/map-test"])
+
 
 # ═══════════════════════════════════════════════════════════════════════════
 # Registry: ruteo por node_id

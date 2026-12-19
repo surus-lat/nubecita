@@ -70,5 +70,63 @@ class RecycledVmid(unittest.TestCase):
         self.assertEqual(self.rows()[:3], ["deleted", "failed", "deleted"], "reabrió filas historicas")
 
 
+class BakedTemplateNoEsHuerfana(unittest.TestCase):
+    """Regresion 19/12 (prod 20:15 UTC): el startup reconcile DESTRUYO la
+    plantilla horneada 6100 (bake done) porque el pool rotativo solo dejaba
+    filas 'deleted' viejas de ese vmid en el ledger -> deploy de AI endpoint
+    cayo a PVE 500. reconcile_deleted_vms debe excluirla."""
+
+    def setUp(self):
+        with app.db() as c:
+            c.execute("DELETE FROM resources")
+            c.execute("CREATE TABLE IF NOT EXISTS ai_baked_templates ("
+                      "image_id TEXT PRIMARY KEY, template_vmid INTEGER DEFAULT 0, "
+                      "builder_vmid INTEGER DEFAULT 0, node_id TEXT, status TEXT, "
+                      "error TEXT DEFAULT '', created_at REAL, updated_at REAL)")
+            c.execute("DELETE FROM ai_baked_templates")
+            c.execute("INSERT INTO resources (client_id,kind,ref_id,name,cpu,ram_mb,disk_gb,status,node_id,host_id) "
+                      "VALUES ('c1','vm','6100','old-pool',1,1024,8,'deleted','pve-1','h6100')")
+        self.gone = []
+        self.saved = {}
+        for n in ("_pve_existing_in_range", "_pve_ensure_gone"):
+            if hasattr(app, n):
+                self.saved[n] = getattr(app, n)
+
+        async def fake_existing(strict=False, node_id="pve-1"):
+            return {"6100": "qemu"}
+
+        async def fake_gone(kind, vmid, node_id="pve-1"):
+            self.gone.append((kind, vmid))
+
+        app._pve_existing_in_range = fake_existing
+        app._pve_ensure_gone = fake_gone
+
+    def tearDown(self):
+        for n, v in self.saved.items():
+            setattr(app, n, v)
+
+    def _bake(self, status="done", tpl=6100, builder=6100):
+        with app.db() as c:
+            c.execute("INSERT INTO ai_baked_templates "
+                      "(image_id,template_vmid,builder_vmid,node_id,status,error,created_at,updated_at) "
+                      "VALUES ('img-test',?,?,'pve-1',?,'',0,0)", (tpl, builder, status))
+
+    def test_plantilla_horneada_sobrevive(self):
+        self._bake()
+        r = asyncio.run(app.reconcile_deleted_vms())
+        self.assertEqual(self.gone, [], "destruyo la plantilla horneada: %r" % (r,))
+        self.assertEqual(r["borradas"], [])
+
+    def test_vmid_horneado_en_baking_sobrevive(self):
+        self._bake(status="baking", tpl=0, builder=6100)
+        r = asyncio.run(app.reconcile_deleted_vms())
+        self.assertEqual(self.gone, [], "destruyo el builder en bake: %r" % (r,))
+
+    def test_vmid_no_horneado_si_se_destruye(self):
+        self._bake(tpl=9999, builder=9999)  # horneado de OTRO vmid: no protege 6100
+        r = asyncio.run(app.reconcile_deleted_vms())
+        self.assertEqual(self.gone, [("qemu", 6100)], "no destruyo un huerfano real")
+
+
 if __name__ == "__main__":
     unittest.main()

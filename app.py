@@ -4673,6 +4673,23 @@ async def reconcile_deleted_vms() -> dict:
     orphans = sorted(v for v in flagged if v in existing)
     for vmid in orphans:
         kind = existing.get(vmid)
+        # FIX 19/12 (prod 20:15 UTC): plantilla horneada — el pool rotativo
+        # reutiliza vmids y el ledger no tiene fila viva para la template (la
+        # fila del builder se limpia al terminar el bake). El startup destruyó
+        # la template 6100 (bake done) y el deploy de AI endpoint cayó a PVE
+        # 500. Mismo criterio de exclusión que _reconcile_orphan_provisioning.
+        with db() as c:
+            _baked = c.execute(
+                "SELECT 1 FROM ai_baked_templates WHERE template_vmid > 0 "
+                "AND CAST(template_vmid AS TEXT) = ? "
+                "UNION ALL "
+                "SELECT 1 FROM ai_baked_templates WHERE status = 'baking' "
+                "AND builder_vmid > 0 AND CAST(builder_vmid AS TEXT) = ? LIMIT 1",
+                (vmid, vmid)).fetchone() is not None
+        if _baked:
+            log.info("reconcile: vmid %s (%s) vivo en PVE pero es plantilla "
+                     "horneada — NO destruido", vmid, kind)
+            continue
         # FIX F-044 (16/12): este sweep destruía en silencio cualquier vmid con
         # fila terminal y entidad viva en PVE. El 16/12 06:22 mató la VM 6100
         # 'ai-qwen-e2e-test' (fila 'failed', VM viva para E2E de Qwen) sin dejar

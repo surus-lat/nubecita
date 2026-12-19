@@ -765,7 +765,12 @@ async def _wait_for_ai_vm_endpoint(endpoint_id: str, node_id: str,
                     except Exception:
                         pass
                     if ready:
-                        _update_endpoint(endpoint_id, status="running", error="")
+                        # running_at: el autostop mide la ventana desde que el
+                        # endpoint quedó sirviendo, no desde created_at; el
+                        # provisioning de ~4.5min se comía la ventana y los
+                        # endpoints nuevos se apagaban a los 9-15min.
+                        _update_endpoint(endpoint_id, status="running",
+                                         error="", running_at=_now())
                         return
                     last_error = "engine sin modelo cargado"
                 else:
@@ -1581,7 +1586,8 @@ async def autostop_once() -> int:
         rows = [dict(r) for r in c.execute(
             """SELECT * FROM ai_endpoints
                WHERE status='running' AND autostop_minutes > 0
-                 AND COALESCE(last_request_at, created_at) + autostop_minutes * 60 < ?""",
+                 AND COALESCE(last_request_at, NULLIF(running_at, 0), created_at)
+                     + autostop_minutes * 60 < ?""",
             (now,),
         ).fetchall()]
     stopped = 0
@@ -1636,6 +1642,7 @@ def install(app_module) -> None:
                 error TEXT NOT NULL DEFAULT '',
                 autostop_minutes INTEGER NOT NULL DEFAULT 15,
                 last_request_at REAL,
+                running_at REAL NOT NULL DEFAULT 0,
                 created_at REAL NOT NULL,
                 updated_at REAL NOT NULL,
                 UNIQUE (client_id, name)
@@ -1663,6 +1670,8 @@ def install(app_module) -> None:
             c.execute("ALTER TABLE ai_endpoints ADD COLUMN vmid INTEGER NOT NULL DEFAULT 0")
         if "upstream_host" not in ai_cols:
             c.execute("ALTER TABLE ai_endpoints ADD COLUMN upstream_host TEXT NOT NULL DEFAULT ''")
+        if "running_at" not in ai_cols:
+            c.execute("ALTER TABLE ai_endpoints ADD COLUMN running_at REAL NOT NULL DEFAULT 0")
         c.execute("""
             CREATE INDEX IF NOT EXISTS idx_ai_endpoints_key
             ON ai_endpoints (client_id, api_key_hash, status)

@@ -385,6 +385,30 @@ class AIEndpointsBackendTest(unittest.TestCase):
         r = self.client.get(f"/ai/endpoints/{endpoint_id}")
         self.assertEqual(r.json()["status"], "stopped")
 
+    def test_autostop_cuenta_desde_running(self):
+        # La ventana de inactividad se mide desde running_at (cuando el
+        # endpoint quedó sirviendo), no desde created_at: el provisioning de
+        # minutos no debe comerse la ventana de autostop.
+        r = self.client.post(
+            "/ai/endpoints", json={"image_id": "llama-demo", "name": "auto2"},
+        )
+        self.assertEqual(r.status_code, 201, r.text)
+        endpoint_id = r.json()["id"]
+        now = ai_endpoints_backend._now()
+        with app.db() as c:
+            c.execute(
+                "UPDATE ai_endpoints SET last_request_at=NULL, running_at=?, "
+                "created_at=?, autostop_minutes=15 WHERE id=?",
+                (now - 60, now - 3600, endpoint_id),
+            )
+        stopped = asyncio.run(ai_endpoints_backend.autostop_once())
+        self.assertEqual(stopped, 0)  # corrió hace 60s, ventana 15min
+        with app.db() as c:
+            c.execute("UPDATE ai_endpoints SET running_at=? WHERE id=?",
+                      (now - 3600, endpoint_id))
+        stopped = asyncio.run(ai_endpoints_backend.autostop_once())
+        self.assertEqual(stopped, 1)  # corrió hace 1h > ventana
+
 
 if __name__ == "__main__":
     unittest.main()

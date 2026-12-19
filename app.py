@@ -50,6 +50,7 @@ import tunnel     # túnel SSH/TCP saliente sobre WebSocket para agentes (F2)
 import containers # drivers de contenedores sin dependencia obligatoria de Nomad
 import drivers.incus
 import ai_endpoints_backend  # AI endpoints (imágenes autocontenidas, OpenAI-compatible)
+import ai_warm_pool  # pool caliente de endpoints IA GPU: adopción < 60 s en vez de cold ~6 min
 import proxy      # proxy L7 dinámico con Caddy para servicios elásticos
 import federation_config  # config loader para federación por dominio
 import federation_proxy   # proxy HTTP para backends federados
@@ -4906,8 +4907,11 @@ async def _reconcile_stuck_ai_endpoints(log):
     pasan por el manejo normal: abort manual (lease_owner 'manual:*'), crash
     del proceso, o fila de recurso cerrada a failed/deleted por cirugía.
     Regla: status='provisioning' + SIN job activo para su vmid + sin fila de
-    recurso viva en provisioning => failed. Ventana de gracia 20 min (el
-    provisioning legítimo puede tardar ~15 min con GPU).
+    recurso viva en provisioning => failed. Ventana de gracia 6 min: el
+    deadline duro de provisioning es 5 min (Moni 2026-12-18) — con plantilla
+    horneada el flujo legítimo entra y si no, falla solo vía
+    NUBECITA_AI_STARTUP_TIMEOUT; 1 min extra de margen. (Antes: 20 min, que
+    dejaba zombies visibles un tercio de la jornada.)
     """
     with db() as c:
         rows = c.execute("""
@@ -4920,7 +4924,7 @@ async def _reconcile_stuck_ai_endpoints(log):
     for e in rows:
         vmid = int(e["vmid"] or 0)
         upd = float(e["updated_at"] or 0)
-        if not vmid or (now - upd) < 1200:  # gracia 20 min
+        if not vmid or (now - upd) < 360:  # gracia = deadline 5 min + margen
             continue
         with db() as c:
             has_job = c.execute("""
@@ -5011,7 +5015,10 @@ async def _reconcile_orphan_provisioning(log):
     Estas filas son huérfanas (el proceso murió antes de W3, o el job
     se perdió). Las marcamos como failed y hacemos rollback.
 
-    NO tocamos filas que tienen un job vivo asociado.
+    NO tocamos filas que tienen un job vivo asociado, ni los VMs de
+    bakes activos (builder en curso) ni las plantillas horneadas — un
+    bake frío dura ~20 min (> el umbral) y el 18/12 el sweep mató un
+    builder a mitad del docker load.
     """
     with db() as c:
         orphans = c.execute("""
@@ -5023,6 +5030,13 @@ async def _reconcile_orphan_provisioning(log):
                 SELECT 1 FROM jobs j
                 WHERE j.kind='provision_vm' AND j.resource_ref=r.ref_id
                 AND j.state NOT IN ('done', 'failed')
+            )
+            AND r.ref_id NOT IN (
+                SELECT CAST(builder_vmid AS TEXT) FROM ai_baked_templates
+                WHERE status='baking'
+                UNION ALL
+                SELECT CAST(template_vmid AS TEXT) FROM ai_baked_templates
+                WHERE status='done' AND template_vmid > 0
             )
         """).fetchall()
 
@@ -5256,9 +5270,43 @@ fi
         "  - /opt/nvidia-setup.sh\n"
     )
 
+async def _start_qemu_vm_fail_fast(drv, vmid: int) -> None:
+    """Arranca una VM QEMU con fail-fast acotado.
+
+    Un start que falla NO debe tragarse en silencio: si la VM no arranca,
+    todo el provisioning posterior (engine, health check) espera en vano.
+    Caso real 2026-12-18: `qm start` colgado por VFIO (PVE responde
+    "got timeout"), la excepción se tragaba con `except DriverError: pass`
+    y el health-wait sondeó un engine imposible durante el timeout entero
+    (3h de zombie con el lease renovándose).
+
+    Política: máximo 2 intentos (el primer fallo suele ser estado
+    transitorio del dispositivo — PVE necesita liberar el mapping entre
+    intentos); si tras el reintento la VM sigue sin correr, HTTPException
+    502 con el motivo de PVE, que el job reporta a la consola.
+    """
+    last_err = ""
+    for attempt in (1, 2):
+        try:
+            await drv.start(vmid, "qemu")
+            return
+        except drivers.DriverError as e:
+            last_err = str(e.detail)
+            log.warning(f"start vm {vmid} (intento {attempt}) falló: {e}")
+            try:
+                st = await drv.status(vmid, "qemu")
+                if st.get("status") == "running":
+                    return  # el error fue cosmético: la VM arrancó igual
+            except drivers.DriverError:
+                pass
+            if attempt == 1:
+                await asyncio.sleep(15)
+    raise HTTPException(502, f"la VM {vmid} no arrancó en PVE: {last_err[:300]}")
+
+
 async def _create_qemu_gpu_vm(vmid: int, client: dict, body: VMCreate,
                               name: str, ip: str, mapping_id: str, node_id: str = "pve-1",
-                              user_data: str = "") -> str:
+                              user_data: str = "", template_vid: int = 0) -> str:
     """Crea una QEMU de VM (con GPU passthrough si hay mapping) + cloud-init.
 
     Las VMs de AI endpoint también son QEMU aunque la imagen no pida GPU; en
@@ -5266,9 +5314,17 @@ async def _create_qemu_gpu_vm(vmid: int, client: dict, body: VMCreate,
     """
     drv = _driver_for_node(node_id)
 
-    # 1) clone linked del template QEMU base (queda detenida)
+    # 1) clone del template QEMU (queda detenida). Fast path < 5 min (18/12):
+    # si el AI bootstrap trae template_vmid (plantilla horneada con la imagen
+    # docker precargada vía POST /ai/images/{id}/bake), se clonea desde ESA y
+    # el guard condicional de cloud-init saltea descarga+sha256+load. Sin
+    # plantilla horneada, cold path = template base (comportamiento previo).
+    src_vmid = int(template_vid or 0) or GPU_TEMPLATE_VID
     try:
-        clone = await drv.clone_qemu(GPU_TEMPLATE_VID, vmid, name)
+        # Fast path: plantilla horneada => clone ENLAZADO (instantáneo/thin).
+        # Cold path (template base) sigue con full clone, byte-idéntico.
+        clone = await drv.clone_qemu(src_vmid, vmid, name,
+                                     linked=bool(int(template_vid or 0)))
         if isinstance(clone, dict) and clone.get("data"):
             await drv.wait_task(clone["data"])
     except drivers.DriverError as e:
@@ -5363,11 +5419,9 @@ async def _create_qemu_gpu_vm(vmid: int, client: dict, body: VMCreate,
         # el driver) → best-effort, no bloquear el provisioning.
         log.warning(f"user-data GPU default no aplicado en VM {vmid} (best-effort): {e}")
 
-    # 3) arrancar
-    try:
-        await drv.start(vmid, "qemu")
-    except drivers.DriverError:
-        pass
+    # 3) arrancar — fail-fast acotado (ver _start_qemu_vm_fail_fast):
+    # un start que falla no debe convertirse en un endpoint zombi.
+    await _start_qemu_vm_fail_fast(drv, vmid)
 
     # 3b) verificación defensiva: comprobar la IP via guest-agent
     try:
@@ -5749,6 +5803,7 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
             observed = await _create_qemu_gpu_vm(
                 vmid, client, body, name, ip, mapping_id,
                 node_id=node["id"],
+                template_vid=int((ai_bootstrap or {}).get("template_vmid", 0) or 0),
                 user_data=((ai_bootstrap or {}).get("user_data", "")
                            or ("" if ai_endpoint_id else _gpu_cloudinit_user_data())),
             )
@@ -5762,6 +5817,7 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
                     ai_endpoint_id, node["id"], int(ai_bootstrap["port"]),
                     upstream_host=ip.split("/")[0],
                     bootstrap=ai_bootstrap,
+                    vmid=vmid,
                 )
                 if not ready:
                     ai_stop_requested = True
@@ -9426,6 +9482,7 @@ async def _start_background_loops():
     asyncio.create_task(credit_billing_loop())
     asyncio.create_task(node_heartbeat_loop())
     asyncio.create_task(fed_usage_report_loop())
+    asyncio.create_task(ai_warm_pool.manager_loop())
 
 
 # AI endpoints: se instala después de que app, auth, scheduler, túnel y DB
@@ -9433,3 +9490,4 @@ async def _start_background_loops():
 # plataforma.  Ver ai_endpoints_backend.py y docs/ai-endpoints-backlog.md.
 import sys as _sys
 ai_endpoints_backend.install(_sys.modules[__name__])
+ai_warm_pool.install(_sys.modules[__name__])

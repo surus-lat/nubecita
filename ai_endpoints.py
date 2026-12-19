@@ -95,6 +95,7 @@ class ImageSpec:
     visibility: str = "public"
     description: str = ""
     source: str = ""
+    verify: str = ""
 
     @classmethod
     def from_dict(cls, data: dict, *, root: Path, source: str = "") -> "ImageSpec":
@@ -176,6 +177,7 @@ class ImageSpec:
                 f"{image_id}: visibility debe ser 'public' o 'private' "
                 f"(recibido: {data.get('visibility')!r})"
             )
+        verify = str(data.get("verify") or "").strip()
         return cls(
             id=image_id,
             name=name,
@@ -199,6 +201,7 @@ class ImageSpec:
             visibility=visibility,
             description=str(data.get("description") or ""),
             source=source,
+            verify=verify,
         )
 
     def artifact_path(self, root: Path) -> Optional[Path]:

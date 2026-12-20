@@ -182,6 +182,85 @@ class CloudflareRules(unittest.TestCase):
         finally:
             app.SSH_LEGACY_DOMAIN = saved
 
+    # ── orden: la regla SSH exacta debe gana a cualquier wildcard http ──
+
+    def test_reglas_ssh_delante_de_wildcards(self):
+        out = self._run([
+            {"hostname": app.CLOUD_DOMAIN, "service": "http://localhost:8088"},
+            {"hostname": "unrn.nubecita.lat", "service": "http://localhost:8088"},
+            {"hostname": "*.nubecita.lat", "service": "http://localhost:8088"},
+            {"hostname": "ssh.surus.lat", "service": "ssh://10.20.0.20:2222"},
+            {"service": "http_status:404"},
+        ])
+        first_ssh = next(i for i, r in enumerate(out)
+                         if str(r.get("service", "")).startswith("ssh://"))
+        first_wild = next(i for i, r in enumerate(out)
+                          if str(r.get("hostname", "")).startswith("*"))
+        self.assertLess(first_ssh, first_wild,
+                        "la regla SSH exacta debe ir ANTES que *.nubecita.lat")
+        self.assertEqual(out[first_ssh]["hostname"], "ssh.nubecita.lat")
+        # wildcards y apex http preservadas, catch-all única al final
+        self.assertTrue(any(r.get("hostname") == "*.nubecita.lat" for r in out))
+        self.assertTrue(any(r.get("hostname") == app.CLOUD_DOMAIN for r in out))
+        self.assertEqual(sum(1 for r in out if str(r.get("service", "")).startswith("http_status")), 1)
+        self.assertEqual(out[-1].get("service"), "http_status:404")
+
+    def test_autocorrege_ingress_buggy_previo(self):
+        # corrida previa del código defectuoso: ssh.nubecita.lat appendeada
+        # DESPUÉS de la wildcard -> queda shadoweada. Debe autocorregirse.
+        out = self._run([
+            {"hostname": app.CLOUD_DOMAIN, "service": "http://localhost:8088"},
+            {"hostname": "*.nubecita.lat", "service": "http://localhost:8088"},
+            {"hostname": "ssh.nubecita.lat", "service": "ssh://10.20.0.20:2222"},
+            {"service": "http_status:404"},
+        ])
+        idx = next(i for i, r in enumerate(out)
+                   if r.get("hostname") == "ssh.nubecita.lat")
+        wild = next(i for i, r in enumerate(out)
+                    if str(r.get("hostname", "")).startswith("*"))
+        self.assertLess(idx, wild, "regla SSH reinsertada al frente")
+        self.assertEqual(sum(1 for r in out if r.get("hostname") == "ssh.nubecita.lat"), 1)
+        self.assertEqual(out[idx]["service"], f"ssh://{app.GATEWAY_IP}:2222")
+
+    def test_http_exacta_para_ssh_domain_se_reemplaza(self):
+        # una regla http:// exacta sobre ssh.nubecita.lat shadowearía la ssh://
+        # si se dejara: debe reemplazarse explícitamente, no convivir.
+        out = self._run([
+            {"hostname": app.CLOUD_DOMAIN, "service": "http://localhost:8088"},
+            {"hostname": "ssh.nubecita.lat", "service": "http://localhost:8088"},
+            {"hostname": "*.nubecita.lat", "service": "http://localhost:8088"},
+        ])
+        exactas = [r for r in out if r.get("hostname") == "ssh.nubecita.lat"]
+        self.assertEqual(len(exactas), 1)
+        self.assertTrue(str(exactas[0].get("service", "")).startswith("ssh://"))
+
+    def test_idempotencia_con_wildcards(self):
+        base = [
+            {"hostname": app.CLOUD_DOMAIN, "service": "http://localhost:8088"},
+            {"hostname": "*.nubecita.lat", "service": "http://localhost:8088"},
+            {"hostname": "ssh.surus.lat", "service": "ssh://10.20.0.20:2222"},
+        ]
+        out1 = self._run(base)
+        out2 = self._run(out1)
+        self.assertEqual(out1, out2, "dos corridas seguidas dejan el mismo ingress")
+
+    def test_duplicados_administrados_se_colapsan(self):
+        out = self._run([
+            {"hostname": app.CLOUD_DOMAIN, "service": "http://localhost:8088"},
+            {"hostname": app.SSH_DOMAIN, "service": "ssh://10.20.0.20:2222"},
+            {"hostname": "*.nubecita.lat", "service": "http://localhost:8088"},
+            {"hostname": app.SSH_DOMAIN, "service": "ssh://127.0.0.1:9999"},
+            {"hostname": "ssh.surus.lat", "service": "ssh://10.20.0.20:2222"},
+            {"hostname": "ssh.surus.lat", "service": "ssh://10.20.0.20:2222"},
+            {"service": "http_status:404"},
+        ])
+        self.assertEqual(sum(1 for r in out if r.get("hostname") == app.SSH_DOMAIN), 1)
+        self.assertEqual(sum(1 for r in out if r.get("hostname") == "ssh.surus.lat"), 1)
+        self.assertEqual(out[0]["hostname"], app.SSH_DOMAIN)
+        self.assertEqual(out[1]["hostname"], "ssh.surus.lat")
+        self.assertEqual(out[0]["service"], f"ssh://{app.GATEWAY_IP}:2222")
+        self.assertEqual(sum(1 for r in out if str(r.get("service", "")).startswith("http_status")), 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

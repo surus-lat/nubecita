@@ -2197,38 +2197,63 @@ def _cf_tunnel_ingress() -> list:
 def cf_set_ssh_host(host_id: str, port: int = None) -> None:
     """Asegura las reglas ssh:// del tunnel (idempotente, no destructivo):
     - SSH_DOMAIN (ssh.nubecita.lat) -> ssh://GATEWAY_IP:2222 (gateway unico).
-    - SSH_LEGACY_DOMAIN (default ssh.surus.lat, solo durante migración) SE
-      CONSERVA si ya existe: el hostname viejo sigue funcionando.
-    Las reglas http:// (incluida la apex) quedan intactas; las ssh:// per-VM
-    antiguas se descartan; la catch-all http_status se rearma una sola vez.
-    La VM se alcanza con  ssh {host_id}@{SSH_DOMAIN}."""
+      SIEMPRE al principio del ingress: Cloudflare usa la primera regla que
+      matchea, así que una wildcard http (p.ej. *.nubecita.lat) mas abajo no
+      puede capturar el hostname SSH.
+    - SSH_LEGACY_DOMAIN (default ssh.surus.lat, solo durante migracion) SE
+      CONSERVA si ya existe como regla ssh:// (no se inventa si no estaba):
+      el hostname viejo sigue funcionando.
+    Las reglas ssh:// administradas se sacan de su posicion anterior y se
+    reinsertan al frente: una corrida previa que las haya appendeado despues
+    de las wildcards queda autocorregida.
+    Una regla http:// exacta para SSH_DOMAIN se REEMPLAZA explicitamente por
+    la regla ssh:// (si se dejara, la shadowearia).
+    El resto de reglas http:// (incluida la apex) quedan intactas; las ssh://
+    per-VM antiguas se descartan; la catch-all http_status se rearma una sola
+    vez al final. La VM se alcanza con  ssh {host_id}@{SSH_DOMAIN}."""
     ingress = _cf_tunnel_ingress()
-    keep: list = []
+    keep: list = []          # reglas http:// no administradas (orden original)
+    managed: list = []       # reglas ssh:// de SSH_DOMAIN / SSH_LEGACY_DOMAIN
     legacy_present = False
-    new_present = False
     for r in ingress:
         svc = str(r.get("service", ""))
         hostname = r.get("hostname")
         if svc.startswith("http_status"):
-            continue  # catch-all: se rearma al final
+            continue  # catch-all: se rearma una sola vez al final
         if svc.startswith("ssh://"):
             if SSH_LEGACY_DOMAIN and hostname == SSH_LEGACY_DOMAIN and SSH_LEGACY_DOMAIN != SSH_DOMAIN:
                 legacy_present = True
-                keep.append(r)
+                managed.append(r)
             elif hostname == SSH_DOMAIN:
-                new_present = True
-                keep.append(r)
+                managed.append(r)
             # cualquier otra regla ssh:// (per-VM antigua): fuera
             continue
-        keep.append(r)  # reglas http:// intactas
+        if hostname == SSH_DOMAIN:
+            continue  # http exacta sobre el dominio SSH: se reemplaza por ssh://
+        keep.append(r)  # resto de reglas http:// intactas
     # la regla web del apex debe permanecer
     if not any(r.get("hostname") == CLOUD_DOMAIN and str(r.get("service", "")).startswith("http://") for r in keep):
         keep.insert(0, {"hostname": CLOUD_DOMAIN, "service": "http://localhost:8088"})
-    if not new_present:
-        keep.append({"hostname": SSH_DOMAIN, "service": f"ssh://{GATEWAY_IP}:2222"})
-    keep.append({"service": "http_status:404"})
+    # dedup: una sola regla administrada por hostname, normalizada al gateway
+    seen = set()
+    deduped = []
+    for r in managed:
+        hn = r.get("hostname")
+        if hn in seen:
+            continue
+        seen.add(hn)
+        r = dict(r)
+        r["service"] = f"ssh://{GATEWAY_IP}:2222"
+        deduped.append(r)
+    managed = deduped
+    # SSH_DOMAIN siempre presente: si no existía, se crea (no se toca legacy)
+    if not any(r.get("hostname") == SSH_DOMAIN for r in managed):
+        managed.insert(0, {"hostname": SSH_DOMAIN, "service": f"ssh://{GATEWAY_IP}:2222"})
+    # las administradas van SIEMPRE primero: SSH_DOMAIN, luego legacy (si existe)
+    front = sorted(managed, key=lambda r: 0 if r.get("hostname") == SSH_DOMAIN else 1)
+    ingress_out = front + keep + [{"service": "http_status:404"}]
     res = _cf_request("PUT", f"accounts/{CF_ACCOUNT_ID}/cfd_tunnel/{CF_TUNNEL_ID}/configurations",
-                      {"config": {"ingress": keep}})
+                      {"config": {"ingress": ingress_out}})
     if not res.get("success"):
         raise HTTPException(502, f"CF configurations: {res.get('errors')}")
 

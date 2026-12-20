@@ -232,14 +232,33 @@ class AIEndpointUXTest(unittest.TestCase):
             };
             const html = aiImageCard(im);
             const before = html.replace(/<details\b[\s\S]*?<\/details>/g, '');
+            assert.match(before, /<h1 class="ai-card-model">Qwen 7B<\/h1>/);
+            assert.match(before, /<h2 class="ai-card-engine">vLLM<\/h2>/);
             assert.match(before, /Responde preguntas y genera texto/);
             assert.match(before, /Desplegar/);
-            assert.doesNotMatch(before, /Qwen\/Qwen2\.5|vLLM|RTX A5000|vCPU|RAM|Chat Completions/);
+            assert.doesNotMatch(before, /Qwen\/Qwen2\.5|RTX A5000|vCPU|RAM|Chat Completions/);
             const details = html.match(/<details class="ai-disclosure ai-tech ai-catalog-tech">[\s\S]*?<\/details>/)[0];
-            assert.match(details, /Especificaciones técnicas/);
+            assert.match(details, /Detalles del modelo y engine/);
             assert.match(details, /Qwen\/Qwen2\.5-7B-Instruct/);
             assert.match(details, /vLLM/);
             assert.match(details, /RTX A5000/);
+        """)
+
+    def test_image_card_shows_model_h1_and_engine_h2_with_version(self):
+        run_js(r"""
+            const im = {id: 'basalt-qwen4-35b', name: 'Qwen4-35B-A3B', model: 'Qwen3.8-Flash-Next',
+                        engine: 'basalt', image: 'nubecita/basalt-qwen4-35b:0.2',
+                        available: true, api: 'openai',
+                        resources: {gpu: 1, gpu_model: 'RTX A5000', cpu: 8, ram_mb: 32768, disk_gb: 100}};
+            const html = aiImageCard(im);
+            const before = html.replace(/<details\b[\s\S]*?<\/details>/g, '');
+            assert.match(before, /<h1 class="ai-card-model">Qwen4-35B-A3B<\/h1>/);
+            assert.match(before, /<h2 class="ai-card-engine">basalt <span class="ai-card-ver">v0\.2<\/span><\/h2>/);
+            assert.doesNotMatch(before, /Qwen3\.8-Flash-Next|RTX A5000|Chat Completions/);
+            const details = html.match(/<details class="ai-disclosure ai-tech ai-catalog-tech">[\s\S]*?<\/details>/)[0];
+            assert.match(details, /Detalles del modelo y engine/);
+            assert.match(details, /Qwen3\.8-Flash-Next/);
+            assert.match(details, /Engine: basalt v0\.2/);
         """)
 
     def test_deploy_flow_discloses_specs_only_after_request(self):
@@ -307,7 +326,7 @@ class AIEndpointUXTest(unittest.TestCase):
             const endpoint = aiEndpointCard({id: 'ep1', name: 'qwen-prod', image_id: 'qwen', model: 'qwen', status: 'running', url: 'https://api.test/v1', resources: {}, created_at: 1});
             assert.match(endpoint, /<summary aria-label="Detalles técnicos de qwen-prod">/);
             const image = aiImageCard({id: 'qwen', name: 'Qwen 7B en vLLM', engine: 'vLLM', available: true, resources: {}, api: 'openai'});
-            assert.match(image, /<summary aria-label="Especificaciones técnicas de Qwen 7B">/);
+            assert.match(image, /<summary aria-label="Detalles del modelo y engine de Qwen 7B">Detalles del modelo y engine<\/summary>/);
         """)
 
     def test_unavailable_reason_is_plain_until_details_requested(self):

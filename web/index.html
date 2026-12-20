@@ -472,6 +472,9 @@ body.has-nav #contentWrap{margin-left:var(--nav-w);transition:margin-left .18s e
 .ai-card-top{display:flex;align-items:flex-start;gap:10px}
 .ai-card-title{min-width:0;flex:1}
 .ai-card h3{font:650 16px var(--disp);margin:0 0 3px;overflow-wrap:anywhere}
+.ai-card h1.ai-card-model{font:650 17px var(--disp);margin:0;overflow-wrap:anywhere}
+.ai-card h2.ai-card-engine{font:650 13px var(--disp);margin:3px 0 0;color:var(--mut);overflow-wrap:anywhere}
+.ai-card-engine .ai-card-ver{color:var(--acc)}
 .ai-model{font-size:12px;color:var(--mut);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ai-status{display:inline-flex;align-items:center;gap:6px;border-radius:999px;padding:4px 9px;
   font-size:12px;font-weight:650;white-space:nowrap;background:var(--panel3);color:var(--mut)}
@@ -2245,7 +2248,7 @@ function aiEndpointCard(e){
 }
 function aiCard(e){return aiEndpointCard(e);}
 function aiIsTechnicalText(text){
-  return /\b(?:gpus?|vram|cpus?|cuda|docker|drivers?|nodos?|nodes?|engines?|motores|artifacts?|registry|registro|rag|multimodales?|embeddings?)\b/i.test(String(text||""));
+  return /\b(?:gpus?|vram|cpus?|cuda|docker|drivers?|nodos?|nodes?|engines?|motores|artifacts?|registry|registro|rag|multimodales?|embeddings?|servers?)\b/i.test(String(text||""));
 }
 function aiVisibleDescription(im){
   const desc=String(im.description||"").trim();
@@ -2265,6 +2268,10 @@ function aiUnavailableMessage(im){
   if(reason&&!aiIsTechnicalText(reason))return reason;
   return "No disponible para desplegar ahora. Volvé a intentarlo más tarde.";
 }
+function aiImageVersion(im){
+  const tag=String(im.image||"").split(":")[1]||"";
+  return tag.replace(/^v/i,"");
+}
 function aiImageCard(im){
   const r=im.resources||{};
   const chips=aiResourceChips(r);
@@ -2272,22 +2279,25 @@ function aiImageCard(im){
   const visibleDesc=aiVisibleDescription(im);
   const fullDesc=String(im.description||"").trim();
   const hiddenDesc=fullDesc&&fullDesc!==visibleDesc?fullDesc:"";
+  const ver=aiImageVersion(im);
+  const engine=String(im.engine||"").trim();
   const actions=im.available
     ?`<button class="ai-primary" onclick="aiOpenDeploy(${jsq(im.id)})">Desplegar</button>`
     :`<span class="hint">${esc(aiUnavailableMessage(im))}</span>`;
   return `<article class="ai-card" aria-label="Modelo ${esc(aiDisplayName(im))}">
     <div class="ai-card-top">
       <div class="ai-card-title">
-        <h3>${esc(aiDisplayName(im))}</h3>
+        <h1 class="ai-card-model">${esc(aiDisplayName(im))}</h1>
+        ${engine||ver?`<h2 class="ai-card-engine">${esc(engine||"engine")}${ver?` <span class="ai-card-ver">v${esc(ver)}</span>`:""}</h2>`:""}
       </div>
       ${badge?`<span class="ai-status stopped">${badge}</span>`:""}
     </div>
     ${visibleDesc?`<p class="ai-image-desc">${esc(visibleDesc)}</p>`:""}
     <div class="ai-actions">${actions}</div>
     <details class="ai-disclosure ai-tech ai-catalog-tech">
-      <summary aria-label="Especificaciones técnicas de ${esc(aiDisplayName(im))}">Especificaciones técnicas</summary>
+      <summary aria-label="Detalles del modelo y engine de ${esc(aiDisplayName(im))}">Detalles del modelo y engine</summary>
       <div>
-        <div class="ai-model" title="${esc(im.model||"")}">${esc(im.model||"Modelo incluido")}${im.engine?` · ${esc(im.engine)}`:""}</div>
+        <div class="ai-model" title="${esc(im.model||"")}">Modelo: ${esc(im.model||"Modelo incluido")}${engine?` · Engine: ${esc(engine)}${ver?` v${esc(ver)}`:""}`:""}</div>
         <div class="ai-chips" aria-label="Requerimientos">
           ${chips.map(c=>`<span class="ai-chip">${c}</span>`).join("")}
           <span class="ai-chip">${esc(aiApiLabel(im.api))}</span>

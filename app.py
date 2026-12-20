@@ -6213,6 +6213,39 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
     asyncio.create_task(_resource_event_broadcast("vm", str(vmid), final_status, client_id))
     return {"vmid": vmid, "status": final_status, "ssh_url": ssh_url if ok else None}
 
+def _ai_managed_vm_row(vmid: int, client_id):
+    """Fila VM que soporta un AI endpoint (managed_by='ai:…'), o None."""
+    with db() as c:
+        r = c.execute(
+            "SELECT managed_by FROM resources "
+            "WHERE client_id=? AND kind='vm' AND ref_id=? "
+            "AND status NOT IN ('deleted','failed') LIMIT 1",
+            (client_id, str(vmid))).fetchone()
+    if r and str(r["managed_by"] or "").startswith("ai:"):
+        return r
+    return None
+
+
+def _guard_ai_managed_vm(vmid: int, client: dict, *, not_found: bool = False):
+    """Aislamiento AI (20/12): la VM que soporta un AI endpoint no es una VM
+    de cliente. La API generica /vm no la arranca/para/borra por detras del
+    endpoint (el estado divergia: solo el backend AI sabe mantener ambas
+    filas consistentes). 422 con puntero a la API correcta; las llamadas
+    internas del backend AI la saltan con el marcador '_ai_internal'.
+    not_found=True la convierte en 404 (GET /vm/{id}: anti-enumeracion,
+    igual que una VM inexistente)."""
+    if client.get("_ai_internal"):
+        return
+    r = _ai_managed_vm_row(vmid, client["id"])
+    if not r:
+        return
+    ep = str(r["managed_by"] or "").split(":", 1)[1]
+    if not_found:
+        raise HTTPException(404, "VM no encontrada")
+    raise HTTPException(422, f"la VM {vmid} soporta un AI endpoint ({ep}): "
+                             f"usá /ai/endpoints/{ep} (start · stop · DELETE)")
+
+
 @app.get("/vm")
 def list_vms(client: dict = Depends(current_client)):
     _check_token_scope(client, "read")  # Allow read scope
@@ -6223,7 +6256,8 @@ def list_vms(client: dict = Depends(current_client)):
             f"""SELECT r.*, n.kind AS node_kind, n.labels_json AS node_labels_json
                 FROM resources r
                 LEFT JOIN nodes n ON n.id = r.node_id
-                WHERE r.client_id=? AND r.kind='vm' AND r.status NOT IN ({hidden})""",
+                WHERE r.client_id=? AND r.kind='vm' AND r.status NOT IN ({hidden})
+                AND COALESCE(r.managed_by,'') NOT LIKE 'ai:%'""",
             (client["id"],)
         ).fetchall()
     out = []
@@ -6250,11 +6284,13 @@ def list_vms(client: dict = Depends(current_client)):
 @app.post("/vm/{vmid}/start")
 async def client_vm_start(vmid: int, client: dict = Depends(current_client)):
     """Arranca una VM del cliente (mismo flujo que el admin: PVE + polling + ledger)."""
+    _guard_ai_managed_vm(vmid, client)
     return await _admin_vm_action(vmid, "start", client_id=client["id"])
 
 @app.post("/vm/{vmid}/stop")
 async def client_vm_stop(vmid: int, client: dict = Depends(current_client)):
     """Detiene una VM del cliente (idempotente: ya parada → devuelve el estado)."""
+    _guard_ai_managed_vm(vmid, client)
     return await _admin_vm_action(vmid, "stop", client_id=client["id"])
 
 @app.get("/vm/{vmid}")
@@ -6264,6 +6300,7 @@ def get_vm(vmid: int, client: dict = Depends(current_client)):
     Sin filtro de status en el SQL (invariante w27: ningún lector con
     status!='deleted' trata 'failed' como vivo); deleted se rechaza en
     código y una fila 'failed' se devuelve con su status real."""
+    _guard_ai_managed_vm(vmid, client, not_found=True)
     with db() as c:
         r = c.execute("SELECT rowid AS rid, * FROM resources WHERE client_id=? AND kind='vm' AND ref_id=? ORDER BY (status='deleted') ASC, (status='failed') ASC, rowid DESC LIMIT 1",
                       (client["id"], str(vmid))).fetchone()
@@ -6275,6 +6312,7 @@ def get_vm(vmid: int, client: dict = Depends(current_client)):
 
 @app.delete("/vm/{vmid}")
 async def delete_vm(vmid: int, client: dict = Depends(current_client)):
+    _guard_ai_managed_vm(vmid, client)
     with db() as c:
         # FIX red team 04/12: aceptar filas 'failed' (la entidad ya fue destruida
         # por el rollback; ensure_gone es idempotente con ausencia). Orden: la fila

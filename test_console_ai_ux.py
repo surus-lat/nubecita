@@ -427,5 +427,36 @@ class AIEndpointUXTest(unittest.TestCase):
             r'<button class="x" type="button" onclick="aiCloseDeploy\(\)"', re.S))
 
 
+    def test_stopped_endpoint_offers_restart(self):
+        run_js(r"""
+            const ep = {id: 'ep1', name: 'qwen-prod', image_id: 'qwen', model: 'Qwen', status: 'stopped', resources: {gpu: 1, cpu: 8, ram_mb: 16384, disk_gb: 30}, autostop_minutes: 15, created_at: 1, api: 'openai'};
+            const html = aiEndpointCard(ep);
+            assert.match(html, /Detenido/);
+            assert.match(html, /onclick="aiStart\('ep1','qwen-prod',this\)"/);
+            assert.match(html, /Podés arrancarlo cuando quieras/);
+            assert.doesNotMatch(html, /Desplegar de nuevo|Reintentar|no se puede reanudar/);
+        """)
+
+    def test_starting_endpoint_shows_booting_and_allows_stop(self):
+        run_js(r"""
+            const ep = {id: 'ep1', name: 'qwen-prod', image_id: 'qwen', model: 'Qwen', status: 'starting', resources: {gpu: 1, cpu: 8, ram_mb: 16384, disk_gb: 30}, autostop_minutes: 15, created_at: 1, api: 'openai'};
+            const html = aiEndpointCard(ep);
+            assert.match(html, /Arrancando…/);
+            assert.match(html, /onclick="aiStop\('ep1','qwen-prod',this\)"/);
+            assert.doesNotMatch(html, /aiStart\(|Cancelar despliegue/);
+        """)
+
+    def test_ai_start_fn_and_start_route_wired(self):
+        block = ai_block()
+        self.assertIn("async function aiStart(", block)
+        self.assertIn("/ai/endpoints/${encodeURIComponent(id)}/start", block)
+        self.assertIn('starting:["Arrancando…","provisioning"]', HTML)
+
+    def test_docs_separate_ai_service_from_vms(self):
+        self.assertIn("No incluye las VMs de soporte de AI endpoints", HTML)
+        self.assertIn("AI endpoints (servicio independiente)", HTML)
+        self.assertIn("/ai/endpoints/{id}/start", HTML)
+
+
 if __name__ == "__main__":
     unittest.main()

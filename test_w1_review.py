@@ -1,4 +1,6 @@
 """Tests de regresion de la cold review W1 (F-1, F-2, F-3, F-4, F-6, F-7). Uso: python test_w1_review.py"""
+import os
+os.environ["CLOUD_DOMAIN"] = "cloud.test.invalid"
 import asyncio, importlib, os, sqlite3, sys, tempfile, textwrap
 
 os.environ["CLOUDAPI_DB"] = tempfile.mktemp(suffix=".db")

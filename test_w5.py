@@ -8,6 +8,8 @@ Tests:
 - Heartbeat con vmid ajeno se ignora
 - Fencing de ack tardío
 """
+import os
+os.environ["CLOUD_DOMAIN"] = "cloud.test.invalid"
 import asyncio
 import hashlib
 import json

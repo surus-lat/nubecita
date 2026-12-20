@@ -14,6 +14,8 @@ al motor, reutilizando el mecanismo de provisioning (estado transitorio
 
 Harness clonado de test_ai_endpoints_backend.py (mismas env vars).
 """
+import os
+os.environ["CLOUD_DOMAIN"] = "cloud.test.invalid"
 import asyncio
 import json
 import os

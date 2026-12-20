@@ -110,7 +110,7 @@ salvo los tokens):
 | `ADMIN_TOKEN` | token del panel de administración |
 | `INJECT_HOST`, `INJECT_TOKEN` | worker del host (inyección SSH / tmpfs) |
 | `NOMAD_HOST`, `NOMAD_TOKEN` | cluster Nomad (opcional) |
-| `CLOUD_DOMAIN` / `SSH_DOMAIN` | dominios públicos de la app y del gateway SSH |
+| `CLOUD_DOMAIN` / `SSH_DOMAIN` | dominios públicos de la app y del gateway SSH — **`CLOUD_DOMAIN` es obligatoria** (sin default: el server falla al arrancar si falta; docker-compose.yml y los instaladores ya la setean) |
 | `GPU_TEMPLATE_VID`, `GPU_DISK_STORAGE` | template QEMU con driver NVIDIA y storage de discos GPU |
 | `CREDIT_BILL_INTERVAL` | cada cuántos segundos se factura (default 60) |
 | `SERVICE_KEY_PUB_FILE` | clave pública del servicio para la inyección SSH |

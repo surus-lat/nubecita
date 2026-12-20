@@ -1,4 +1,6 @@
 """Pruebas del backend de AI endpoints (sin Docker ni nodos reales)."""
+import os
+os.environ["CLOUD_DOMAIN"] = "cloud.test.invalid"
 import asyncio
 import json
 import os
@@ -221,7 +223,7 @@ class AIEndpointsBackendTest(unittest.TestCase):
         r = self.client.post("/ai/endpoints", json={"image_id": "llama-demo", "name": "demo"})
         self.assertEqual(r.status_code, 201, r.text)
         body = r.json()
-        self.assertEqual(body["url"], "https://nubecita.surus.lat/ai/v1")
+        self.assertEqual(body["url"], "https://cloud.test.invalid/ai/v1")
         self.assertTrue(body["api_key"].startswith("nbai_"))
         self.assertEqual(body["status"], "running")
         endpoint_id = body["id"]
@@ -232,7 +234,7 @@ class AIEndpointsBackendTest(unittest.TestCase):
 
         r = self.client.get(f"/ai/endpoints/{endpoint_id}")
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(r.json()["url"], "https://nubecita.surus.lat/ai/v1")
+        self.assertEqual(r.json()["url"], "https://cloud.test.invalid/ai/v1")
 
         r = self.client.post(f"/ai/endpoints/{endpoint_id}/stop")
         self.assertEqual(r.status_code, 200, r.text)
@@ -260,7 +262,7 @@ class AIEndpointsBackendTest(unittest.TestCase):
     def test_proxy_falla_sin_tunel(self):
         r = self.client.post("/ai/endpoints", json={"image_id": "llama-demo", "name": "proxy"})
         self.assertEqual(r.status_code, 201, r.text)
-        host = "acme.nubecita.surus.lat"
+        host = "acme.cloud.test.invalid"
         r = self.client.post(
             "/ai/proxy/v1/responses",
             headers={"host": host, "authorization": "Bearer " + r.json()["api_key"]},
@@ -320,7 +322,7 @@ class AIEndpointsBackendTest(unittest.TestCase):
             # Otros paths OpenAI se proxyean transparentemente.
             r = self.client.get(
                 "/ai/proxy/v1/models",
-                headers={"host": "acme.nubecita.surus.lat", "authorization": "Bearer " + key},
+                headers={"host": "acme.cloud.test.invalid", "authorization": "Bearer " + key},
             )
             self.assertEqual(r.status_code, 200, r.text)
             self.assertEqual(r.json()["data"][0]["id"], "demo")
@@ -350,7 +352,7 @@ class AIEndpointsBackendTest(unittest.TestCase):
             key = r.json()["api_key"]
             with self.client.stream(
                 "POST", "/ai/stream/v1/responses",
-                headers={"host": "acme.nubecita.surus.lat",
+                headers={"host": "acme.cloud.test.invalid",
                          "authorization": "Bearer " + key},
                 json={"input": "hola", "stream": True},
             ) as r:

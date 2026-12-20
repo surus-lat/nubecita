@@ -11,6 +11,7 @@ import json, os, signal, socket, subprocess, sys, tempfile, time, urllib.error, 
 
 APP = os.environ.get("TEST_APP_DIR") or os.path.dirname(os.path.abspath(__file__))
 VENV_PYTHON = "/tmp/nubevenv/bin/python"
+os.environ.setdefault("CLOUD_DOMAIN", "cloud.test.invalid")
 
 
 def find_free_port():

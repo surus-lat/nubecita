@@ -8,6 +8,8 @@ Cubre:
 - Errores de driver traducidos al mismo HTTP status que antes
 - Caracterización: rutas PVE que usa cada operación
 """
+import os
+os.environ["CLOUD_DOMAIN"] = "cloud.test.invalid"
 import asyncio
 import os
 import sqlite3

@@ -3,6 +3,8 @@
 
 E2E REAL con DOS instancias en procesos separados.
 """
+import os
+os.environ["CLOUD_DOMAIN"] = "cloud.test.invalid"
 import asyncio
 import json
 import multiprocessing

@@ -1,5 +1,7 @@
 """W5.2: el gateway SSH (gw_user, que consume gateway/gwssh) resuelve el destino real de una VM en
 un nodo agent, y la VM recibe la clave del cliente (y la de salto) via el spec al agente."""
+import os
+os.environ["CLOUD_DOMAIN"] = "cloud.test.invalid"
 import json, os, sys, tempfile, unittest
 
 os.environ["CLOUDAPI_DB"] = tempfile.mktemp(suffix=".db")

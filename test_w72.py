@@ -33,6 +33,7 @@ sys.path.insert(0, ROOT)
 os.environ.setdefault("NUBECITA_HEARTBEAT_INTERVAL", "1")
 os.environ.setdefault("NUBECITA_POLL_TIMEOUT", "1")
 from test_w71 import Inst as Inst71, signed_call, free_port, wait, Owner
+os.environ.setdefault("CLOUD_DOMAIN", "cloud.test.invalid")
 
 PY = sys.executable
 import agent.nubecita_agent as na

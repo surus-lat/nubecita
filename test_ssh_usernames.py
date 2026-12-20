@@ -1,6 +1,8 @@
 """Tests del formato SSH {org}-{6}: composición, unicidad atómica, gateway,
 respuestas de API y conservación de reglas Cloudflare. Uso: python test_ssh_usernames.py"""
 import os
+os.environ["CLOUD_DOMAIN"] = "cloud.test.invalid"
+import os
 import re
 import sqlite3
 import sys
@@ -148,7 +150,7 @@ class CloudflareRules(unittest.TestCase):
         out = self._run([
             {"hostname": app.CLOUD_DOMAIN, "service": "http://localhost:8088"},
             {"hostname": "ssh.surus.lat", "service": "ssh://10.20.0.20:2222"},
-            {"hostname": "old.nubecita.surus.lat", "service": "ssh://10.20.0.21:22"},
+            {"hostname": "old.cloud.test.invalid", "service": "ssh://10.20.0.21:22"},
             {"service": "http_status:404"},
         ])
         ssh_rules = sorted(r["hostname"] for r in out if str(r.get("service", "")).startswith("ssh://"))
@@ -187,7 +189,7 @@ class CloudflareRules(unittest.TestCase):
     def test_reglas_ssh_delante_de_wildcards(self):
         out = self._run([
             {"hostname": app.CLOUD_DOMAIN, "service": "http://localhost:8088"},
-            {"hostname": "unrn.nubecita.lat", "service": "http://localhost:8088"},
+            {"hostname": "example.nubecita.lat", "service": "http://localhost:8088"},
             {"hostname": "*.nubecita.lat", "service": "http://localhost:8088"},
             {"hostname": "ssh.surus.lat", "service": "ssh://10.20.0.20:2222"},
             {"service": "http_status:404"},

@@ -1,5 +1,7 @@
 """W4.2: e2e REAL de multinodo contra create_vm/_pick_node/heartbeat (no tests de patron).
 2 nodos fake en la tabla nodes, drivers fake reales por nodo, POST /vm via TestClient con token de cliente."""
+import os
+os.environ["CLOUD_DOMAIN"] = "cloud.test.invalid"
 import asyncio, hashlib, json, os, sys, tempfile, threading, unittest
 
 os.environ["CLOUDAPI_DB"] = tempfile.mktemp(suffix=".db")

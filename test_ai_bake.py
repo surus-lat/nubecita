@@ -17,6 +17,8 @@ Estas pruebas fijan (a) el guard, (b) el modo bake, (c) el lookup de
 plantilla horneada y (d) la URL interna del artefacto.
 """
 import os
+os.environ["CLOUD_DOMAIN"] = "cloud.test.invalid"
+import os
 import sys
 import tempfile
 import unittest

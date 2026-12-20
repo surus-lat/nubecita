@@ -2,6 +2,8 @@
 """Suite de tests para Issue #15 (IncusDriver, export VM, reservas Blazar,
 OIDC device flow, telemetría GPU/Prometheus, plantillas, burn-in y SBOM/LBoM).
 """
+import os
+os.environ["CLOUD_DOMAIN"] = "cloud.test.invalid"
 import asyncio
 import json
 import os

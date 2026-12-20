@@ -1,5 +1,7 @@
 """Regresion caos 02/12: vmid reciclado (filas 'deleted'/'failed' viejas del mismo ref_id).
 El provisioning nuevo NO debe destruir la VM recien creada ni tocar filas historicas."""
+import os
+os.environ["CLOUD_DOMAIN"] = "cloud.test.invalid"
 import asyncio, os, sys, tempfile, unittest
 
 os.environ["CLOUDAPI_DB"] = tempfile.mktemp(suffix=".db")

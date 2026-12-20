@@ -1551,7 +1551,7 @@ async def _stop_impl(endpoint_id: str, client: dict):
     row = _row_for_user(endpoint_id, client)
     if row["status"] == "stopped":
         return _serialize(row)
-    if row["status"] not in ("running", "provisioning"):
+    if row["status"] not in ("running", "provisioning", "starting"):
         raise HTTPException(409, f"no se puede detener un endpoint en estado {row['status']}")
 
     if row["status"] == "provisioning":
@@ -1563,7 +1563,9 @@ async def _stop_impl(endpoint_id: str, client: dict):
         vmid = int(row["vmid"] or 0)
         if vmid:
             try:
-                await _app().client_vm_stop(vmid, {"id": row["client_id"]})
+                # Marcador '_ai_internal': el guard de /vm no aplica a las
+                # llamadas internas del backend AI (aislamiento 20/12).
+                await _app().client_vm_stop(vmid, {"id": row["client_id"], "_ai_internal": True})
             except Exception as e:
                 detail = getattr(e, "detail", None) or str(e)
                 status_code = getattr(e, "status_code", 502)
@@ -1583,6 +1585,57 @@ async def _stop_impl(endpoint_id: str, client: dict):
     return _serialize(dict(fresh))
 
 
+async def _start_impl(endpoint_id: str, client: dict):
+    """Reanuda un endpoint detenido: arranca su VM y espera al motor.
+
+    Aislamiento AI (20/12): arrancar un endpoint AI es responsabilidad del
+    endpoint, no de la API generica /vm. El estado transitorio 'starting'
+    permite Detener a mitad de arranque (_wait_for_ai_vm_endpoint ve
+    'stopped' y aborta) y last_request_at se resetea al entrar en 'starting'
+    para que el autostop cuente desde running_at (ventana completa sin
+    requests nuevas).
+    """
+    row = _row_for_user(endpoint_id, client)
+    if row["status"] == "running":
+        return _serialize(row)
+    if row["status"] != "stopped":
+        raise HTTPException(409, f"no se puede arrancar un endpoint en estado {row['status']}")
+    vmid = int(row["vmid"] or 0)
+    node_id = str(row["node_id"] or "")
+    host_port = int(row["host_port"] or 0)
+    if not vmid or not host_port:
+        raise HTTPException(409, "el endpoint no tiene VM asignada — desplegá uno nuevo")
+    _update_endpoint(endpoint_id, status="starting", error="", last_request_at=None)
+    _set_resource_state(endpoint_id, "starting")
+    try:
+        await _app().client_vm_start(vmid, {"id": row["client_id"], "_ai_internal": True})
+    except Exception as e:
+        _update_endpoint(endpoint_id, status="stopped", error=str(e)[:300])
+        raise HTTPException(502, f"no se pudo arrancar la VM del AI endpoint: {e}")
+    try:
+        bootstrap = _prepare_vm_bootstrap(endpoint_id) or {}
+        await _wait_for_ai_vm_endpoint(endpoint_id, node_id, host_port, "",
+                                       bootstrap.get("health_path") or "/health",
+                                       vmid=vmid)
+    except _AIEndpointStopped:
+        # Lo detuvieron durante el arranque: el estado ya es 'stopped'.
+        pass
+    except Exception as e:
+        # Revierte a 'stopped' (reanudable) en vez de 'failed': una falla
+        # transitoria (tunel/motor) no debe obligar a redeploy completo.
+        _update_endpoint(endpoint_id, status="stopped", error=str(e)[:300])
+        raise HTTPException(502, f"el motor no quedó healthy: {e}")
+    if _endpoint_status(endpoint_id) == "stopped":
+        # Detenido durante el arranque: no resucitar; devolver el estado real.
+        with _app().db() as c:
+            fresh = c.execute("SELECT * FROM ai_endpoints WHERE id=?", (endpoint_id,)).fetchone()
+        return _serialize(dict(fresh))
+    _set_resource_state(endpoint_id, "running")
+    with _app().db() as c:
+        fresh = c.execute("SELECT * FROM ai_endpoints WHERE id=?", (endpoint_id,)).fetchone()
+    return _serialize(dict(fresh))
+
+
 async def _delete_impl(endpoint_id: str, client: dict):
     row = _row_for_user(endpoint_id, client)
     if row["status"] == "deleted":
@@ -1592,7 +1645,7 @@ async def _delete_impl(endpoint_id: str, client: dict):
         try:
             # delete_vm destruye la VM, libera GPU y borra facturación.  Para
             # provisioning usa el camino CAS 'deleting' del worker.
-            await _app().delete_vm(vmid, {"id": row["client_id"]})
+            await _app().delete_vm(vmid, {"id": row["client_id"], "_ai_internal": True})
         except Exception as e:
             detail = getattr(e, "detail", None) or str(e)
             status_code = getattr(e, "status_code", 502)
@@ -1783,6 +1836,9 @@ def install(app_module) -> None:
     async def stop_route(endpoint_id: str, client=auth_dep):
         return await _stop_impl(endpoint_id, client)
 
+    async def start_route(endpoint_id: str, client=auth_dep):
+        return await _start_impl(endpoint_id, client)
+
     async def delete_route(endpoint_id: str, client=auth_dep):
         return await _delete_impl(endpoint_id, client)
 
@@ -1802,6 +1858,7 @@ def install(app_module) -> None:
     router.add_api_route("/ai/endpoints", list_route, methods=["GET"])
     router.add_api_route("/ai/endpoints/{endpoint_id}", get_route, methods=["GET"])
     router.add_api_route("/ai/endpoints/{endpoint_id}/stop", stop_route, methods=["POST"])
+    router.add_api_route("/ai/endpoints/{endpoint_id}/start", start_route, methods=["POST"])
     router.add_api_route("/ai/endpoints/{endpoint_id}", delete_route, methods=["DELETE"])
     router.add_api_route("/ai/endpoints/{endpoint_id}/chat", chat_route, methods=["POST"])
 

@@ -2096,6 +2096,7 @@ document.addEventListener("keydown",e=>{
 const aiState={images:[],endpoints:[],loaded:false,loading:false,deploying:false,lastFocus:null,createdId:null};
 const AI_STATUS={
   running:["Activo","running"],
+  starting:["Arrancando…","provisioning"],
   provisioning:["Desplegando","provisioning"],
   stopped:["Detenido","stopped"],
   failed:["Error","failed"]
@@ -2197,9 +2198,10 @@ function aiEndpointCard(e){
   const running=e.status==="running";
   const provisioning=e.status==="provisioning";
   const failed=e.status==="failed";
+  const starting=e.status==="starting";
   const usage=e.usage_credits??e.credits_used;
   const chips=aiResourceChips(r);
-  const summary=running?"Listo para conectar tu aplicación.":provisioning?"Estamos preparando el modelo. Cuando termine, vas a poder usarlo.":failed?"No pudimos dejarlo listo. Podés reintentar o revisar el detalle.":"Está detenido y no consume cómputo.";
+  const summary=running?"Listo para conectar tu aplicación.":(provisioning||starting)?"Estamos preparando el modelo. Cuando termine, vas a poder usarlo.":failed?"No pudimos dejarlo listo. Podés reintentar o revisar el detalle.":"Está detenido y no consume cómputo. Podés arrancarlo cuando quieras.";
   let actions="";
   if(running){
     actions=`<button class="ghost sm" onclick="aiOpenConnect(${jsq(e.id)})">Cómo usarlo</button>
@@ -2210,8 +2212,14 @@ function aiEndpointCard(e){
     actions=`<span class="hint">Buscando capacidad y levantando el modelo…</span>
       <span class="spacer"></span>
       <button class="danger sm" onclick="aiCancelDeploy(${jsq(e.id)},${jsq(e.name)},this)">Cancelar despliegue</button>`;
+  }else if(starting){
+    actions=`<span class="hint">Arrancando el modelo…</span>
+      <span class="spacer"></span>
+      <button class="ghost sm" onclick="aiStop(${jsq(e.id)},${jsq(e.name)},this)">Detener</button>
+      <button class="danger sm" onclick="aiDelete(${jsq(e.id)},${jsq(e.name)},this)" aria-label="Eliminar ${esc(e.name)}">Eliminar</button>`;
   }else{
-    actions=`${failed?`<button class="ai-primary" onclick="aiOpenDeploy(${jsq(e.image_id)})">Reintentar</button>`:`<button class="ai-primary" onclick="aiOpenDeploy(${jsq(e.image_id)})">Desplegar de nuevo</button>`}
+    const stopped=e.status==="stopped";
+    actions=`${failed?`<button class="ai-primary" onclick="aiOpenDeploy(${jsq(e.image_id)})">Reintentar</button>`:stopped?`<button class="ai-primary" onclick="aiStart(${jsq(e.id)},${jsq(e.name)},this)">Arrancar</button>`:`<button class="ai-primary" onclick="aiOpenDeploy(${jsq(e.image_id)})">Desplegar de nuevo</button>`}
       <span class="spacer"></span>
       <button class="danger sm" onclick="aiDelete(${jsq(e.id)},${jsq(e.name)},this)" aria-label="Eliminar ${esc(e.name)}">Eliminar</button>`;
   }
@@ -2651,7 +2659,7 @@ async function aiChatSend(ev,id){
   return false;
 }
 async function aiStop(id,name,btn){
-  if(!confirm(`¿Detener “${name}”?\n\nDeja de consumir cómputo y de facturarse. En esta versión no se puede reanudar: para volver a usarlo, desplegá un endpoint nuevo.`))return;
+  if(!confirm(`¿Detener “${name}”?\n\nDeja de consumir cómputo y de facturarse. Podés arrancarlo de nuevo cuando quieras.`))return;
   busy(btn,"Deteniendo…");
   try{
     await api(`/ai/endpoints/${encodeURIComponent(id)}/stop`,"POST");
@@ -2674,6 +2682,14 @@ async function aiCancelDeploy(id,name,btn){
   try{
     await api(`/ai/endpoints/${encodeURIComponent(id)}`,"DELETE");
     okT(`${name}: despliegue cancelado`);
+    await aiRender({silent:true});
+  }catch(e){errT(e.message);unbusy(btn);}
+}
+async function aiStart(id,name,btn){
+  busy(btn,"Arrancando…");
+  try{
+    await api(`/ai/endpoints/${encodeURIComponent(id)}/start`,"POST");
+    okT(`${name}: en marcha`);
     await aiRender({silent:true});
   }catch(e){errT(e.message);unbusy(btn);}
 }
@@ -2727,6 +2743,21 @@ function renderApi(){
     </table></div>
     <p class="muted" style="margin:8px 0 0;font-size:12px">Los errores 4xx incluyen <code>{"code", "detail", "next"}</code> con acción sugerida para que el agente se desbloquee solo.</p>
   </div>
+  <div class="card mt"><h2>AI endpoints (servicio independiente)</h2>
+    <p class="muted" style="margin:0 0 6px">Los modelos IA se despliegan y manejan por su propia API, separada de la de VMs. Cada endpoint corre en una VM de soporte que no aparece en <code>/vm</code>.</p>
+    <div class="tblwrap"><table>
+      <tr><th>Método</th><th>Ruta</th><th>Qué hace</th></tr>
+      ${apiRow("GET","/ai/images","Catálogo de imágenes IA (modelo, engine, recursos)")}
+      ${apiRow("POST","/ai/endpoints","Desplegar un endpoint. Body: image_id, name, autostop_minutes (opcional)")}
+      ${apiRow("GET","/ai/endpoints","Listar tus endpoints AI")}
+      ${apiRow("GET","/ai/endpoints/{id}","Detalle de un endpoint AI")}
+      ${apiRow("POST","/ai/endpoints/{id}/start","Arrancar un endpoint detenido: levanta su VM de soporte y espera a que el motor responda")}
+      ${apiRow("POST","/ai/endpoints/{id}/stop","Detener el endpoint (deja de facturar; la VM queda parada)")}
+      ${apiRow("DELETE","/ai/endpoints/{id}","Eliminar el endpoint (destruye la VM de soporte y libera recursos)")}
+      ${apiRow("POST","/ai/endpoints/{id}/chat","Chat de prueba contra el endpoint")}
+      ${apiRow("GET · POST","/ai/v1/{path}","Proxy compatible con OpenAI para llamar al modelo")}
+    </table></div>
+  </div>
   <div class="card mt"><h2>Endpoints de cliente</h2>
     <div class="tblwrap"><table>
       <tr><th>Método</th><th>Ruta</th><th>Qué hace</th></tr>
@@ -2736,7 +2767,7 @@ function renderApi(){
       ${apiRow("GET","/me/rates","Tasas de crédito por recurso (vCPU, RAM, disco, GPU)")}
       ${apiRow("GET","/me/usage?days=30","Consumo diario de créditos y desglose por recurso")}
       ${apiRow("POST","/vm","Crear VM. Body: name, cpu, ram_gb, disk_gb, gpu, gpu_model, ssh_keys (opcional: string o array de pubkeys)")}
-      ${apiRow("GET","/vm","Listar tus VMs (vmid, host_id, ip, estado, GPU)")}
+      ${apiRow("GET","/vm","Listar tus VMs (vmid, host_id, ip, estado, GPU). No incluye las VMs de soporte de AI endpoints")}
       ${apiRow("POST","/vm/{id}/start","Encender VM")}
       ${apiRow("POST","/vm/{id}/stop","Apagar VM (deja de facturar)")}
       ${apiRow("DELETE","/vm/{id}","Destruir VM en el cluster y liberar recursos/créditos")}

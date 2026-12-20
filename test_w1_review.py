@@ -132,6 +132,9 @@ class FakeDriverF3:
     async def destroy(self, vmid, kind=""):
         calls.append(("destroy", vmid, kind))
 
+    async def ensure_gone(self, vmid, kind=""):
+        calls.append(("ensure_gone", vmid, kind))
+
 
 async def fake_create(vmid, client, body, name, ip, mapping_id, node_id="pve-1"):
     return "stopped"
@@ -175,12 +178,10 @@ finally:
         setattr(app, n, f)
 # W4.2: _release_gpu ahora recibe node_id
 check("F-3 GPU liberada al no llegar a running", any(c[:2] == ("release", "gpu-a") for c in calls))
-# W2.5/W2.6: el rollback llama stop Y destroy (ambos obligatorios, no solo uno u otro)
-# F2-3: separar aserciones para stop (opcional, puede fallar) y destroy (obligatorio)
-has_stop = any(c[0] == "stop" and c[1] == 777 for c in calls)
-has_destroy = any(c[0] == "destroy" and c[1] == 777 for c in calls)
-check("F-3 VM detenida via driver (stop)", has_stop)
-check("F-3 VM destruida via driver (destroy)", has_destroy)
+# F-052 (20/12): el rollback usa ensure_gone (stop+espera+destroy encapsulados)
+# en vez de stop→destroy pegados, que tenía race con PVE ('container is running').
+has_gone = any(c[0] == "ensure_gone" and c[1] == 777 for c in calls)
+check("F-3 VM limpiada via driver (ensure_gone)", has_gone)
 check("F-3 sshgw revertido", ("sshgw_down",) in calls)
 check("F-3 ledger failed", status("777") == "failed")
 

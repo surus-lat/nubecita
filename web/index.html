@@ -744,7 +744,7 @@ const jsq=s=>esc(JSON.stringify(String(s??"")));
 const fdate=s=>s?String(s).slice(0,10):"—";
 const fmtCr=x=>(Math.round((+x||0)*100)/100).toLocaleString("es-AR",{maximumFractionDigits:2});
 function vmIp(ref,subnet){const v=parseInt(ref);return isNaN(v)||!subnet?"—":`10.20.${subnet}.${v-6100+2}`;}
-const sshDom=()=>brand.ssh_domain||"ssh.surus.lat";
+const sshDom=()=>brand.ssh_domain||"ssh.nubecita.lat";
 
 async function api(path,method="GET",body,role){
   const r=await fetch(path,{method,headers:{

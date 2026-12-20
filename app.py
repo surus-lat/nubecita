@@ -47,6 +47,7 @@ import drivers    # abstracción de backends (W2)
 import jobqueue   # cola durable de provisioning (W3)
 import federation # federación P2P entre nubecitas (W7)
 import tunnel     # túnel SSH/TCP saliente sobre WebSocket para agentes (F2)
+import ai_endpoints  # slug de org (endpoint_org_slug) para host_id SSH
 import containers # drivers de contenedores sin dependencia obligatoria de Nomad
 import drivers.incus
 import ai_endpoints_backend  # AI endpoints (imágenes autocontenidas, OpenAI-compatible)
@@ -196,7 +197,9 @@ def service_key_pub() -> str:
 TEMPLATE = "local:vztmpl/ubuntu-24.04-standard_24.04-2_amd64.tar.zst"
 BRIDGE = "vmbr-cloud"
 CLOUD_DOMAIN = os.environ.get("CLOUD_DOMAIN", "nubecita.surus.lat")
-SSH_DOMAIN = os.environ.get("SSH_DOMAIN", "ssh.surus.lat")
+SSH_DOMAIN = os.environ.get("SSH_DOMAIN", "ssh.nubecita.lat")
+# Migración: el ingress legacy ssh.surus.lat se conserva en cf_set_ssh_host.
+SSH_LEGACY_DOMAIN = os.environ.get("SSH_LEGACY_DOMAIN", "ssh.surus.lat")
 GATEWAY_IP = os.environ.get("GATEWAY_IP", "10.20.0.20")  # IP del CT cloudapi (gateway SSH)
 VM_NET_PREFIX = os.environ.get("VM_NET_PREFIX", "10.20.1")
 CLOUD_NET = os.environ.get("CLOUD_NET", f"{VM_NET_PREFIX}.0/24")  # subred para VMs (cliente N → 10.20.1.N)
@@ -957,6 +960,12 @@ def _init_db():
         conn.execute("ALTER TABLE resources ADD COLUMN scale_cpu_threshold INTEGER DEFAULT 70")
     if "scale_cooldown_seconds" not in cols:
         conn.execute("ALTER TABLE resources ADD COLUMN scale_cooldown_seconds INTEGER DEFAULT 60")
+    # Unicidad del host_id nuevo formato ({org}-{6}): índice UNIQUE parcial.
+    # Los IDs legacy son 6 chars sin guion -> quedan fuera del índice, así
+    # que eventuales duplicados legacy no rompen el startup. La garantía
+    # atómica la da el índice + reintento en IntegrityError en el INSERT.
+    conn.execute("""CREATE UNIQUE INDEX IF NOT EXISTS idx_resources_host_id_new
+        ON resources(host_id) WHERE host_id IS NOT NULL AND host_id LIKE '%-%'""")
     conn.commit()
     conn.close()
 
@@ -2186,21 +2195,37 @@ def _cf_tunnel_ingress() -> list:
     return res["result"]["config"]["ingress"]
 
 def cf_set_ssh_host(host_id: str, port: int = None) -> None:
-    """Asegura la regla UNIQUE gateway SSH en el tunnel:
-    ssh.surus.lat (default :443) -> ssh://10.20.0.20:2222 (gateway unico, dispatch por usuario).
-    La VM se alcanza con  ssh {host_id}@ssh.surus.lat
-    (ProxyCommand: cloudflared access ssh --hostname ssh.surus.lat).
-    Idempotente: una sola regla compartida para todas las VMs (NO regla por-VM)."""
+    """Asegura las reglas ssh:// del tunnel (idempotente, no destructivo):
+    - SSH_DOMAIN (ssh.nubecita.lat) -> ssh://GATEWAY_IP:2222 (gateway unico).
+    - SSH_LEGACY_DOMAIN (default ssh.surus.lat, solo durante migración) SE
+      CONSERVA si ya existe: el hostname viejo sigue funcionando.
+    Las reglas http:// (incluida la apex) quedan intactas; las ssh:// per-VM
+    antiguas se descartan; la catch-all http_status se rearma una sola vez.
+    La VM se alcanza con  ssh {host_id}@{SSH_DOMAIN}."""
     ingress = _cf_tunnel_ingress()
-    # quitar reglas ssh:// por-VM antiguas y la catch-all (se rearmarán)
-    keep = [r for r in ingress
-            if "service" in r
-            and not str(r.get("service", "")).startswith("http_status")
-            and not str(r.get("service", "")).startswith("ssh://")]
+    keep: list = []
+    legacy_present = False
+    new_present = False
+    for r in ingress:
+        svc = str(r.get("service", ""))
+        hostname = r.get("hostname")
+        if svc.startswith("http_status"):
+            continue  # catch-all: se rearma al final
+        if svc.startswith("ssh://"):
+            if SSH_LEGACY_DOMAIN and hostname == SSH_LEGACY_DOMAIN and SSH_LEGACY_DOMAIN != SSH_DOMAIN:
+                legacy_present = True
+                keep.append(r)
+            elif hostname == SSH_DOMAIN:
+                new_present = True
+                keep.append(r)
+            # cualquier otra regla ssh:// (per-VM antigua): fuera
+            continue
+        keep.append(r)  # reglas http:// intactas
     # la regla web del apex debe permanecer
     if not any(r.get("hostname") == CLOUD_DOMAIN and str(r.get("service", "")).startswith("http://") for r in keep):
         keep.insert(0, {"hostname": CLOUD_DOMAIN, "service": "http://localhost:8088"})
-    keep.append({"hostname": SSH_DOMAIN, "service": f"ssh://{GATEWAY_IP}:2222"})
+    if not new_present:
+        keep.append({"hostname": SSH_DOMAIN, "service": f"ssh://{GATEWAY_IP}:2222"})
     keep.append({"service": "http_status:404"})
     res = _cf_request("PUT", f"accounts/{CF_ACCOUNT_ID}/cfd_tunnel/{CF_TUNNEL_ID}/configurations",
                       {"config": {"ingress": keep}})
@@ -2250,10 +2275,12 @@ def sshgw_port(vmid: int) -> int:
     return 2200 + (vmid - VM_ID_BASE)
 
 async def sshgw_up(vmid: int, host_id: str, extra_keys: str = "", extra_ssh: str = "") -> None:
-    """Gateway SSH UNICO (nubecita.surus.lat -> 10.20.0.20:2222).
+    """Gateway SSH UNICO (ssh.nubecita.lat -> 10.20.0.20:2222).
     Por VM: crea el usuario local <host_id>, genera la clave de salto y la inyecta.
     El sshd del gateway ya corre (servicio fijo); el dispatch por usuario vive en
     /opt/sshgw/sshgw-dispatch y /opt/sshgw/sshkeycmd."""
+    if not _ssh_user_safe(host_id):
+        raise ValueError(f"host_id inseguro para el gateway: {host_id!r}")
     key_path = f"/opt/sshgw/vm{vmid}.key"
     pub_path = f"/opt/sshgw/vm{vmid}.key.pub"
     if not os.path.exists(key_path):
@@ -2299,14 +2326,51 @@ def sshgw_down(vmid: int, host_id: str = None) -> None:
     if host_id:
         subprocess.run(["userdel", host_id], capture_output=True, timeout=30)
 
-def _gen_host_id() -> str:
-    alphabet = string.ascii_lowercase + string.digits
-    while True:
-        h = "".join(secrets.choice(alphabet) for _ in range(6))
+SSH_ORG_MAX_LEN = 25      # org truncado: 25 + "-" + 6 = 32 total
+SSH_SUFFIX_LEN = 6        # sufijo aleatorio EXACTO
+SSH_HOST_ID_MAX_LEN = 32  # límite total (useradd/path safe)
+
+
+def _ssh_user_safe(host_id: str) -> bool:
+    """host_id usable como usuario Linux y dentro de paths: charset [a-z0-9-], <=32."""
+    return bool(re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", host_id or ""))
+
+
+def _ssh_org_prefix(username: str) -> str:
+    """Prefijo org del host_id: slug de la AI-org (endpoint_org_slug), saneado y
+    truncado a 25 chars. Fallback determinista 'vm' si el slug sale vacío."""
+    try:
+        slug = ai_endpoints.endpoint_org_slug(username or "")
+    except ValueError:
+        slug = ""
+    slug = re.sub(r"[^a-z0-9-]+", "", str(slug)).strip("-")[:SSH_ORG_MAX_LEN].strip("-")
+    return slug or "vm"
+
+
+def _ssh_host_id(username: str) -> str:
+    """host_id nuevo formato {org}-{6}: sufijo aleatorio criptográfico de 6
+    chars, charset seguro para useradd/rutas, total <= 32. El gateway resuelve
+    por el host_id COMPLETO (no se re-parsea el org: slugs con guion son válidos)."""
+    org = _ssh_org_prefix(username)
+    suffix = "".join(secrets.choice(string.ascii_lowercase + string.digits)
+                     for _ in range(SSH_SUFFIX_LEN))
+    hid = f"{org}-{suffix}"
+    if len(hid) > SSH_HOST_ID_MAX_LEN:  # defensivo; el org ya viene truncado
+        hid = hid[:SSH_HOST_ID_MAX_LEN]
+    return hid
+
+
+def _gen_host_id(username: str = "") -> str:
+    """host_id para una VM nueva: precheck de colisión (rápido) + índice UNIQUE
+    parcial como garantía atómica; el INSERT reintenta en IntegrityError.
+    Los host_id legacy (6 chars, sin guion) no se tocan ni se migran."""
+    for _ in range(20):
+        h = _ssh_host_id(username)
         with db() as c:
             r = c.execute("SELECT 1 FROM resources WHERE host_id=?", (h,)).fetchone()
         if not r:
             return h
+    return _ssh_host_id(username)
 
 def ensure_ssh_user(vmid: int) -> None:
     """Crea el usuario de login vm<id> local para el gateway SSH (idempotente)."""
@@ -5513,6 +5577,8 @@ async def _sshgw_local_setup(vmid: int, host_id: str) -> None:
     host_id no-lockeado, grupo vmssh, copia a /var/sshgw y reinicia
     el gateway. El INYECTE de la clave pública en la VM lo hace el
     llamador (inject_ssh para LXC, cloud-init sshkeys para QEMU)."""
+    if not _ssh_user_safe(host_id):
+        raise ValueError(f"host_id inseguro para el gateway: {host_id!r}")
     key_path = f"/opt/sshgw/vm{vmid}.key"
     pub_path = f"/opt/sshgw/vm{vmid}.key.pub"
     if not os.path.exists(key_path):
@@ -5651,7 +5717,7 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
         vmid = await _next_vmid(kind="qemu" if is_qemu_vm else "lxc", node_id=node["id"])
         name = _sanitename(body.name, f"vm-{client['id']}-{vmid}")
         ip = f"{VM_NET_PREFIX}.{vmid - VM_ID_BASE + 2}/24"
-        host_id = _gen_host_id()
+        host_id = _gen_host_id(client["id"])
         inserted = False
         quota_error = None
         with db() as c:
@@ -5720,13 +5786,20 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
                         break
                     # A-4: INSERT atómico (también verifica vmid único)
                     # W6: incluye columna interruptible
-                    cur = c.execute(
-                        "INSERT INTO resources (client_id, kind, ref_id, name, cpu, ram_mb, disk_gb, status, host_id, gpu_mapping, gpu_model, node_id, interruptible, managed_by) "
-                        "SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS ("
-                        "  SELECT 1 FROM resources WHERE kind='vm' AND ref_id=? AND status NOT IN ('deleted','failed'))",
-                        (client["id"], "vm", str(vmid), name, body.cpu, body.ram_gb*1024, body.disk_gb,
-                         "provisioning", host_id, mapping_id, gpu_model, node["id"],
-                         1 if body.interruptible else 0, _managed_by_from_context(), str(vmid)))
+                    # host_id {org}-{6}: índice UNIQUE parcial + retry en
+                    # IntegrityError (atomicidad sin check-then-insert racey)
+                    try:
+                        cur = c.execute(
+                            "INSERT INTO resources (client_id, kind, ref_id, name, cpu, ram_mb, disk_gb, status, host_id, gpu_mapping, gpu_model, node_id, interruptible, managed_by) "
+                            "SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS ("
+                            "  SELECT 1 FROM resources WHERE kind='vm' AND ref_id=? AND status NOT IN ('deleted','failed'))",
+                            (client["id"], "vm", str(vmid), name, body.cpu, body.ram_gb*1024, body.disk_gb,
+                             "provisioning", host_id, mapping_id, gpu_model, node["id"],
+                             1 if body.interruptible else 0, _managed_by_from_context(), str(vmid)))
+                    except sqlite3.IntegrityError:
+                        c.execute("ROLLBACK")
+                        host_id = _gen_host_id(client["id"])
+                        continue
                     if cur.rowcount:
                         # FIX red team 30/11: al reciclar un vmid quedaba la fila vieja de
                         # credit_billing (last_billed_at atrasado) y la primera factura del
@@ -8637,83 +8710,92 @@ async def fed_create_delegation(request: Request, body: DelegationCreate):
 
     # W7.1: usar la misma lógica que POST /vm (transacción atómica con job queue)
     name = f"fed-{body.delegation_id[:8]}"
-    host_id = _gen_host_id()
-    vmid = await _next_vmid(kind="lxc", node_id=node["id"])
-    ip = f"{VM_NET_PREFIX}.{vmid - VM_ID_BASE + 2}/24"
+    ip = None
 
-    with db() as c:
-        c.execute("BEGIN IMMEDIATE")
+    # host_id {org}-{6}: índice UNIQUE parcial + retry atómico en IntegrityError
+    for _attempt in range(6):
+        host_id = _gen_host_id(tech_user)
+        vmid = await _next_vmid(kind="lxc", node_id=node["id"])
+        ip = f"{VM_NET_PREFIX}.{vmid - VM_ID_BASE + 2}/24"
+        try:
+            with db() as c:
+                c.execute("BEGIN IMMEDIATE")
 
-        # W7.2: Verificar max_debt_credits DENTRO de la transacción
-        # Incluye: ledger (confirmed+pending) + estimación de delegaciones vivas (1 hora cada una)
-        balance = federation.get_peer_balance(c, peer_id)
-        ledger_debt = balance["total_credits"]
+                # W7.2: Verificar max_debt_credits DENTRO de la transacción
+                # Incluye: ledger (confirmed+pending) + estimación de delegaciones vivas (1 hora cada una)
+                balance = federation.get_peer_balance(c, peer_id)
+                ledger_debt = balance["total_credits"]
 
-        # Estimar costo de delegaciones vivas (running/provisioning/paused) = 1 hora cada una
-        live_delegs = c.execute(
-            """SELECT SUM(
-                 (d.cpu * 0.1 + d.ram_mb / 1024.0 * 0.01 + d.disk_gb * 0.001) * 0.5
-               ) as live_cost
-               FROM fed_delegations d
-               WHERE d.peer_id=? AND d.status IN ('running', 'provisioning', 'paused')""",
-            (peer_id,)
-        ).fetchone()
-        live_cost = live_delegs["live_cost"] or 0.0
+                # Estimar costo de delegaciones vivas (running/provisioning/paused) = 1 hora cada una
+                live_delegs = c.execute(
+                    """SELECT SUM(
+                         (d.cpu * 0.1 + d.ram_mb / 1024.0 * 0.01 + d.disk_gb * 0.001) * 0.5
+                       ) as live_cost
+                       FROM fed_delegations d
+                       WHERE d.peer_id=? AND d.status IN ('running', 'provisioning', 'paused')""",
+                    (peer_id,)
+                ).fetchone()
+                live_cost = live_delegs["live_cost"] or 0.0
 
-        # Costo estimado de la nueva delegación (1 hora)
-        estimated_cost = vm_hourly_cost(body.cpu, body.ram_mb, body.disk_gb, interruptible=True)
-        total_debt = ledger_debt + live_cost + estimated_cost
+                # Costo estimado de la nueva delegación (1 hora)
+                estimated_cost = vm_hourly_cost(body.cpu, body.ram_mb, body.disk_gb, interruptible=True)
+                total_debt = ledger_debt + live_cost + estimated_cost
 
-        if total_debt > peer_row["max_debt_credits"]:
-            c.execute("ROLLBACK")
-            raise HTTPException(402, f"deuda total excede límite ({ledger_debt:.2f} + {live_cost:.2f} + {estimated_cost:.2f} > {peer_row['max_debt_credits']:.2f})")
-        # Insert recurso
-        cur = c.execute(
-            """INSERT INTO resources
-               (client_id, kind, ref_id, name, cpu, ram_mb, disk_gb,
-                status, host_id, node_id, interruptible)
-               SELECT ?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS (
-                 SELECT 1 FROM resources WHERE kind='vm' AND ref_id=? AND status NOT IN ('deleted','failed'))""",
-            (tech_user, "vm", str(vmid), name, body.cpu, body.ram_mb, body.disk_gb,
-             "provisioning", host_id, node["id"], 1, str(vmid))
-        )
-        if not cur.rowcount:
-            c.execute("ROLLBACK")
-            raise HTTPException(409, "vmid ya ocupado")
+                if total_debt > peer_row["max_debt_credits"]:
+                    c.execute("ROLLBACK")
+                    raise HTTPException(402, f"deuda total excede límite ({ledger_debt:.2f} + {live_cost:.2f} + {estimated_cost:.2f} > {peer_row['max_debt_credits']:.2f})")
+                # Insert recurso
+                cur = c.execute(
+                    """INSERT INTO resources
+                       (client_id, kind, ref_id, name, cpu, ram_mb, disk_gb,
+                        status, host_id, node_id, interruptible)
+                       SELECT ?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS (
+                         SELECT 1 FROM resources WHERE kind='vm' AND ref_id=? AND status NOT IN ('deleted','failed'))""",
+                    (tech_user, "vm", str(vmid), name, body.cpu, body.ram_mb, body.disk_gb,
+                     "provisioning", host_id, node["id"], 1, str(vmid))
+                )
+                if not cur.rowcount:
+                    c.execute("ROLLBACK")
+                    raise HTTPException(409, "vmid ya ocupado")
 
-        # Insert delegación
-        c.execute(
-            """INSERT INTO fed_delegations
-               (delegation_id, peer_id, user_ref, cpu, ram_mb, disk_gb,
-                status, local_vmid)
-               VALUES (?, ?, ?, ?, ?, ?, 'provisioning', ?)""",
-            (body.delegation_id, peer_id, body.user_ref,
-             body.cpu, body.ram_mb, body.disk_gb, str(vmid))
-        )
+                # Insert delegación
+                c.execute(
+                    """INSERT INTO fed_delegations
+                       (delegation_id, peer_id, user_ref, cpu, ram_mb, disk_gb,
+                        status, local_vmid)
+                       VALUES (?, ?, ?, ?, ?, ?, 'provisioning', ?)""",
+                    (body.delegation_id, peer_id, body.user_ref,
+                     body.cpu, body.ram_mb, body.disk_gb, str(vmid))
+                )
 
-        # W7.1: enqueue job igual que POST /vm
-        jobqueue.enqueue(
-            c,
-            kind="provision_vm",
-            resource_ref=str(vmid),
-            client_id=tech_user,
-            node_id=node["id"],
-            payload={
-                "vmid": vmid,
-                "name": name,
-                "ip": ip,
-                "host_id": host_id,
-                "is_gpu": False,
-                "mapping_id": None,
-                "cpu": body.cpu,
-                "ram_gb": body.ram_mb // 1024 or 1,
-                "disk_gb": body.disk_gb,
-                "image": TEMPLATE,
-                "gpu_model": "",
-                "ssh_keys": _sanitize_ssh_keys(body.ssh_keys),
-                "delegation_id": body.delegation_id,  # para actualizar fed_delegations
-            }
-        )
+                # W7.1: enqueue job igual que POST /vm
+                jobqueue.enqueue(
+                    c,
+                    kind="provision_vm",
+                    resource_ref=str(vmid),
+                    client_id=tech_user,
+                    node_id=node["id"],
+                    payload={
+                        "vmid": vmid,
+                        "name": name,
+                        "ip": ip,
+                        "host_id": host_id,
+                        "is_gpu": False,
+                        "mapping_id": None,
+                        "cpu": body.cpu,
+                        "ram_gb": body.ram_mb // 1024 or 1,
+                        "disk_gb": body.disk_gb,
+                        "image": TEMPLATE,
+                        "gpu_model": "",
+                        "ssh_keys": _sanitize_ssh_keys(body.ssh_keys),
+                        "delegation_id": body.delegation_id,  # para actualizar fed_delegations
+                    }
+                )
+            break
+        except sqlite3.IntegrityError:
+            continue
+    else:
+        raise HTTPException(409, "host_id en colisión (concurrencia alta)")
 
     # Despertar al worker
     _wake_provision_worker()

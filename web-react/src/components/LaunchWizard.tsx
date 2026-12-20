@@ -232,7 +232,7 @@ export function LaunchWizard({ onCreated }: {
           onChange={(e) => setName(e.target.value)} autoFocus />
         {name && (
           <p className="hint">
-            hostname SSH: <code>ssh {hostId}@ssh.surus.lat</code>
+            hostname SSH: <code>ssh {hostId}@ssh.nubecita.lat</code>
             {safeName !== name.trim() && <> · se normaliza a <code>{safeName}</code></>}
           </p>
         )}

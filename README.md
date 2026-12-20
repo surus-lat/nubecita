@@ -140,14 +140,14 @@ SSH hacia tu VM (requiere [cloudflared](https://developers.cloudflare.com/cloudf
 
 ```sshconfig
 # ~/.ssh/config
-Host ssh.surus.lat
-    HostName ssh.surus.lat
+Host ssh.nubecita.lat
+    HostName ssh.nubecita.lat
     User <host_id que muestra la UI>
     IdentityFile ~/.ssh/id_ed25519
     ProxyCommand cloudflared access ssh --hostname %h
 ```
 
-Después: `ssh <host_id>@ssh.surus.lat` (también funciona `rsync -e ssh` y `git clone`).
+Después: `ssh <host_id>@ssh.nubecita.lat` (también funciona `rsync -e ssh` y `git clone`). El `host_id` nuevo formato es `{org}-{6}` (ej. `acme-x7k2m9`); los host_id legacy de 6 chars siguen funcionando sin cambios. Durante la migración, `ssh.surus.lat` también resuelve (regla legacy conservada en el tunnel).
 
 ## Contribuir
 

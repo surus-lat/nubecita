@@ -34,6 +34,7 @@ const assert = require('node:assert/strict');
 function esc(s){return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 function jsq(s){return "'" + String(s ?? '').replace(/\\/g, '\\\\').replace(/'/g, "\\'") + "'";}
 const ICO = {ai: 'AI'};
+function fmtCr(v){return String(v);}
 let __root = {innerHTML: ''};
 function $(sel){return sel === '#aiRoot' ? __root : null;}
 """
@@ -46,7 +47,7 @@ function $(sel){return sel === '#aiRoot' ? __root : null;}
 
 class AIEndpointUXTest(unittest.TestCase):
     def test_created_modal_distinguishes_created_from_ready(self):
-        run_js("""
+        run_js(r"""
             const provisioning = aiCreatedTitle({name: 'qwen-prod', status: 'provisioning'});
             const running = aiCreatedTitle({name: 'qwen-prod', status: 'running'});
             assert.match(provisioning, /creado/i);
@@ -63,6 +64,12 @@ class AIEndpointUXTest(unittest.TestCase):
             assert.equal(aiApiLabel('openai'), 'OpenAI · Chat Completions');
             assert.equal(aiApiLabel('chat_completions'), 'OpenAI · Chat Completions');
             assert.equal(aiApiLabel('responses'), 'OpenAI · Responses');
+        """)
+
+    def test_model_names_leave_engine_and_technical_suffixes_to_details(self):
+        run_js(r"""
+            assert.equal(aiDisplayName({name: 'Qwen 32B en vLLM', engine: 'vLLM'}), 'Qwen 32B');
+            assert.equal(aiDisplayName({name: 'BGE M3 Embeddings', engine: 'vLLM'}), 'BGE M3');
         """)
 
     def test_created_connection_updates_when_endpoint_becomes_ready(self):
@@ -109,7 +116,7 @@ class AIEndpointUXTest(unittest.TestCase):
         """)
 
     def test_endpoint_card_exposes_provisioning_cancellation(self):
-        run_js("""
+        run_js(r"""
             const ep = {id: 'ep1', name: 'qwen-prod', image_id: 'qwen', model: 'Qwen', status: 'provisioning', resources: {gpu: 1, cpu: 8, ram_mb: 16384, disk_gb: 30}, autostop_minutes: 15, created_at: 1};
             const html = aiEndpointCard(ep);
             assert.match(html, /qwen-prod/);
@@ -119,18 +126,18 @@ class AIEndpointUXTest(unittest.TestCase):
         """)
 
     def test_endpoint_card_has_operational_facts_and_actions(self):
-        run_js("""
+        run_js(r"""
             const ep = {id: 'ep1', name: 'qwen-prod', image_id: 'qwen', model: 'Qwen', status: 'running', url: 'https://api.test/v1', resources: {gpu: 1, gpu_model: 'RTX A5000', cpu: 8, ram_mb: 16384, disk_gb: 30}, autostop_minutes: 15, last_request_at: 0, created_at: 1, api: 'openai'};
             const html = aiEndpointCard(ep);
             assert.match(html, /qwen-prod/);
             assert.match(html, /Activo/);
-            assert.match(html, /Autostop/);
+            assert.match(html, /Apagado automático/);
             assert.match(html, /Cómo usarlo/);
             assert.match(html, /Detener/);
         """)
 
     def test_failed_endpoint_surfaces_error_detail(self):
-        run_js("""
+        run_js(r"""
             const ep = {id: 'ep1', name: 'qwen-prod', image_id: 'qwen', status: 'failed', error: 'health check timeout', resources: {}, created_at: 1};
             const html = aiEndpointCard(ep);
             assert.match(html, /Ver detalle del error/);
@@ -138,7 +145,7 @@ class AIEndpointUXTest(unittest.TestCase):
         """)
 
     def test_catalog_card_has_no_endpoint_operations(self):
-        run_js("""
+        run_js(r"""
             aiState.endpoints = [];
             const html = aiImageCard({id: 'qwen', name: 'Qwen 7B', model: 'qwen', available: true, engine: 'vLLM', resources: {gpu: 1, cpu: 8, ram_mb: 16384, disk_gb: 30}, api: 'openai'});
             assert.match(html, /Qwen 7B/);
@@ -147,7 +154,7 @@ class AIEndpointUXTest(unittest.TestCase):
         """)
 
     def test_overview_separates_endpoints_from_catalog(self):
-        run_js("""
+        run_js(r"""
             aiState.images = [{id: 'qwen', name: 'Qwen 7B', model: 'qwen', available: true, resources: {}, api: 'openai'}];
             aiState.endpoints = [{id: 'ep1', name: 'qwen-prod', image_id: 'qwen', model: 'qwen', status: 'running', resources: {}, created_at: 2, api: 'openai'}];
             aiDraw();
@@ -159,7 +166,7 @@ class AIEndpointUXTest(unittest.TestCase):
         """)
 
     def test_empty_endpoints_leads_with_catalog(self):
-        run_js("""
+        run_js(r"""
             aiState.images = [{id: 'qwen', name: 'Qwen 7B', model: 'qwen', available: true, resources: {}, api: 'openai'}];
             aiState.endpoints = [];
             aiDraw();
@@ -168,7 +175,7 @@ class AIEndpointUXTest(unittest.TestCase):
         """)
 
     def test_deploy_review_does_not_reopen_full_catalog(self):
-        run_js("""
+        run_js(r"""
             const images = [
                 {id: 'qwen', name: 'Qwen 7B', model: 'qwen', available: true, engine: 'vLLM', resources: {}, autostop_minutes: 15},
                 {id: 'whisper', name: 'Whisper', model: 'whisper', available: true, engine: 'vLLM', resources: {}, autostop_minutes: 15}
@@ -180,6 +187,183 @@ class AIEndpointUXTest(unittest.TestCase):
             assert.match(html, /deja de facturar/i);
             assert.match(html, /0 = nunca/i);
         """)
+
+    def test_overview_uses_plain_language_and_discloses_steps(self):
+        run_js(r"""
+            aiState.images = [];
+            aiState.endpoints = [];
+            aiDraw();
+            const html = __root.innerHTML;
+            const hero = html.split('</section>', 1)[0];
+            assert.doesNotMatch(hero, /Docker|GPU|puerto|parámetros|infraestructura/i);
+            assert.match(html, /<details class="ai-disclosure ai-how"><summary>Cómo funciona<\/summary>/);
+            assert.match(html, /<details class="ai-disclosure ai-how">[\s\S]*ai-steps/);
+            assert.doesNotMatch(html, /ai-stats/);
+        """)
+
+    def test_endpoint_discloses_resources_only_after_request(self):
+        run_js(r"""
+            const ep = {
+                id: 'ep1', name: 'qwen-prod', image_id: 'qwen', model: 'qwen',
+                status: 'running', url: 'https://api.test/v1', api: 'chat_completions',
+                resources: {gpu: 1, gpu_name: 'RTX A5000', vcpu: 8, ram_gb: 32},
+                autostop_minutes: 15, usage_usd: 3.25, created_at: 1700000000
+            };
+            const html = aiEndpointCard(ep);
+            const before = html.replace(/<details\b[\s\S]*?<\/details>/g, '');
+            assert.match(before, /Activo/);
+            assert.match(before, /Apagado automático/);
+            assert.match(before, /Cómo usarlo/);
+            assert.doesNotMatch(before, /RTX A5000|vCPU|RAM|OpenAI · Chat Completions|Última actividad|Creado/);
+            const details = html.match(/<details class="ai-disclosure ai-tech">[\s\S]*?<\/details>/)[0];
+            assert.match(details, /Detalles técnicos/);
+            assert.match(details, /RTX A5000/);
+            assert.match(details, /OpenAI · Chat Completions/);
+            assert.match(details, /Última actividad/);
+        """)
+
+    def test_catalog_discloses_specs_only_after_request(self):
+        run_js(r"""
+            const im = {
+                id: 'qwen', name: 'Qwen 7B', model: 'Qwen/Qwen2.5-7B-Instruct',
+                engine: 'vLLM', available: true, api: 'openai',
+                description: 'Responde preguntas y genera texto.',
+                resources: {gpu: 1, gpu_name: 'RTX A5000', vcpu: 8, ram_gb: 32, disk_gb: 50}
+            };
+            const html = aiImageCard(im);
+            const before = html.replace(/<details\b[\s\S]*?<\/details>/g, '');
+            assert.match(before, /Responde preguntas y genera texto/);
+            assert.match(before, /Desplegar/);
+            assert.doesNotMatch(before, /Qwen\/Qwen2\.5|vLLM|RTX A5000|vCPU|RAM|Chat Completions/);
+            const details = html.match(/<details class="ai-disclosure ai-tech ai-catalog-tech">[\s\S]*?<\/details>/)[0];
+            assert.match(details, /Especificaciones técnicas/);
+            assert.match(details, /Qwen\/Qwen2\.5-7B-Instruct/);
+            assert.match(details, /vLLM/);
+            assert.match(details, /RTX A5000/);
+        """)
+
+    def test_deploy_flow_discloses_specs_only_after_request(self):
+        run_js(r"""
+            const im = {
+                id: 'qwen', name: 'Qwen 7B', model: 'Qwen/Qwen2.5-7B-Instruct',
+                engine: 'vLLM', available: true, api: 'openai',
+                description: 'Responde preguntas y genera texto.',
+                resources: {gpu: 1, gpu_name: 'RTX A5000', vcpu: 8, ram_gb: 32, disk_gb: 50}
+            };
+            const option = aiImageOption(im, 'qwen');
+            const optionBefore = option.split('<details', 1)[0];
+            assert.match(optionBefore, /Responde preguntas y genera texto/);
+            assert.doesNotMatch(optionBefore, /Qwen\/Qwen2\.5|vLLM|RTX A5000|vCPU|RAM|Chat Completions/);
+            assert.doesNotMatch(option, /<details/);
+
+            const review = aiPickerContent(im, [im], false);
+            const reviewBefore = review.replace(/<details\b[\s\S]*?<\/details>/g, '');
+            assert.match(reviewBefore, /Qwen 7B/);
+            assert.match(reviewBefore, /Cambiar modelo/);
+            assert.doesNotMatch(reviewBefore, /Qwen\/Qwen2\.5|vLLM|RTX A5000|vCPU|RAM|Chat Completions/);
+            const details = review.match(/<details class="ai-disclosure ai-tech ai-deploy-tech">[\s\S]*?<\/details>/)[0];
+            assert.match(details, /Detalles técnicos/);
+            assert.match(details, /Qwen\/Qwen2\.5-7B-Instruct/);
+            assert.match(details, /vLLM/);
+            assert.match(details, /RTX A5000/);
+        """)
+
+    def test_created_modal_keeps_secret_visible_and_discloses_connection(self):
+        run_js(r"""
+            const ep = {
+                id: 'ep1', name: 'qwen-prod', image_id: 'qwen', model: 'qwen',
+                status: 'running', url: 'https://api.test/v1', api_key: 'sk-test',
+                api: 'openai', resources: {}
+            };
+            const html = aiCreatedBody(ep);
+            const before = html.replace(/<details\b[\s\S]*?<\/details>/g, '');
+            assert.match(before, /API key/);
+            assert.match(before, /sk-test/);
+            assert.doesNotMatch(before, /https:\/\/api\.test\/v1|curl/);
+            const details = html.match(/<details class="ai-disclosure ai-created-connect">[\s\S]*?<\/details>/)[0];
+            assert.match(details, /Ver conexión/);
+            assert.match(details, /https:\/\/api\.test\/v1/);
+            assert.match(details, /curl/);
+        """)
+
+    def test_disclosures_use_native_controls_with_touch_targets(self):
+        self.assertRegex(HTML, re.compile(
+            r"\.ai-disclosure\s*>\s*summary\s*\{[^}]*min-height\s*:\s*44px", re.S))
+        self.assertRegex(HTML, re.compile(
+            r'\.ai-disclosure\s*>\s*summary:focus-visible\s*\{[^"]*outline', re.S))
+
+    def test_css_custom_properties_are_defined(self):
+        # Un var() inexistente invalida la declaración: el foco y los colores
+        # pueden desaparecer sin que fallen los tests de contenido.
+        css_ai = HTML.split('/* ── AI Endpoints', 1)[1].split('</style>', 1)[0]
+        js_ai = HTML[HTML.index('function aiDisplayName'):]
+        defined = set(re.findall(r"--([A-Za-z0-9_-]+)\s*:", HTML))
+        used = set(re.findall(r"var\(--([A-Za-z0-9_-]+)(?=[,)])", css_ai + js_ai))
+        self.assertFalse(used - defined,
+                         f"tokens CSS sin definir: {sorted(used - defined)}")
+
+    def test_disclosure_summaries_have_distinct_accessible_names(self):
+        run_js(r"""
+            const endpoint = aiEndpointCard({id: 'ep1', name: 'qwen-prod', image_id: 'qwen', model: 'qwen', status: 'running', url: 'https://api.test/v1', resources: {}, created_at: 1});
+            assert.match(endpoint, /<summary aria-label="Detalles técnicos de qwen-prod">/);
+            const image = aiImageCard({id: 'qwen', name: 'Qwen 7B en vLLM', engine: 'vLLM', available: true, resources: {}, api: 'openai'});
+            assert.match(image, /<summary aria-label="Especificaciones técnicas de Qwen 7B">/);
+        """)
+
+    def test_unavailable_reason_is_plain_until_details_requested(self):
+        run_js(r"""
+            const im = {
+                id: 'vision', name: 'Llama Vision', model: 'meta-llama/vision',
+                available: false,
+                unavailable_reason: 'Sin capacidad ahora; requiere una GPU compatible libre',
+                resources: {gpu: 1, gpu_model: 'RTX A6000'}, engine: 'vLLM'
+            };
+            assert.strictEqual(aiUnavailableMessage(im),
+                'No disponible para desplegar ahora. Volvé a intentarlo más tarde.');
+            const html = aiImageCard(im);
+            const visible = html.replace(/<details\b[\s\S]*?<\/details>/g, '');
+            assert.doesNotMatch(visible, /GPU compatible/);
+            assert.match(html, /Sin capacidad ahora; requiere una GPU compatible libre/);
+        """)
+
+    def test_technical_descriptions_move_behind_disclosure(self):
+        run_js(r"""
+            const im = {
+                id: 'qwen', name: 'Qwen 7B', model: 'Qwen/Qwen2.5-7B',
+                available: true, engine: 'llama.cpp', api: 'openai',
+                description: 'Chat general en una GPU de nubecita. Ideal para asistentes y respuestas rápidas.',
+                resources: {gpu: 1, gpu_model: 'RTX A5000'}
+            };
+            assert.strictEqual(aiVisibleDescription(im), 'Ideal para asistentes y respuestas rápidas.');
+            const html = aiImageCard(im);
+            const visible = html.replace(/<details\b[\s\S]*?<\/details>/g, '');
+            assert.doesNotMatch(visible, /GPU de nubecita/);
+            assert.match(visible, /Ideal para asistentes/);
+            assert.match(html, /Chat general en una GPU de nubecita/);
+            assert.strictEqual(aiImageOption(im).includes('GPU de nubecita'), false);
+        """)
+
+    def test_technical_only_descriptions_keep_a_plain_language_hint(self):
+        run_js(r"""
+            const bge = aiVisibleDescription({
+                name: 'BGE M3', description: 'Embeddings multilingües para búsqueda semántica y RAG.'
+            });
+            const vision = aiVisibleDescription({
+                name: 'Llama Vision', description: 'Respuestas multimodales para documentos e imágenes.'
+            });
+            assert.match(bge, /documentos/i);
+            assert.match(vision, /imágenes/i);
+            assert.doesNotMatch(bge, /embeddings|rag/i);
+            assert.doesNotMatch(vision, /multimodal/i);
+        """)
+
+    def test_ai_typography_does_not_drop_below_12px(self):
+        css_ai = HTML.split('/* ── AI Endpoints', 1)[1].split('</style>', 1)[0]
+        js_ai = HTML[HTML.index('function aiDisplayName'):]
+        for scope, text in (("css", css_ai), ("js", js_ai)):
+            sizes = [int(v) for v in re.findall(r"font(?:-size)?:\s*(\d+)px", text)]
+            self.assertTrue(sizes)
+            self.assertGreaterEqual(min(sizes), 12, f"{scope}: {sorted(set(sizes))}")
 
     def test_focus_trap_is_registered_once(self):
         marker = 'document.querySelector(".modal.show .ai-modal")'
@@ -202,6 +386,14 @@ class AIEndpointUXTest(unittest.TestCase):
         self.assertRegex(HTML, re.compile(r"\.modal\s+\.cbox\.ai-modal\s+button[^{]*\{[^}]*min-height\s*:\s*44px", re.S))
         self.assertRegex(HTML, re.compile(r"\.modal\s+\.cbox\.ai-modal\s*>\s*\.x\s*\{[^}]*width\s*:\s*44px[^}]*height\s*:\s*44px", re.S))
         self.assertRegex(HTML, re.compile(r"\.modal\s+\.cbox\.ai-modal\s+input:not\(\[type=radio\]\):not\(\[type=checkbox\]\)[^{]*\{[^}]*min-height\s*:\s*44px", re.S))
+
+    def test_ai_refresh_target_is_44px(self):
+        self.assertRegex(HTML, re.compile(
+            r"\.ai-refresh\s*\{[^}]*min-height\s*:\s*44px", re.S))
+
+    def test_model_choice_target_is_44px(self):
+        self.assertRegex(HTML, re.compile(
+            r"\.ai-image-body\s*\{[^}]*min-height\s*:\s*44px", re.S))
 
     def test_primary_deploy_targets_are_at_least_44px(self):
         self.assertRegex(HTML, re.compile(

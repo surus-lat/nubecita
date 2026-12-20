@@ -13,6 +13,8 @@ Tres bugs encadenados dejaron un AI endpoint de GPU en 'provisioning' 3 horas:
 Este archivo fija los tres fixes.
 """
 import os
+os.environ["CLOUD_DOMAIN"] = "cloud.test.invalid"
+import os
 import shutil
 import sys
 import tempfile

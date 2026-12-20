@@ -14,6 +14,7 @@ import httpx
 
 os.environ.setdefault("NUBECITA_HEARTBEAT_INTERVAL", "1")
 os.environ.setdefault("NUBECITA_POLL_TIMEOUT", "1")
+os.environ.setdefault("CLOUD_DOMAIN", "cloud.test.invalid")
 ROOT = os.path.dirname(os.path.abspath(__file__))
 PY = sys.executable
 sys.path.insert(0, ROOT)

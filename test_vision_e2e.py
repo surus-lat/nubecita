@@ -6,6 +6,8 @@
 - inyección real de llaves SSH (PUT /vm/{vmid}/ssh-keys -> update_ssh_keys)
 - leads institucionales (POST /api/leads, GET/PATCH /admin/leads)
 """
+import os
+os.environ["CLOUD_DOMAIN"] = "cloud.test.invalid"
 import asyncio
 import hashlib
 import importlib

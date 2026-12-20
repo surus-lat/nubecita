@@ -2,6 +2,8 @@
 POST /vm (cliente, sin nodo) -> scheduler elige el nodo agent (pve-1 lleno) -> job en la cola ->
 worker real (_provision_vm_from_job) -> AgentDriver encola comando -> agente REAL (nubecita_agent.Agent
 con FakeRuntime) hace poll/exec/ack en un thread -> fila running. Despues stop/start/delete por API."""
+import os
+os.environ["CLOUD_DOMAIN"] = "cloud.test.invalid"
 import asyncio, json, os, sys, tempfile, threading, time, unittest
 
 os.environ["CLOUDAPI_DB"] = tempfile.mktemp(suffix=".db")

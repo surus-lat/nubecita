@@ -1,4 +1,6 @@
 """Tests para servicios elásticos Etapa 1: bugs arreglados, ServiceCreate ampliado, proxy."""
+import os
+os.environ["CLOUD_DOMAIN"] = "cloud.test.invalid"
 import pytest
 import asyncio
 from unittest.mock import patch, MagicMock, AsyncMock

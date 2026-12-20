@@ -9,6 +9,7 @@ import asyncio, importlib.util, json, os, sys, tempfile, types
 
 os.environ.setdefault("CLOUDAPI_DB", tempfile.mktemp(suffix=".db"))
 os.environ.setdefault("HARVESTER_TOKEN_VAL", "test-token")
+os.environ.setdefault("CLOUD_DOMAIN", "cloud.test.invalid")
 
 spec = importlib.util.spec_from_file_location("app_mod", os.path.join(os.path.dirname(__file__), "app.py"))
 app_mod = importlib.util.module_from_spec(spec)

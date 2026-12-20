@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Tests para DockerContainerDriver (containers.py) y endpoints /service sin Nomad."""
+import os
+os.environ["CLOUD_DOMAIN"] = "cloud.test.invalid"
 import asyncio
 import importlib
 import json

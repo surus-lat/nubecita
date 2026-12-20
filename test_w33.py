@@ -1,4 +1,6 @@
 """W3.3: matan los 2 mutantes sobrevivientes de la review W3 (strict en el reintento, cancel de la provision_task)."""
+import os
+os.environ["CLOUD_DOMAIN"] = "cloud.test.invalid"
 import asyncio, os, sys, tempfile, unittest
 
 os.environ["CLOUDAPI_DB"] = tempfile.mktemp(suffix=".db")

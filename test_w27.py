@@ -1,4 +1,6 @@
 """W2.7: regresion 'failed es terminal en todos lados' + create_vm usa el nodo destino para _next_vmid."""
+import os
+os.environ["CLOUD_DOMAIN"] = "cloud.test.invalid"
 import asyncio, os, sys, tempfile, unittest
 
 os.environ["CLOUDAPI_DB"] = tempfile.mktemp(suffix=".db")

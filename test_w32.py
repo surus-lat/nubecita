@@ -1,6 +1,8 @@
 """W3.2: escenario END-TO-END del zombie (H1). Owner A ejecuta _provision_vm_from_job; mientras el
 driver 'crea' la VM, B toma el job (lease de A vencido). A NO debe escribir el estado del recurso.
 Ademas: el fence corre dentro de la transaccion de escritura (sin ventana check-then-act)."""
+import os
+os.environ["CLOUD_DOMAIN"] = "cloud.test.invalid"
 import asyncio, json, os, sys, tempfile, time, unittest
 
 os.environ["CLOUDAPI_DB"] = tempfile.mktemp(suffix=".db")

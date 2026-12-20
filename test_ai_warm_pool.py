@@ -8,6 +8,8 @@ temporales ANTES de `import app` (el import corre ai_warm_pool.install()).
 Los vmids de test viven en 9101-9199 (fuera del rango real 6100+) y los
 endpoint ids empiezan con 'ep-wp-' para no chocar con otras suites.
 """
+import os
+os.environ["CLOUD_DOMAIN"] = "cloud.test.invalid"
 import asyncio
 import os
 import secrets

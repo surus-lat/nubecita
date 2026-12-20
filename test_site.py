@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Un solo sitio: landing en /, consola SPA en /consola, assets por allowlist."""
+import os
+os.environ["CLOUD_DOMAIN"] = "cloud.test.invalid"
 import os, sys, tempfile, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))

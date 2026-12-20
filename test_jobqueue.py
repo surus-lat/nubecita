@@ -4,6 +4,8 @@
 Estos tests usan DB temporal y FakeDriver. Deben fallar contra 9eee91c
 (antes de implementar la cola).
 """
+import os
+os.environ["CLOUD_DOMAIN"] = "cloud.test.invalid"
 import asyncio
 import os
 import sqlite3

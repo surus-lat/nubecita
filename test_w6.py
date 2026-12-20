@@ -11,6 +11,8 @@ Tests:
 8. WS eventos vm_paused/vm_resumed solo al dueño
 9. suspend falla → VM queda running (no paused sin ack)
 """
+import os
+os.environ["CLOUD_DOMAIN"] = "cloud.test.invalid"
 import asyncio
 import json
 import os

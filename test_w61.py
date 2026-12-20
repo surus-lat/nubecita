@@ -4,6 +4,8 @@ Contrato nuevo que este test fija:
   - Agent.heartbeat() manda owner_active/owner_reason de P.
   - QemuRuntime.suspend/resume llaman self._qmp(vmid, "stop"|"cont").
 """
+import os
+os.environ["CLOUD_DOMAIN"] = "cloud.test.invalid"
 import json, os, sys, tempfile, time, unittest
 
 os.environ["CLOUDAPI_DB"] = tempfile.mktemp(suffix=".db")

@@ -9,6 +9,8 @@ Estos tests ejercitan el código de PRODUCCIÓN usando:
 - FakeDriver inyectado via app._driver_for_node
 - Requests reales a los endpoints con auth real
 """
+import os
+os.environ["CLOUD_DOMAIN"] = "cloud.test.invalid"
 import asyncio
 import hashlib
 import json

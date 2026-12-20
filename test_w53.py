@@ -1,4 +1,6 @@
 """W5.3: un agente hostil no puede dirigir el gateway SSH (inyeccion de opciones, loopback, red interna)."""
+import os
+os.environ["CLOUD_DOMAIN"] = "cloud.test.invalid"
 import json, os, subprocess, sys, tempfile, unittest
 
 os.environ["CLOUDAPI_DB"] = tempfile.mktemp(suffix=".db")

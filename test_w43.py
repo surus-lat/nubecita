@@ -3,6 +3,8 @@
 
 Cada test DEBE fallar en d35c29f (el commit base).
 """
+import os
+os.environ["CLOUD_DOMAIN"] = "cloud.test.invalid"
 import asyncio
 import hashlib
 import http.server

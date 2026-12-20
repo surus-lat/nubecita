@@ -1,4 +1,6 @@
 """W6.2: el dedup de suspend/resume compara el vmid exacto (antes LIKE '%"vmid": 61%' matcheaba 610)."""
+import os
+os.environ["CLOUD_DOMAIN"] = "cloud.test.invalid"
 import json, os, sys, tempfile, unittest
 
 os.environ["CLOUDAPI_DB"] = tempfile.mktemp(suffix=".db")

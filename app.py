@@ -196,7 +196,15 @@ def service_key_pub() -> str:
         return ""   # rango para VMs de clientes
 TEMPLATE = "local:vztmpl/ubuntu-24.04-standard_24.04-2_amd64.tar.zst"
 BRIDGE = "vmbr-cloud"
-CLOUD_DOMAIN = os.environ.get("CLOUD_DOMAIN", "nubecita.surus.lat")
+# Obligatoria por deployment: el repo es publico y no hay default neutro.
+# Prod la fija el unit (Environment); docker-compose/installers ya la setean.
+CLOUD_DOMAIN = os.environ.get("CLOUD_DOMAIN")
+if not CLOUD_DOMAIN:
+    raise RuntimeError(
+        "CLOUD_DOMAIN es obligatoria: dominio público de este deployment "
+        "(ej. CLOUD_DOMAIN=app.example.com; ver README.md y docker-compose.yml)"
+    )
+
 SSH_DOMAIN = os.environ.get("SSH_DOMAIN", "ssh.nubecita.lat")
 # Migración: el ingress legacy ssh.surus.lat se conserva en cf_set_ssh_host.
 SSH_LEGACY_DOMAIN = os.environ.get("SSH_LEGACY_DOMAIN", "ssh.surus.lat")

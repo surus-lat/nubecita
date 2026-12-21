@@ -316,8 +316,15 @@ def _user_credits(username: str) -> float:
 def _sanitename(name: str, fallback: str) -> str:
     """Nombre seguro para PVE (DNS name): minúsculas, [a-z0-9-], sin espacios.
     PVE rechaza 400 'invalid format - value does not look like a valid DNS name'
-    si el name trae espacios/mayúsculas → rollback y la VM queda 'deleted' al instante."""
-    n = re.sub(r"[^a-z0-9-]", "-", (name or "").strip().lower())
+    si el name trae espacios/mayúsculas → rollback y la VM queda 'deleted' al instante.
+
+    F-053 (caos 20/12): translitera en vez de mutilar — NFD separa los
+    diacríticos y se descartan (á→a, ñ→n, é→e) antes del filtro; antes
+    'ñandú-ñoño' quedaba 'and-o-o'."""
+    import unicodedata
+    s = unicodedata.normalize("NFD", (name or "").strip().lower())
+    s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")  # sin diacríticos
+    n = re.sub(r"[^a-z0-9-]", "-", s)
     n = re.sub(r"-{2,}", "-", n).strip("-")[:20]  # PVE: max 20 chars
     if not n:
         n = re.sub(r"-{2,}", "-", fallback).strip("-")[:20]
@@ -440,6 +447,12 @@ async def credit_billing_loop():
                     await _reconcile_orphan_provisioning(log)
                 except Exception as e:
                     log.error(f"reconcile orphan provisioning falló: {e}")
+            # F-052: barrido de filas 'failed' con VM viva en el backend
+            if tick % 10 == 0:
+                try:
+                    await _reconcile_failed_orphans(log)
+                except Exception as e:
+                    log.error(f"reconcile failed-orphans falló: {e}")
             # F-050: reconcile de AI endpoints colgados en provisioning
             if tick % 10 == 0:
                 try:
@@ -5208,6 +5221,64 @@ async def _reconcile_orphan_provisioning(log):
             )
 
 
+async def _reconcile_failed_orphans(log):
+    """F-052 (caos 20/12): barre filas 'failed' cuya VM SIGUE existiendo en el
+    backend (orphans del rollback con race, o de bugs pasados) y las cierra.
+
+    Antes cada caso pedía un re-DELETE manual (el chaos los encontró 3 el
+    20/12). Seguridad (lección F-044): solo kind='vm', SIN managed_by
+    (no toca filas AI-managed), sin job activo, >10 min-old, excluye
+    bakes/plantillas horneadas. Una VM 'failed' nunca llegó a entregarse
+    al cliente (el request ya respondió error), destruirla es seguro."""
+    with db() as c:
+        rows = c.execute("""
+            SELECT r.client_id, r.ref_id, r.gpu_mapping, r.host_id, r.node_id
+            FROM resources r
+            WHERE r.kind='vm' AND r.status='failed'
+              AND COALESCE(r.managed_by,'')=''
+              AND r.created_at < datetime('now', '-10 minutes')
+              AND NOT EXISTS (
+                  SELECT 1 FROM jobs j
+                  WHERE j.kind='provision_vm' AND j.resource_ref=r.ref_id
+                  AND j.state NOT IN ('done', 'failed')
+              )
+              AND r.ref_id NOT IN (
+                  SELECT CAST(builder_vmid AS TEXT) FROM ai_baked_templates
+                  WHERE status='baking'
+                  UNION ALL
+                  SELECT CAST(template_vmid AS TEXT) FROM ai_baked_templates
+                  WHERE status='done' AND template_vmid > 0
+              )
+        """).fetchall()
+    for r in rows:
+        vmid = int(r["ref_id"])
+        node_id = r["node_id"] or "pve-1"
+        try:
+            drv = _driver_for_node(node_id)
+            existing = await drv.exists_map(strict=True)
+            if str(vmid) not in existing:
+                continue  # no hay nada que destruir en PVE: la fila queda
+            log.warning(f"sweep failed-orphans vmid={vmid}: fila 'failed' con VM viva en PVE, destruyendo")
+            await drv.ensure_gone(vmid)
+            if r["gpu_mapping"]:
+                try:
+                    await _release_gpu(r["gpu_mapping"], node_id=node_id)
+                except Exception as e:
+                    log.error(f"sweep failed-orphans: release_gpu {r['gpu_mapping']} falló: {e}")
+            if r["host_id"]:
+                try:
+                    sshgw_down(vmid, r["host_id"])
+                except Exception:
+                    pass
+            with db() as c:
+                lifecycle.transition_any_client(
+                    c, kind="vm", ref_id=str(vmid), event="force_delete",
+                    expected="failed", extra_set={"status_reason": "failed_orphan_swept"})
+            log.info(f"sweep failed-orphans vmid={vmid}: cerrado como deleted")
+        except Exception as e:
+            log.error(f"sweep failed-orphans vmid={vmid} falló (reintentará): {e}")
+
+
 @app.on_event("startup")
 async def _startup_reconcile():
     # Al arrancar: reconciliar huérfanos (deleted en ledger, vivos en PVE).
@@ -6132,6 +6203,13 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
                         st = await drv.status(vmid, "lxc")
                         cur = st or {}
                         if cur.get("status") == "running":
+                            # F-052 (caos 20/12): faltaba marcar observed acá —
+                            # si el 1er poll veía 'stopped' (boot lento >5s) y el
+                            # 2do 'running', el break salía con observed=='stopped'
+                            # y el job moría con 'no llegó a running' TENIENDO la
+                            # VM corriendo (43% de los creates del 20/12) +
+                            # rollback destructivo sobre una VM sana.
+                            observed = "running"
                             break
                         observed = cur.get("status", observed)
                     except drivers.DriverError:
@@ -6190,16 +6268,16 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
         detail = getattr(e, "detail", None) or f"{type(e).__name__}: {e}"
         log.error(f"provision vm {vmid} falló: {detail}")
         # W2.5: rollback usando driver
+        # F-052 (caos 20/12): ensure_gone (stop + esperar stopped + destroy)
+        # reemplaza al stop→destroy pegado, que tenía race: el stop es
+        # asíncrono y el destroy inmediato chocaba con PVE 500 'unable to
+        # destroy CT - container is running' → CT huérfano 'stopped' +
+        # drift en el ledger hasta un re-DELETE manual (4 casos el 20/12).
         try:
             drv = _driver_for_node(node["id"])
-            await drv.stop(vmid, "qemu" if (is_gpu or ai_endpoint_id) else "lxc")
-        except (drivers.DriverError, Exception):
-            pass
-        try:
-            drv = _driver_for_node(node["id"])
-            await drv.destroy(vmid, "qemu" if (is_gpu or ai_endpoint_id) else "lxc")
-        except (drivers.DriverError, Exception):
-            pass
+            await drv.ensure_gone(vmid, "qemu" if (is_gpu or ai_endpoint_id) else "lxc")
+        except (drivers.DriverError, Exception) as e:
+            log.warning(f"rollback ensure_gone vm {vmid} incompleto: {e}")
         if is_gpu and mapping_id:
             # W4.2: usar el node_id del recurso
             await _release_gpu(mapping_id, node_id=node["id"])
@@ -7791,9 +7869,26 @@ class DeviceTokenRequest(BaseModel):
     device_code: str
 
 
+# F-036 (recurrente desde 13/12): /auth/device/code emitía device_codes sin
+# tope (4/4×200 en ráfaga). Mismo patrón defensivo que el rate-limit de login.
+DEVICE_CODE_RATE_MAX = 10
+DEVICE_CODE_RATE_WINDOW = 60
+_DEVICE_CODE_ATTEMPTS: dict[str, list] = {}
+_DEVICE_CODE_LOCK = threading.Lock()
+
+def _device_code_rate_check(host: str) -> None:
+    now = time.time()
+    with _DEVICE_CODE_LOCK:
+        attempts = [t for t in _DEVICE_CODE_ATTEMPTS.get(host, []) if now - t < DEVICE_CODE_RATE_WINDOW]
+        if len(attempts) >= DEVICE_CODE_RATE_MAX:
+            raise HTTPException(429, "demasiadas solicitudes de device code, esperá 1 minuto")
+        attempts.append(now)
+        _DEVICE_CODE_ATTEMPTS[host] = attempts
+
 @app.post("/auth/device/code")
 def oidc_device_code(body: DeviceCodeRequest, request: Request):
     """RFC 8628 / OIDC Device Authorization endpoint para CLI `nubecita login`."""
+    _device_code_rate_check(_client_ip(request))
     device_code = secrets.token_urlsafe(32)
     raw_u = secrets.token_hex(4).upper()
     user_code = f"{raw_u[:4]}-{raw_u[4:]}"

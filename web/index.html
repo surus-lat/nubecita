@@ -238,6 +238,12 @@ tr.rowdead td:first-child b{font-weight:400;text-decoration:line-through}
 
 .msg{font-size:13px;margin-top:10px;min-height:0}
 .msg.err{color:var(--bad)} .msg.ok{color:var(--ok)} .msg.info{color:var(--mut)}
+/* ── banner: sin claves públicas SSH ── */
+.keybanner{display:flex;align-items:center;gap:10px;margin:0 0 16px;padding:10px 14px;
+  background:var(--panel);border:1px solid var(--line);border-left:4px solid var(--warn);
+  border-radius:10px;color:var(--txt);font-size:13px;cursor:pointer}
+.keybanner:hover{border-color:var(--warn);box-shadow:var(--shadow)}
+.keybanner .kb-cta{margin-left:auto;font-weight:600;color:var(--acc);white-space:nowrap}
 .muted{color:var(--mut)}
 .warn{color:var(--warn)}
 .empty{color:var(--mut);font-size:13px;padding:14px 4px;text-align:center}
@@ -1211,6 +1217,7 @@ async function render(){
 async function renderClient(){
   const a=$("#app");
   if(!a.querySelector("#clientRoot")) {a.innerHTML=clientHtml();renderNav();}
+  refreshKeyBanner();
   await clientData();
 }
 
@@ -1234,6 +1241,12 @@ function setClientTab(t){
 function clientHtml(){
   return `
   <div id="clientRoot">
+    <div id="keyBanner" class="keybanner" role="button" tabindex="0" style="display:none"
+         title="Ir a Cuenta y cargar claves"
+         onclick="setClientTab('cfg')" onkeydown="if(event.key==='Enter')setClientTab('cfg')">
+      <span>⚠ No tenés claves públicas guardadas — tus máquinas no tendrán acceso SSH hasta que las cargues.</span>
+      <span class="kb-cta">Configurar en Cuenta →</span>
+    </div>
     <div id="clResPane">
       <div class="main-topbar">
         <h2>Dashboard</h2>
@@ -1465,6 +1478,16 @@ function renderCfg(){
       <div class="msg" id="privMsg"></div>
       <div class="hint warn">⚠ La clave privada queda en el backend solo para abrir la sesión SSH. Usala solo para tus propias VMs.</div>
       <div class="row" style="margin-top:8px"><button class="ghost" id="btnPriv" onclick="savePrivKey(this)">Guardar clave privada</button></div>
+    </div>
+    <div class="card mt"><h2>Cambiar contraseña</h2>
+      <label>Contraseña actual</label>
+      <input id="pwdCur" type="password" autocomplete="current-password">
+      <label>Contraseña nueva (mínimo 8 caracteres)</label>
+      <input id="pwdNew" type="password" autocomplete="new-password">
+      <label>Repetí la contraseña nueva</label>
+      <input id="pwdNew2" type="password" autocomplete="new-password">
+      <div class="msg" id="pwdMsg"></div>
+      <div class="row" style="margin-top:8px"><button id="btnPwd" onclick="savePassword(this)">Cambiar contraseña</button></div>
     </div>`;
   loadCfgData();
 }
@@ -2083,12 +2106,34 @@ async function refreshKeys(v,n){
   try{await api("/vm/"+v+"/ssh-keys","PUT");okT(`Claves reinyectadas en «${n}»`);}
   catch(e){errT(e.message);}
 }
+/* Banner superior: visible sólo si el cliente no tiene claves públicas. */
+async function refreshKeyBanner(){
+  const el=$("#keyBanner"); if(!el)return;
+  try{
+    const k=await api("/me/ssh-keys");
+    const n=(k.ssh_key||"").split("\n").filter(s=>s.trim()).length;
+    el.style.display=n?"none":"";
+  }catch(e){}
+}
+async function savePassword(btn){
+  const msg=$("#pwdMsg");
+  const cur=$("#pwdCur").value, nw=$("#pwdNew").value, nw2=$("#pwdNew2").value;
+  if(nw!==nw2){setMsg(msg,"Las contraseñas nuevas no coinciden","err");return;}
+  busy(btn,"Guardando…");
+  try{
+    await api("/me/password","PUT",{current:cur,new:nw});
+    setMsg(msg,"✔ Contraseña actualizada (tu sesión sigue activa).","ok");
+    $("#pwdCur").value="";$("#pwdNew").value="";$("#pwdNew2").value="";
+  }catch(e){setMsg(msg,"❌ "+e.message,"err");}
+  finally{unbusy(btn);}
+}
 async function saveKeys(btn){
   busy(btn,"Guardando…");
   try{
     const r=await api("/me/ssh-keys","PUT",{ssh_key:$("#keyEdit").value});
     okT(`${r.n_keys} clave(s) guardadas. Para aplicarla a una VM existente usá 🔑.`);
     await clientData();
+    refreshKeyBanner();
   }catch(e){errT(e.message);}
   finally{unbusy(btn);}
 }

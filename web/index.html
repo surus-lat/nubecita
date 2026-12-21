@@ -1310,6 +1310,7 @@ function clientHtml(){
           <button class="ghost ai-refresh" onclick="aiRender()" aria-label="Actualizar AI Endpoints">Actualizar</button>
         </div>
       </div>
+      <p class="muted" style="margin:0 12px 4px;font-size:12px">Referencia de la API de endpoints (deploy, start/stop, proxy OpenAI): <a href="#/api">API y tokens</a></p>
       <div id="aiRoot" aria-live="polite" aria-busy="true">
         <div class="ai-load-error">Cargando modelos y endpoints…</div>
       </div>
@@ -1431,6 +1432,9 @@ function renderCredits(){
     <div class="card"><h2>Consumo de créditos (últimos 30 días)</h2>
       <div id="usageDaily" data-err="usageDaily"></div>
       <div id="usageByRes"></div>
+    </div>
+    <div class="card mt"><h2>Cómo se factura</h2>
+      <p class="muted" style="margin:0">Se factura por hora <b>mientras la VM está prendida</b> (tick de 60 s). Con saldo en 0 las VMs se apagan solas y no se pueden crear. <code>GET /me/credits</code> muestra el saldo.</p>
     </div>`;
   loadUsage();
 }
@@ -1447,6 +1451,7 @@ function renderCfg(){
   IdentityFile ~/.ssh/id_ed25519
   ProxyCommand cloudflared access ssh --hostname %h<button class="copybtn" onclick="copyText(document.getElementById('sshCfg').innerText,this)">📋 copiar</button></pre>
       <p class="hint" style="margin:4px 0 2px">3 · Conectá: <code>ssh {host_id}@${esc(sshDom())}</code> (el usuario es el SSH hostname de tu VM).</p>
+      <p class="hint" style="margin:4px 0 2px">Subir archivos: <code>rsync -a mis-archivos/ {host_id}@${esc(sshDom())}:/tmp/</code></p>
       <p class="hint warn">⚠ Sin cloudflared: usá la terminal 🖥 SSH del navegador (requiere cargar tu clave privada abajo), o SSH a la IP interna si estás en la red del cluster.</p>
     </div>
     <div class="card mt"><h2>Mis claves SSH</h2>
@@ -2729,7 +2734,6 @@ function apiCurl(id,txt){
 function renderApi(){
   const el=$("#clApiPane"); if(!el)return;
   const base=location.origin;
-  const ssh=esc(sshDom());
   el.innerHTML=`
   <div class="card"><h2>Tokens API</h2>
     <p class="muted" style="margin:0 0 8px">Para usar el servicio por API: <code>Authorization: Bearer &lt;token&gt;</code> contra <code>https://${esc(brand.domain)}/</code> (ej. <code>GET /me/credits</code>, <code>GET /vm</code>).
@@ -2811,13 +2815,7 @@ function renderApi(){
       ${apiRow("GET","/api/brand · /api/health","Nombre/dominio del servicio · health check (sin Bearer)")}
     </table></div>
   </details>
-  <details class="card mt"><summary>Conectar por SSH a tu VM</summary>
-    <p class="muted" style="margin:0 0 6px">El usuario SSH es el <code>host_id</code> que aparece en la lista de VMs. Desde tu computadora (requiere <a href="https://developers.cloudflare.com/tunnel/downloads/" target="_blank">cloudflared</a>):</p>
-    ${apiCurl("apiSshCfg","Host ${ssh}\n  IdentityFile ~/.ssh/id_ed25519\n  ProxyCommand cloudflared access ssh --hostname %h")}
-    ${apiCurl("apiSshGo","# {host_id} = columna SSH hostname de la VM\nssh {host_id}@${ssh}\nrsync -a mis-archivos/ {host_id}@${ssh}:/tmp/   # subir archivos también anda")}
-  </details>
-  <details class="card mt"><summary>Créditos y errores</summary>
-    <p class="muted" style="margin:0 0 6px">Se factura por hora <b>mientras la VM está prendida</b> (tick de 60 s). Con saldo en 0 las VMs se apagan solas y no se pueden crear. <code>GET /me/credits</code> muestra el saldo.</p>
+  <details class="card mt"><summary>Códigos de error HTTP</summary>
     <div class="tblwrap"><table>
       <tr><th>Código</th><th>Significado</th></tr>
       ${apiRowKV("401","token inválido o revocado (creá uno nuevo en Tokens API)")}

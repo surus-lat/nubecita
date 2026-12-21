@@ -7504,6 +7504,28 @@ def update_ssh_keys(body: SSHKeysUpdate, client: dict = Depends(current_client))
 def get_ssh_keys(client: dict = Depends(current_client)):
     return {"ssh_key": client["ssh_key"] or ""}
 
+class PasswordUpdate(BaseModel):
+    current: str
+    new: str
+
+@app.put("/me/password")
+def update_password(body: PasswordUpdate, client: dict = Depends(current_client)):
+    """Cambio de contraseña del cliente: valida la actual, guarda sha256 de la nueva."""
+    import hashlib
+    new = (body.new or "").strip()
+    if len(new) < 8:
+        raise HTTPException(422, "La contraseña nueva debe tener al menos 8 caracteres")
+    with db() as c:
+        row = c.execute("SELECT password_hash FROM users WHERE username=?", (client["username"],)).fetchone()
+    if not row or not row["password_hash"]:
+        raise HTTPException(422, "Tu usuario no tiene contraseña local: cambiala desde el backend que te dio el alta")
+    if row["password_hash"] != hashlib.sha256((body.current or "").encode()).hexdigest():
+        raise HTTPException(401, "contraseña actual incorrecta")
+    with db() as c:
+        c.execute("UPDATE users SET password_hash=? WHERE username=?",
+                  (hashlib.sha256(new.encode()).hexdigest(), client["username"]))
+    return {"ok": True}
+
 @app.put("/vm/{vmid}/ssh-keys")
 async def refresh_vm_ssh_keys(vmid: int, client: dict = Depends(current_client)):
     """Reinyecta las claves SSH del cliente en una VM existente. W2.5: usa driver."""

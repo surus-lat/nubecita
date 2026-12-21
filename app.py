@@ -3607,13 +3607,17 @@ async def _admin_vm_action(vmid: int, action: str, client_id: str | None = None)
     # Ejecutar la acción
     try:
         if action == "start":
-            await drv.start(vmid, api)
+            start_res = await drv.start(vmid, api)
+            upid = str((start_res or {}).get("upid") or "")
+            if upid:
+                await drv.wait_task(upid, timeout=240)
         elif action == "stop":
             await drv.stop(vmid, api)
         elif action == "restart":
             await drv.restart(vmid, api)
     except drivers.DriverError as e:
-        raise HTTPException(e.status_code, e.detail)
+        log.warning("vm %s: acción %s falló en PVE: %s", vmid, action, e.detail)
+        raise HTTPException(e.status_code, _public_ai_error(e, subject="la VM"))
     want = {"start": "running", "stop": "stopped", "restart": "running"}[action]
     timeout_reached = True
     for _ in range(24):
@@ -5466,6 +5470,26 @@ fi
         "  - /opt/nvidia-setup.sh\n"
     )
 
+def _public_ai_error(e: Exception, subject: str = "el endpoint") -> str:
+    """Mensaje GENÉRICO para superficies de usuario (consola / HTTP).
+
+    Los errores NO exponen detalles del host de
+    cómputo (vmid, nodo, túnel, engine, PVE). El detalle interno queda
+    en el journal (log.warning/error en cada sitio); la columna error
+    del endpoint y el cuerpo HTTP sólo llevan el mensaje genérico.
+    """
+    msg = str(getattr(e, "detail", None) or e).lower()
+    if any(k in msg for k in ("no arrancó", "no pudo arrancar", "got timeout",
+                              "hipervisor", "qemu", "kvm", "pve")):
+        return f"{subject} no pudo iniciarse; reintentá en unos minutos"
+    if any(k in msg for k in ("túnel", "tunel", "nodo", "motor", "engine",
+                              "healthy", "modelo")):
+        return f"{subject} está iniciando más de lo esperado; reintentá en unos minutos"
+    if any(k in msg for k in ("dejó de correr", "detuvo", "stopped", "died")):
+        return f"{subject} se detuvo durante el inicio; reintentá en unos minutos"
+    return f"{subject} encontró un problema temporal; reintentá en unos minutos"
+
+
 async def _start_qemu_vm_fail_fast(drv, vmid: int) -> None:
     """Arranca una VM QEMU con fail-fast acotado.
 
@@ -5484,7 +5508,10 @@ async def _start_qemu_vm_fail_fast(drv, vmid: int) -> None:
     last_err = ""
     for attempt in (1, 2):
         try:
-            await drv.start(vmid, "qemu")
+            start_res = await drv.start(vmid, "qemu")
+            upid = str((start_res or {}).get("upid") or "")
+            if upid:
+                await drv.wait_task(upid, timeout=240)
             return
         except drivers.DriverError as e:
             last_err = str(e.detail)
@@ -5497,7 +5524,11 @@ async def _start_qemu_vm_fail_fast(drv, vmid: int) -> None:
                 pass
             if attempt == 1:
                 await asyncio.sleep(15)
-    raise HTTPException(502, f"la VM {vmid} no arrancó en PVE: {last_err[:300]}")
+    log.error("start vm %s falló tras 2 intentos: %s", vmid, last_err[:300])
+    # El 502 lo ve el usuario (job/consola) — sin detalles
+    # del host de cómputo; el motivo real queda en el journal de arriba.
+    raise HTTPException(502, _public_ai_error(
+        RuntimeError(last_err), subject="la VM"))
 
 
 async def _create_qemu_gpu_vm(vmid: int, client: dict, body: VMCreate,

@@ -345,8 +345,9 @@ class ProxmoxDriver:
             kind = await self.detect_kind(vmid, "lxc")
             if kind == "ninguno":
                 raise DriverError(404, f"VM {vmid} no existe en PVE")
-        await self._post(f"/nodes/{self._node_name}/{kind}/{vmid}/status/start", {})
-        return {"vmid": vmid, "status": "starting"}
+        resp = await self._post(f"/nodes/{self._node_name}/{kind}/{vmid}/status/start", {})
+        return {"vmid": vmid, "status": "starting",
+                "upid": str((resp or {}).get("data") or "")}
     
     async def stop(self, vmid: int, kind: str = "") -> dict:
         """Detiene una VM/container."""

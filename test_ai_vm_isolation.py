@@ -177,7 +177,8 @@ class AIVMIsolationTest(unittest.TestCase):
         with app.db() as c:
             row = c.execute("SELECT error FROM ai_endpoints "
                             "WHERE id='ep-iso1'").fetchone()
-        self.assertIn("engine mudo", row["error"])
+        self.assertIn("reintentá", row["error"])
+        self.assertNotIn("engine mudo", row["error"])
 
     def test_start_rejects_non_stopped_states(self):
         _insert_endpoint("provisioning")

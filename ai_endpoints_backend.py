@@ -857,7 +857,8 @@ async def _prepare_and_wait_ai_vm(endpoint_id: str, node_id: str,
     except _AIEndpointStopped:
         return False
     except Exception as e:
-        _update_endpoint(endpoint_id, status="failed", error=str(e)[:500])
+        _update_endpoint(endpoint_id, status="failed",
+                         error=_app()._public_ai_error(e)[:500])
         _set_resource_state(endpoint_id, "failed", node_id=node_id,
                             reason=str(e)[:200])
         raise
@@ -1478,9 +1479,11 @@ async def _create_impl(body: EndpointCreate, client: dict):
         with m.db() as c:
             if not vmid:
                 c.execute("DELETE FROM ai_endpoints WHERE id=?", (endpoint_id,))
-        _update_endpoint(endpoint_id, status="failed", error=str(detail)[:500])
+        _update_endpoint(endpoint_id, status="failed",
+                         error=m._public_ai_error(e)[:500])
         _set_resource_state(endpoint_id, "failed", reason=str(detail)[:200])
-        raise HTTPException(status_code, f"no se pudo desplegar el AI endpoint: {detail}")
+        raise HTTPException(status_code, "no se pudo desplegar el AI endpoint: "
+                                         + m._public_ai_error(e))
 
     with m.db() as c:
         fresh = c.execute("SELECT * FROM ai_endpoints WHERE id=?", (endpoint_id,)).fetchone()
@@ -1603,6 +1606,7 @@ async def _start_impl(endpoint_id: str, client: dict):
     vmid = int(row["vmid"] or 0)
     node_id = str(row["node_id"] or "")
     host_port = int(row["host_port"] or 0)
+    upstream_host = str(row["upstream_host"] or "") if "upstream_host" in row.keys() else ""
     if not vmid or not host_port:
         raise HTTPException(409, "el endpoint no tiene VM asignada — desplegá uno nuevo")
     _update_endpoint(endpoint_id, status="starting", error="", last_request_at=None)
@@ -1610,11 +1614,13 @@ async def _start_impl(endpoint_id: str, client: dict):
     try:
         await _app().client_vm_start(vmid, {"id": row["client_id"], "_ai_internal": True})
     except Exception as e:
-        _update_endpoint(endpoint_id, status="stopped", error=str(e)[:300])
-        raise HTTPException(502, f"no se pudo arrancar la VM del AI endpoint: {e}")
+        log.warning("AI endpoint %s: no se pudo arrancar la VM: %s", endpoint_id, e)
+        _update_endpoint(endpoint_id, status="stopped",
+                         error=_app()._public_ai_error(e)[:300])
+        raise HTTPException(502, _app()._public_ai_error(e))
     try:
         bootstrap = _prepare_vm_bootstrap(endpoint_id) or {}
-        await _wait_for_ai_vm_endpoint(endpoint_id, node_id, host_port, "",
+        await _wait_for_ai_vm_endpoint(endpoint_id, node_id, host_port, upstream_host,
                                        bootstrap.get("health_path") or "/health",
                                        vmid=vmid)
     except _AIEndpointStopped:
@@ -1623,8 +1629,10 @@ async def _start_impl(endpoint_id: str, client: dict):
     except Exception as e:
         # Revierte a 'stopped' (reanudable) en vez de 'failed': una falla
         # transitoria (tunel/motor) no debe obligar a redeploy completo.
-        _update_endpoint(endpoint_id, status="stopped", error=str(e)[:300])
-        raise HTTPException(502, f"el motor no quedó healthy: {e}")
+        log.warning("AI endpoint %s: el motor no quedó healthy: %s", endpoint_id, e)
+        _update_endpoint(endpoint_id, status="stopped",
+                         error=_app()._public_ai_error(e)[:300])
+        raise HTTPException(502, _app()._public_ai_error(e))
     if _endpoint_status(endpoint_id) == "stopped":
         # Detenido durante el arranque: no resucitar; devolver el estado real.
         with _app().db() as c:

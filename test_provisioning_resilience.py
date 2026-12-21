@@ -118,13 +118,16 @@ class StartFailFastTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_two_failures_raise_502_with_reason(self):
         drv = _StartStub(failures=2)
-        with mock.patch("asyncio.sleep", new=_nosleep):
+        with mock.patch("asyncio.sleep", new=_nosleep), \
+                mock.patch.object(app.log, "error") as mlog:
             with self.assertRaises(HTTPException) as cm:
                 await app._start_qemu_vm_fail_fast(drv, 123)
         self.assertEqual(cm.exception.status_code, 502)
         self.assertEqual(drv.start_calls, 2)  # acotado: no infinito
-        self.assertIn("no arrancó", str(cm.exception.detail))
-        self.assertIn("got timeout", str(cm.exception.detail))
+        detail = str(cm.exception.detail)
+        self.assertIn("reintentá", detail)
+        self.assertNotIn("got timeout", detail)
+        self.assertTrue(mlog.called, "el motivo interno debe ir al journal")
 
     async def test_error_but_vm_running_is_accepted(self):
         drv = _StartStub(failures=1, status_after="running")
@@ -266,6 +269,142 @@ class TestDiskSizing(unittest.TestCase):
                 self.assertEqual(aib._ai_min_disk_gib(_S()), 45)  # 30+15
         finally:
             os.unlink(p)
+
+
+class StartFailFastSanitizeTests(unittest.IsolatedAsyncioTestCase):
+    """Reactivación de AI endpoints (caso real: VM 6101).
+
+    Tres bugs encadenados producían 'la VM 6101 dejó de correr durante el
+    provisioning (último error del Engine: nodo sin túnel activo)':
+    1. _start_impl esperaba al Engine por el TÚNEL del nodo ignorando el
+       upstream_host de la fila → 'nodo sin túnel activo' con VM+Engine
+       sanos.
+    2. Nadie esperaba la TAREA de start (drv.start descartaba el UPID): el
+       polling de estado ve 'running' en cuanto existe el proceso QEMU y
+       PVE mataba el arranque ('got timeout', GPU VFIO) ~90s después →
+       ledger falso + mensaje críptico.
+    3. str(e) crudo (vmid, túnel, engine, PVE) a la columna error y al
+       cuerpo HTTP → detalles del host de cómputo expuestos al usuario.
+    """
+
+    def test_public_ai_error_strips_host_details(self):
+        details = (
+            "la VM 6101 dejó de correr durante el provisioning "
+            "(último error del Engine: nodo sin túnel activo)",
+            "el Engine no quedó healthy en 300s: nodo sin túnel activo",
+            "command \'/usr/bin/kvm -vga std\' failed: got timeout",
+            "la VM 6101 no arrancó en PVE: got timeout",
+        )
+        for detail in details:
+            for subject in ("el endpoint", "la VM"):
+                msg = app._public_ai_error(RuntimeError(detail), subject=subject)
+                for leak in ("6101", "Engine", "túnel", "tunel", "PVE",
+                             "kvm", "nodo", "provisioning", "qemu"):
+                    self.assertNotIn(leak, msg, "fuga %r en %r" % (leak, msg))
+                self.assertTrue(msg.startswith(subject))
+                self.assertIn("reintentá", msg)
+
+    async def test_driver_start_returns_upid(self):
+        drv = ProxmoxDriver.__new__(ProxmoxDriver)
+        drv._node_name = "proxmox"
+        posted = {}
+
+        async def fake_post(path, *args, **kwargs):
+            posted["path"] = path
+            return {"data": "UPID:proxmox:task:1"}
+
+        drv._post = fake_post
+        res = await drv.start(123, "qemu")
+        self.assertEqual(res.get("upid"), "UPID:proxmox:task:1")
+        self.assertIn("status/start", posted["path"])
+
+    async def test_start_impl_uses_row_upstream_host(self):
+        row = {"id": "ep-x", "status": "stopped", "vmid": 6101,
+               "node_id": "pve-1", "host_port": 8830,
+               "upstream_host": "10.20.1.3", "client_id": "c1"}
+        captured = {}
+
+        async def fake_wait(ep_id, node_id, host_port, upstream_host,
+                            health_path="/health", vmid=0):
+            captured["upstream_host"] = upstream_host
+
+        async def fake_start(vmid, user):
+            return {"vmid": vmid, "status": "running"}
+
+        with mock.patch.object(aib, "_row_for_user", lambda *a, **k: dict(row)), \
+                mock.patch.object(aib, "_update_endpoint", lambda *a, **k: None), \
+                mock.patch.object(aib, "_set_resource_state", lambda *a, **k: None), \
+                mock.patch.object(aib, "_prepare_vm_bootstrap", lambda *a, **k: {}), \
+                mock.patch.object(aib, "_wait_for_ai_vm_endpoint", fake_wait), \
+                mock.patch.object(aib, "_endpoint_status", lambda *a, **k: "running"), \
+                mock.patch.object(aib, "_serialize", lambda r, **k: dict(r)), \
+                mock.patch.object(app, "client_vm_start", fake_start), \
+                mock.patch.object(app, "db") as mock_db:
+            cursor = mock.MagicMock()
+            cursor.execute.return_value.fetchone.return_value = {**row, "status": "running"}
+            mock_db.return_value.__enter__.return_value = cursor
+            res = await aib._start_impl("ep-x", {"id": "c1"})
+        self.assertEqual(captured.get("upstream_host"), "10.20.1.3")
+        self.assertEqual(res["status"], "running")
+
+    async def test_start_impl_sanitizes_error_column(self):
+        row = {"id": "ep-x", "status": "stopped", "vmid": 6101,
+               "node_id": "pve-1", "host_port": 8830,
+               "upstream_host": "10.20.1.3", "client_id": "c1"}
+        seen = []
+
+        async def fake_start(vmid, user):
+            return {"vmid": vmid, "status": "running"}
+
+        async def boom(*a, **k):
+            raise RuntimeError("la VM 6101 dejó de correr durante el "
+                               "provisioning (último error del Engine: "
+                               "nodo sin túnel activo)")
+
+        with mock.patch.object(aib, "_row_for_user", lambda *a, **k: dict(row)), \
+                mock.patch.object(aib, "_update_endpoint",
+                                  lambda *a, **k: seen.append(k)), \
+                mock.patch.object(aib, "_set_resource_state", lambda *a, **k: None), \
+                mock.patch.object(aib, "_prepare_vm_bootstrap", lambda *a, **k: {}), \
+                mock.patch.object(aib, "_wait_for_ai_vm_endpoint", boom), \
+                mock.patch.object(app, "client_vm_start", fake_start):
+            with self.assertRaises(HTTPException) as cm:
+                await aib._start_impl("ep-x", {"id": "c1"})
+        writes = [kw for kw in seen if kw.get("error")]
+        self.assertTrue(writes, "no se escribió ningún error")
+        detail = str(cm.exception.detail)
+        for msg in [str(w["error"]) for w in writes] + [detail]:
+            for leak in ("6101", "Engine", "túnel", "tunel", "nodo",
+                         "provisioning"):
+                self.assertNotIn(leak, msg, "fuga %r en %r" % (leak, msg))
+            self.assertIn("reintentá", msg)
+
+    async def test_admin_vm_action_waits_start_task(self):
+        row = {"id": "ep-x", "client_id": "c1", "kind": "vm", "ref_id": 6101,
+               "status": "stopped", "gpu_mapping": "host=0000:c1:00.0",
+               "node_id": "pve-1", "managed_by": ""}
+        drv = mock.MagicMock()
+        drv.status = mock.AsyncMock(return_value={"status": "stopped"})
+        drv.start = mock.AsyncMock(return_value={
+            "vmid": 6101, "status": "starting", "upid": "UPID:x"})
+        drv.wait_task = mock.AsyncMock(side_effect=DriverError(
+            500, "command \'/usr/bin/kvm -vga std\' failed: got timeout"))
+        with mock.patch.object(app, "_driver_for_resource", lambda r: drv), \
+                mock.patch.object(app, "_vm_api_kind", lambda r: "qemu"), \
+                mock.patch.object(app, "_user_credits", lambda cid: 100), \
+                mock.patch.object(app, "_require_pve_row", lambda r, v: None), \
+                mock.patch.object(app, "db") as mock_db:
+            cursor = mock.MagicMock()
+            cursor.execute.return_value.fetchone.return_value = dict(row)
+            mock_db.return_value.__enter__.return_value = cursor
+            with self.assertRaises(HTTPException) as cm:
+                await app.client_vm_start(6101, {"id": "c1",
+                                                 "_ai_internal": True})
+        drv.wait_task.assert_awaited_once()
+        detail = str(cm.exception.detail)
+        for leak in ("kvm", "got timeout", "6101"):
+            self.assertNotIn(leak, detail)
+        self.assertIn("reintentá", detail)
 
 
 if __name__ == "__main__":

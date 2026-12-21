@@ -109,10 +109,19 @@ class CaddyProxy:
             await self._request("DELETE", path)
             log.info(f"Servicio {service_id} eliminado del proxy")
         except ProxyError as e:
+            msg = str(e)
             # 404 es OK (ya no existe)
-            if "404" not in str(e):
-                log.error(f"No se pudo eliminar servicio {service_id}: {e}")
-                raise
+            if "404" in msg:
+                return
+            if msg.startswith("no se pudo conectar"):
+                # F-057 (caos 21/12): Caddy no está deployado en el nodo —
+                # el cleanup del delete de servicio no debe ensuciar el
+                # journal con ERROR/WARNING por cada borrado (el purge de
+                # Nomad ya ocurrió; un log.error tapaba errores reales).
+                log.info(f"Caddy Admin API no disponible; se omite cleanup de {service_id}")
+                return
+            log.error(f"No se pudo eliminar servicio {service_id}: {e}")
+            raise
     
     async def update_upstreams(
         self,

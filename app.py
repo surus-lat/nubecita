@@ -330,6 +330,15 @@ def _sanitename(name: str, fallback: str) -> str:
         n = re.sub(r"-{2,}", "-", fallback).strip("-")[:20]
     return n
 
+def _lxc_hostname(name: str) -> str:
+    """F-054 (caos 21/12): hostname LXC = primeros 15 chars, pero el DNS-name
+    de PVE rechaza hostnames que TERMINAN en '-': todo nombre de 16-20 chars
+    cuyo char 15 era '-' fallaba el create (400 'invalid DNS name') y dejaba
+    fila failed+drift. Se sanitiza DESPUÉS de truncar (strip de guiones); el
+    caso vacío (imposible con _sanitename) cae al fallback."""
+    h = name[:15].strip("-")
+    return h or _sanitename("vm", "vm")[:15]
+
 def _set_user_credits(username: str, amount: float) -> None:
     with db() as c:
         c.execute("UPDATE users SET credits=? WHERE username=?", (amount, username))
@@ -3595,8 +3604,21 @@ async def _admin_vm_action(vmid: int, action: str, client_id: str | None = None)
     if cur == "absent":
         raise HTTPException(404, f"VM {vmid} no existe en PVE")
     if action == "stop" and cur == "stopped":
+        # F-055 (caos 21/12): PVE ya reporta parada, pero el ledger podía
+        # quedar 'running' (stop físico externo / transición perdida) y el
+        # biller seguía facturando una VM detenida indefinidamente (caso VM
+        # 6101: ~160 créditos en 15h). Alinear el ledger también en la salida
+        # idempotente (CAS: solo si sigue 'running'; no-op si ya está stopped).
+        with db() as c:
+            lifecycle.transition_any_client(
+                c, kind="vm", ref_id=str(vmid), event="stop", expected="running")
         return {"vmid": vmid, "status": "stopped"}
     if action == "start" and cur == "running":
+        # Simétrico a F-055: running en PVE con ledger 'stopped' → reanudar
+        # facturación (CAS: solo si el ledger dice 'stopped').
+        with db() as c:
+            lifecycle.transition_any_client(
+                c, kind="vm", ref_id=str(vmid), event="start", expected="stopped")
         return {"vmid": vmid, "status": "running"}
     # no arrancar sin saldo: facturaría contra 0 y se detendría a los 60s
     with db() as c:
@@ -5102,6 +5124,23 @@ async def _provision_vm_from_job(job: dict, payload: dict, owner: str = None):
 
     drv = _driver_for_node(node_id)
 
+    # F-056 (caos 21/12): si la fila del recurso ya está 'deleting'/'deleted'
+    # (el usuario borró mientras el job esperaba en la cola serial), NO se
+    # re-provisiona create+start+destroy (~22s/job de desperdicio): destruir
+    # lo que exista en el backend (idempotente) y cerrar el job.
+    with db() as c:
+        _res_state = c.execute(
+            "SELECT status FROM resources WHERE kind='vm' AND ref_id=? "
+            "ORDER BY rowid DESC LIMIT 1", (str(vmid),)).fetchone()
+    if _res_state and _res_state["status"] in ("deleting", "deleted"):
+        import logging
+        log = logging.getLogger("cloudapi.provision")
+        log.info(f"job {job_id}: recurso {vmid} en '{_res_state['status']}' — se omite provisioning")
+        _existing = await drv.exists_map(strict=True)
+        if str(vmid) in _existing:
+            await drv.ensure_gone(vmid, _existing[str(vmid)])
+        return
+
     # H2: Idempotencia con strict=True - si el backend falla, el intento falla.
     # Si exists_map falla o ensure_gone falla, NO creamos sobre un vmid existente.
     existing = await drv.exists_map(strict=True)  # H2: strict=True
@@ -6213,7 +6252,7 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
             else:
                 # W2.5: path Proxmox — usa create_lxc (byte-idéntico al código pre-W5.1)
                 data = {
-                    "ostemplate": body.image, "vmid": vmid, "hostname": name[:15],
+                    "ostemplate": body.image, "vmid": vmid, "hostname": _lxc_hostname(name),
                     "cores": body.cpu, "memory": body.ram_gb * 1024, "swap": 512,
                     "rootfs": f"local-lvm:{body.disk_gb}",
                     "net0": f"name=eth0,bridge={BRIDGE},ip={ip},gw={CLOUD_GW}",

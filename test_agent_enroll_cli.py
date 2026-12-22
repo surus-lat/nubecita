@@ -11,6 +11,7 @@ import stat
 import sys
 import tempfile
 import unittest
+import urllib.request
 from pathlib import Path
 from unittest import mock
 
@@ -150,6 +151,63 @@ class EnrollCliTest(unittest.TestCase):
         self.assertEqual(captured["advertise_host"], "10.0.0.9")
         self.assertIsInstance(captured["runtime"], FakeRuntimeStub)
         self.assertEqual(captured["node_id"], "node-1")
+
+
+class UserAgentTest(unittest.TestCase):
+    """Cloudflare 1010: todo request debe salir con User-Agent no-urllib."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = load_module()
+
+    def _patch_urlopen(self, captured):
+        class FakeResponse:
+            def read(self):
+                return b"{}"
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def fake_urlopen(req, timeout=None):
+            captured["req"] = req
+            return FakeResponse()
+
+        return mock.patch.object(urllib.request, "urlopen", fake_urlopen)
+
+    @staticmethod
+    def _headers_of(req):
+        # Request.capitalize() guarda "User-Agent" como "User-agent"; normalizamos.
+        return {k.lower(): v for k, v in req.headers.items()}
+
+    def test_http_request_sends_agent_user_agent(self):
+        captured = {}
+        with self._patch_urlopen(captured):
+            result = self.mod._http_request(
+                "POST", "https://x.test/agent/enroll", body={}
+            )
+        self.assertEqual(result, {})
+        headers = self._headers_of(captured["req"])
+        self.assertEqual(headers.get("user-agent"), "nubecita-agent/1.0")
+        self.assertEqual(headers.get("accept"), "application/json")
+
+    def test_caller_user_agent_is_preserved(self):
+        captured = {}
+        with self._patch_urlopen(captured):
+            self.mod._http_request(
+                "POST", "https://x.test/agent/enroll",
+                headers={"User-Agent": "custom/2.0"}, body={},
+            )
+        headers = self._headers_of(captured["req"])
+        self.assertEqual(headers.get("user-agent"), "custom/2.0")
+
+    def test_agent_headers_include_user_agent(self):
+        agent = self.mod.Agent("https://srv.test", "node-1", "cred", runtime=object())
+        headers = agent._headers()
+        self.assertEqual(headers["User-Agent"], "nubecita-agent/1.0")
+        self.assertTrue(headers["Authorization"].startswith("Bearer "))
 
 
 if __name__ == "__main__":

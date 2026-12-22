@@ -5859,7 +5859,25 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
     tpl_meta = VM_TEMPLATES[tpl_id]
     if tpl_meta.get("gpu_required") and not body.gpu:
         raise HTTPException(400, f"la plantilla {tpl_id} requiere gpu=true")
-    _check_vm_quota(client, body.cpu, body.ram_gb, body.disk_gb)
+    # F-058 (caos 22/12): el pre-check de cuota/créditos FUENTE de transacción
+    # NO debe 403/402 a un retry de una VM viva (doble-submit): el dedupe
+    # atómico de la transacción devuelve duplicate:true sin tocar cuota. Si el
+    # nombre (explícito) ya tiene fila viva <120s, se saltean los pre-checks;
+    # los checks atómicós de la transacción siguen valiendo para no-dups.
+    _dup_recent = False
+    _explicit_name = _sanitename(getattr(body, "name", "") or "", "")
+    if _explicit_name:
+        try:
+            with db() as c:
+                _dup_recent = c.execute(
+                    "SELECT 1 FROM resources WHERE client_id=? AND kind='vm' AND name=? "
+                    "AND status IN ('running','provisioning') "
+                    "AND created_at >= datetime('now','-120 seconds') LIMIT 1",
+                    (client["id"], _explicit_name)).fetchone() is not None
+        except Exception:
+            _dup_recent = False
+    if not _dup_recent:
+        _check_vm_quota(client, body.cpu, body.ram_gb, body.disk_gb)
     # F-059 (caos 22/12): ssh_keys del body se validan para TODO create (antes
     # sólo en el camino GPU): una clave inválida dejaba la VM con SSH muerto
     # sin warning y el cliente sólo lo descubría al conectar. Mismo validador
@@ -5914,7 +5932,7 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
                                      "claves SSH antes de crear")
     est = vm_hourly_cost(body.cpu, body.ram_gb * 1024, body.disk_gb, gpu=1 if is_gpu else 0,
                          gpu_model=body.gpu_model or "")
-    if _user_credits(client["id"]) < est:
+    if not _dup_recent and _user_credits(client["id"]) < est:
         raise HTTPException(402, f"créditos insuficientes para crear una VM que cuesta "
                                   f"~{est:.2f} cr/h (saldo {_user_credits(client['id']):.2f}). Pedí un top-up al admin.")
     # El scheduler elige el mejor nodo (el usuario solo pide recursos).

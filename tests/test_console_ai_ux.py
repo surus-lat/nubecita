@@ -111,7 +111,7 @@ class AIEndpointUXTest(unittest.TestCase):
             assert.match(curl, /Authorization: Bearer sk-test/);
             assert.doesNotMatch(curl, /TU_API_KEY|\*\*\*/);
             const placeholder = aiCurlSnippet('https://api.test/v1', 'qwen');
-            assert.match(placeholder, /Authorization: Bearer TU_API_KEY/);
+            assert.match(placeholder, /Authorization: Bearer TU_TOKEN/);
             assert.doesNotMatch(placeholder, /\*\*\*/);
         """)
 

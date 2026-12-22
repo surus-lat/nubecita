@@ -1060,7 +1060,7 @@ async function doLogin(btn){
   finally{unbusy(btn);}
 }
 $("#logoutBtn").onclick=()=>{
-  session=null;sessionStorage.removeItem("nubecita");
+  aiStopStatusPoll();session=null;sessionStorage.removeItem("nubecita");
   if(evWs){evWsAlive=false;try{evWs.close()}catch(e){}evWs=null;}setSyncDot();
   $("#app").style.display="none";$("#app").innerHTML="";
   document.body.classList.remove("has-nav","nav-open");
@@ -1232,7 +1232,7 @@ const CLIENT_PANES=[["res","#clResPane"],["vms","#clVmsPane"],["ai","#clAiPane"]
 function setClientTab(t){
   clientTab=t;
   for(const [k,sel] of CLIENT_PANES){const el=$(sel);if(el)el.style.display=k===t?"":"none";}
-  if(t==="ai")aiRender();
+  if(t==="ai"){aiRender();aiStartStatusPoll();}else{aiStopStatusPoll();}
   if(t==="credits")renderCredits();
   if(t==="cfg")renderCfg();
   if(t==="api")renderApi();
@@ -2230,6 +2230,28 @@ function aiSetError(msg){
     <button onclick="aiRender()">Reintentar</button>
   </section>`;
 }
+/* Status en vivo (22/12): fetch de /ai/endpoints cada 2 s mientras la pestaña
+   AI está abierta.  Solo re-dibuja cuando un endpoint cambió de verdad; el WS
+   /ws/events refuerza en tiempo real y el auto-refresh de 30 s cubre el resto. */
+let aiStatusTimer=null;
+const aiLastSig={};
+function aiStartStatusPoll(){aiStopStatusPoll();aiStatusTimer=setInterval(aiPollStatus,2000);}
+function aiStopStatusPoll(){if(aiStatusTimer){clearInterval(aiStatusTimer);aiStatusTimer=null;}}
+async function aiPollStatus(){
+  if(!session||clientTab!=="ai"||aiState.loading||document.hidden)return;
+  let endpoints;
+  try{endpoints=await api("/ai/endpoints");}catch(e){return;}
+  const list=Array.isArray(endpoints)?endpoints:(endpoints&&Array.isArray(endpoints.endpoints)?endpoints.endpoints:[]);
+  const seen={};let changed=false;
+  for(const e of list){
+    seen[e.id]=1;
+    const sig=[e.status,e.error||"",e.vmid||0,e.last_request_at||""].join("|");
+    if(aiLastSig[e.id]===undefined){aiLastSig[e.id]=sig;continue;}
+    if(aiLastSig[e.id]!==sig){aiLastSig[e.id]=sig;changed=true;}
+  }
+  for(const id of Object.keys(aiLastSig)){if(!seen[id]){delete aiLastSig[id];changed=true;}}
+  if(changed){aiState.endpoints=list;aiDraw();aiSyncCreated();}
+}
 async function aiRender(opts={}){
   const root=$("#aiRoot");if(!root||aiState.loading)return;
   aiState.loading=true;
@@ -2579,17 +2601,20 @@ function aiCreatedTitle(ep){
   return `${name}: endpoint creado; estamos preparando el modelo`;
 }
 function aiCreatedIntro(ep){
-  if(ep?.status==="running")return "Ya podés conectar tu aplicación. La API key es secreta: guardala ahora en un lugar seguro.";
-  if(ep?.status==="failed")return "No pudimos completar el despliegue. Guardá la API key y revisá el detalle del error en Mis endpoints.";
-  return "El endpoint ya existe, pero el modelo todavía se está preparando. Guardá la API key: cuando figure Activo en Mis endpoints, ya vas a poder conectarlo.";
+  if(ep?.status==="running")return "Ya podés conectar tu aplicación con la URL de abajo y tu token de usuario (permiso AI).";
+  if(ep?.status==="failed")return "No pudimos completar el despliegue. Revisá el detalle del error en Mis endpoints.";
+  return "El endpoint ya existe, pero el modelo todavía se está preparando. Cuando figure Activo en Mis endpoints, vas a poder conectar tu aplicación con la URL de abajo y tu token de usuario (permiso AI).";
 }
-function aiCurlSnippet(url,model,apiKey){
-  const key=apiKey||"TU_API_KEY";
+function aiCurlSnippet(url,model,apiKey,epId){
+  const key=apiKey||"TU_TOKEN";
   const payload=JSON.stringify({model:String(model||""),input:"Hola"}).replace(/'/g,"'\\''");
-  return `curl ${url}/responses \\
-  -H "Authorization: Bearer ${key}" \\
-  -H "Content-Type: application/json" \\
-  -d '${payload}'`;
+  const headers=['-H "Authorization: Bearer '+key+'"'];
+  if(epId)headers.push('-H "x-nubecita-ai-endpoint: '+epId+'"');
+  headers.push('-H "Content-Type: application/json"');
+  return 'curl '+url+'/responses \
+  '+headers.join(' \
+  ')+" \
+  -d '"+payload+"'";
 }
 function aiCreatedUrlBlock(ep){
   const url=aiEndpointUrl(ep);
@@ -2609,18 +2634,18 @@ function aiCreatedTest(ep,key){
   }
   return `<div class="ai-snippet" id="aiCreatedTest">
       <label style="display:block;font-size:12px;font-weight:650;margin-bottom:4px">Probar con curl</label>
-      <pre id="aiCurl">${esc(aiCurlSnippet(url,model,key))}</pre>
+      <pre id="aiCurl">${esc(aiCurlSnippet(url,model,key,ep&&ep.id))}</pre>
       <button class="ghost sm copybtn" onclick="aiCopyEl('aiCurl',this)">Copiar</button>
     </div>`;
 }
 function aiCreatedBody(ep){
   const key=ep.api_key||"";
   return `<p class="ai-modal-intro" id="aiCreatedIntro">${esc(aiCreatedIntro(ep))}</p>
-    <div class="ai-key-warning"><strong>Guardá esta clave: no se vuelve a mostrar.</strong> Si la perdés, vas a tener que eliminar el endpoint y crear uno nuevo.</div>
-    ${key?`<div class="ai-credential">
+    ${key?`<div class="ai-key-warning"><strong>Guardá esta clave: no se vuelve a mostrar.</strong> Si la perdés, vas a tener que eliminar el endpoint y crear uno nuevo.</div>
+    <div class="ai-credential">
       <label>API key</label>
       <div class="ai-copyline"><code id="aiCreatedKey">${esc(key)}</code><button class="sm" onclick="aiCopyEl('aiCreatedKey',this)">Copiar</button></div>
-    </div>`:"<p class=\"ai-key-warning\">El servidor no devolvió la API key. No la inventes: consultá al equipo de nubecita.</p>"}
+    </div>`:`<div class="ai-deploy-note"><span aria-hidden="true">ⓘ</span><span>Este endpoint se autentica con tu <b>token de usuario</b> (Configuración → Tokens API, permiso <b>AI</b>). Elegilo con el header <code class="mono">x-nubecita-ai-endpoint</code> o con el campo <code class="mono">model</code> (su id o nombre).</span></div>`}
     <details class="ai-disclosure ai-created-connect">
       <summary>Ver conexión</summary>
       <div>${aiCreatedUrlBlock(ep)}${aiCreatedTest(ep,key)}</div>
@@ -2636,7 +2661,7 @@ function aiShowCreated(ep){
     <div class="ai-success-icon${state==="ready"?"":` ${state}`}" aria-hidden="true">${state==="ready"?"✓":state==="failed"?"!":"◷"}</div>
     <h3 id="aiKeyTitle">${esc(aiCreatedTitle(ep))}</h3>
     <div id="aiCreatedBody">${aiCreatedBody(ep)}</div>
-    <div class="mfoot"><span class="msg">Guardá la clave antes de cerrar.</span><button class="primary" onclick="aiCloseKey()">Entendido</button></div>
+    <div class="mfoot"><span class="msg">${ep.api_key?"Guardá la clave antes de cerrar.":"Copiá la URL antes de cerrar."}</span><button class="primary" onclick="aiCloseKey()">Entendido</button></div>
   </div>`;
   document.body.appendChild(host);
   setTimeout(()=>host.querySelector("button.primary")?.focus(),0);
@@ -2672,19 +2697,19 @@ function aiOpenConnect(id){
   host.innerHTML=`<div class="cbox ai-modal" role="dialog" aria-modal="true" aria-labelledby="aiConnectTitle">
     <button class="x" onclick="aiCloseConnect()" aria-label="Cerrar">×</button>
     <h3 id="aiConnectTitle">Conectar a ${esc(ep.name)}</h3>
-    <p class="ai-modal-intro">Usá cualquier cliente compatible con OpenAI. La key es la que guardaste al crear el endpoint.</p>
+    <p class="ai-modal-intro">Usá cualquier cliente compatible con OpenAI. Autenticación: tu token de usuario con permiso AI (Configuración → Tokens API).</p>
     <div class="ai-credential">
       <label>URL de la API</label>
       <div class="ai-copyline"><code id="aiConnectUrl">${esc(url)}</code><button class="sm" onclick="aiCopyEl('aiConnectUrl',this)">Copiar</button></div>
     </div>
     <div class="ai-credential">
-      <label>API key</label>
-      <div class="ai-copyline"><code>••••••••••••••••••••</code></div>
+      <label>Token</label>
+      <div class="ai-copyline"><code>Tu token de usuario (permiso AI)</code></div>
     </div>
-    <p class="ai-field-help">Por seguridad, la API key sólo se muestra al crear el endpoint. Si la perdiste, eliminalo y desplegá uno nuevo.</p>
+    <p class="ai-field-help">El endpoint se elige con el header <code class="mono">x-nubecita-ai-endpoint: ${esc(ep.id)}</code> (ya viene en el curl de abajo) o con el campo <code class="mono">model</code> con su id o nombre.</p>
     <div class="ai-snippet">
       <label style="display:block;font-size:12px;font-weight:650;margin-bottom:4px">Ejemplo con curl</label>
-      <pre id="aiConnectCurl">${esc(aiCurlSnippet(url,model))}</pre>
+      <pre id="aiConnectCurl">${esc(aiCurlSnippet(url,model,"",ep.id))}</pre>
       <button class="ghost sm copybtn" onclick="aiCopyEl('aiConnectCurl',this)">Copiar</button>
     </div>
     <div class="ai-minichat">
@@ -2789,7 +2814,7 @@ function renderApi(){
       <div class="row" style="gap:12px;flex-wrap:wrap;align-items:flex-end">
         <div style="flex:1;min-width:140px"><label>Etiqueta</label><input id="tokLabel" placeholder="ej. notebook, CI…"></div>
         <div style="width:160px"><label>Permisos</label>
-          <select id="tokScope"><option value="">Todos (sin límite)</option><option value="read">Solo lectura</option><option value="service">Solo servicios</option><option value="vm">Solo VMs</option></select>
+          <select id="tokScope"><option value="">Todos (sin límite)</option><option value="read">Solo lectura</option><option value="service">Solo servicios</option><option value="vm">Solo VMs</option><option value="ai">Solo AI</option></select>
         </div>
         <div style="width:100px"><label>Tope créditos</label><input id="tokLimit" type="number" min="0" step="0.01" placeholder="sin límite"></div>
         <div style="width:100px"><label>Max réplicas</label><input id="tokMaxRep" type="number" min="1" max="100" placeholder="sin límite"></div>
@@ -2823,14 +2848,14 @@ function renderApi(){
     <div class="tblwrap"><table>
       <tr><th>Método</th><th>Ruta</th><th>Qué hace</th></tr>
       ${apiRow("GET","/ai/images","Catálogo de imágenes IA (modelo, engine, recursos)")}
-      ${apiRow("POST","/ai/endpoints","Desplegar un endpoint. Body: image_id, name, autostop_minutes (opcional)")}
+      ${apiRow("POST","/ai/endpoints","Desplegar un endpoint. Body: image_id, name, autostop_minutes (opcional). Los endpoints no generan API key: se llaman con token de usuario (scope AI)")}
       ${apiRow("GET","/ai/endpoints","Listar tus endpoints AI")}
       ${apiRow("GET","/ai/endpoints/{id}","Detalle de un endpoint AI")}
       ${apiRow("POST","/ai/endpoints/{id}/start","Arrancar un endpoint detenido: levanta su VM de soporte y espera a que el motor responda")}
       ${apiRow("POST","/ai/endpoints/{id}/stop","Detener el endpoint (deja de facturar; la VM queda parada)")}
       ${apiRow("DELETE","/ai/endpoints/{id}","Eliminar el endpoint (destruye la VM de soporte y libera recursos)")}
       ${apiRow("POST","/ai/endpoints/{id}/chat","Chat de prueba contra el endpoint")}
-      ${apiRow("GET · POST","/ai/v1/{path}","Proxy compatible con OpenAI para llamar al modelo")}
+      ${apiRow("GET · POST","/ai/v1/{path}","Proxy compatible con OpenAI. Auth: token de usuario con scope 'ai' (+ header x-nubecita-ai-endpoint o model con el id/nombre) o API key legacy del endpoint")}
     </table></div>
   </details>
   <details class="card mt"><summary>Endpoints de cliente</summary>

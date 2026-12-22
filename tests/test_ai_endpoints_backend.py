@@ -224,7 +224,7 @@ class AIEndpointsBackendTest(unittest.TestCase):
         self.assertEqual(r.status_code, 201, r.text)
         body = r.json()
         self.assertEqual(body["url"], "https://cloud.test.invalid/ai/v1")
-        self.assertTrue(body["api_key"].startswith("nbai_"))
+        self.assertNotIn("api_key", body)  # 22/12: el alta ya no genera API key
         self.assertEqual(body["status"], "running")
         endpoint_id = body["id"]
 
@@ -259,13 +259,86 @@ class AIEndpointsBackendTest(unittest.TestCase):
         r = self.client.post("/ai/endpoints", json={"image_id": "no-existe", "name": "x"})
         self.assertEqual(r.status_code, 404)
 
+    def _grant_legacy_key(self, endpoint_id):
+        """Pone una API key legacy al endpoint (como las de antes del 22/12)."""
+        key = "nbai_legacy_" + str(endpoint_id)
+        with app.db() as c:
+            c.execute("UPDATE ai_endpoints SET api_key_hash=? WHERE id=?",
+                      (ai_endpoints_backend.ai_spec.hash_api_key(key), endpoint_id))
+        return key
+
+    def _user_token(self, username, scopes):
+        """Token de usuario nativo (tabla user_tokens) con los scopes dados."""
+        import hashlib
+        tok = "nb-usertok-" + username
+        th = hashlib.sha256(tok.encode()).hexdigest()
+        with app.db() as c:
+            c.execute("INSERT OR IGNORE INTO users (username,role) VALUES (?,?)",
+                      (username, "client"))
+            c.execute("INSERT OR REPLACE INTO user_tokens (username, token_hash, scopes)"
+                      " VALUES (?,?,?)",
+                      (username, th, json.dumps(scopes) if scopes else None))
+        return tok
+
+    def test_proxy_con_token_usuario_scope_ai(self):
+        r = self.client.post("/ai/endpoints", json={"image_id": "llama-demo", "name": "usertok"})
+        self.assertEqual(r.status_code, 201, r.text)
+        ep_id = r.json()["id"]
+        self.assertNotIn("api_key", r.json())
+        tok = self._user_token("aitok-ai", ["ai", "read"])
+        r = self.client.post(
+            "/ai/proxy/v1/responses",
+            headers={"host": "acme.cloud.test.invalid", "authorization": "Bearer " + tok,
+                     "x-nubecita-ai-endpoint": ep_id},
+            json={"input": "hola"},
+        )
+        # La auth pasó (401/403/404 serían error de token): llega al túnel,
+        # que sin backend real responde 503 node_unavailable.
+        self.assertEqual(r.status_code, 503, r.text)
+        self.assertEqual(r.json()["error"]["code"], "node_unavailable")
+
+    def test_proxy_token_usuario_sin_scope_ai_da_403(self):
+        r = self.client.post("/ai/endpoints", json={"image_id": "llama-demo", "name": "noscope"})
+        self.assertEqual(r.status_code, 201, r.text)
+        ep_id = r.json()["id"]
+        tok = self._user_token("aitok-nos", ["read"])
+        r = self.client.post(
+            "/ai/proxy/v1/responses",
+            headers={"host": "acme.cloud.test.invalid", "authorization": "Bearer " + tok,
+                     "x-nubecita-ai-endpoint": ep_id},
+            json={"input": "hola"},
+        )
+        self.assertEqual(r.status_code, 403)
+        self.assertEqual(r.json()["error"]["code"], "scope_denied")
+
+    def test_proxy_token_usuario_sin_endpoint_da_404(self):
+        tok = self._user_token("aitok-noep", ["ai"])
+        r = self.client.post(
+            "/ai/proxy/v1/responses",
+            headers={"host": "acme.cloud.test.invalid", "authorization": "Bearer " + tok},
+            json={"input": "hola"},
+        )
+        self.assertEqual(r.status_code, 404)
+        self.assertEqual(r.json()["error"]["code"], "endpoint_not_found")
+
+    def test_proxy_token_desconocido_da_401(self):
+        r = self.client.post("/ai/endpoints", json={"image_id": "llama-demo", "name": "noauth"})
+        self.assertEqual(r.status_code, 201, r.text)
+        r = self.client.post(
+            "/ai/proxy/v1/responses",
+            headers={"host": "acme.cloud.test.invalid", "authorization": "Bearer nb-inexistente"},
+            json={"input": "hola"},
+        )
+        self.assertEqual(r.status_code, 401)
+        self.assertEqual(r.json()["error"]["code"], "invalid_api_key")
+
     def test_proxy_falla_sin_tunel(self):
         r = self.client.post("/ai/endpoints", json={"image_id": "llama-demo", "name": "proxy"})
         self.assertEqual(r.status_code, 201, r.text)
         host = "acme.cloud.test.invalid"
         r = self.client.post(
             "/ai/proxy/v1/responses",
-            headers={"host": host, "authorization": "Bearer " + r.json()["api_key"]},
+            headers={"host": host, "authorization": "Bearer " + self._grant_legacy_key(r.json()["id"])},
             json={"input": "hola"},
         )
         self.assertEqual(r.status_code, 503)
@@ -287,7 +360,7 @@ class AIEndpointsBackendTest(unittest.TestCase):
                 "/ai/endpoints", json={"image_id": "llama-demo", "name": "proxy"},
             )
             self.assertEqual(r.status_code, 201, r.text)
-            key = r.json()["api_key"]
+            key = self._grant_legacy_key(r.json()["id"])
             r = self.client.post(
                 "/ai/v1/responses",
                 headers={"host": "acme.nubecita.lat", "authorization": "Bearer " + key},
@@ -349,7 +422,7 @@ class AIEndpointsBackendTest(unittest.TestCase):
                 "/ai/endpoints", json={"image_id": "llama-demo", "name": "stream"},
             )
             self.assertEqual(r.status_code, 201, r.text)
-            key = r.json()["api_key"]
+            key = self._grant_legacy_key(r.json()["id"])
             with self.client.stream(
                 "POST", "/ai/stream/v1/responses",
                 headers={"host": "acme.cloud.test.invalid",

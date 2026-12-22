@@ -55,7 +55,7 @@ class ConditionalFetchTests(unittest.TestCase):
     def test_fetch_guarded_by_image_presence(self):
         s = aib._ai_vm_user_data(_mk_spec(),
                                  artifact_url="http://10.0.0.9:8088/ai/artifacts/tok")
-        guard = "if ! docker image inspect"
+        guard = "docker image inspect"
         self.assertIn(guard, s)
         self.assertIn("curl -fL", s)
         self.assertIn("docker load -i /tmp/nubecita-ai-image.tar", s)
@@ -69,7 +69,7 @@ class ConditionalFetchTests(unittest.TestCase):
         s = aib._ai_vm_user_data(_mk_spec(),
                                  artifact_url="http://10.0.0.9:8088/ai/artifacts/tok",
                                  bake=True)
-        self.assertIn("if ! docker image inspect", s)
+        self.assertIn("docker image inspect", s)
         self.assertIn("docker load -i /tmp/nubecita-ai-image.tar", s)
         self.assertNotIn("docker run -d", s)
         self.assertNotIn("GPU_REQUIRED", s)

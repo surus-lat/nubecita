@@ -1156,15 +1156,59 @@ async def _proxy(path: str, request: Request):
     if not key:
         return _openai_error(401, "API key requerida", "authentication_error", "invalid_api_key")
 
-    # Instancia de una sola organización: la API key es globalmente única e
-    # identifica el endpoint.  El dominio público es el de la instancia.
-    key_hash = ai_spec.hash_api_key(key)
+    # Auth del proxy (cambio 22/12): dos caminos, en este orden.
+    # 1) Token de usuario NATIVO de la plataforma (tabla user_tokens) con el
+    #    scope 'ai'.  El endpoint se elige por header x-nubecita-ai-endpoint o
+    #    por el campo model (id o nombre).  Los endpoints nuevos NO llevan
+    #    API key propia.
+    # 2) API key legacy del endpoint (hash globalmente único): endpoints
+    #    creados antes de este cambio.
+    sel_header = (request.headers.get("x-nubecita-ai-endpoint") or "").strip()
+    sel_model = ""
+    if not sel_header:
+        try:
+            _preview = await request.json()
+            if isinstance(_preview, dict):
+                sel_model = str(_preview.get("model") or "").strip()
+        except Exception:
+            sel_model = ""
+    key_h = ai_spec.hash_api_key(key)
+    user_row = None
+    row = None
     with m.db() as c:
-        row = c.execute(
-            "SELECT * FROM ai_endpoints WHERE api_key_hash=? AND status!='deleted'",
-            (key_hash,),
+        user_row = c.execute(
+            "SELECT ut.scopes FROM user_tokens ut"
+            " JOIN users u ON u.username = ut.username"
+            " WHERE ut.token_hash = ? AND u.role = 'client'",
+            (key_h,),
         ).fetchone()
-    if not row:
+        if user_row is not None:
+            sel = sel_header or sel_model
+            if sel:
+                row = c.execute(
+                    "SELECT * FROM ai_endpoints"
+                    " WHERE (id = ? OR name = ?) AND status != 'deleted'",
+                    (sel, sel),
+                ).fetchone()
+        else:
+            row = c.execute(
+                "SELECT * FROM ai_endpoints WHERE api_key_hash = ? AND status != 'deleted'",
+                (key_h,),
+            ).fetchone()
+    if user_row is not None:
+        try:
+            scopes = json.loads(user_row["scopes"] or "[]")
+        except Exception:
+            scopes = []
+        if not isinstance(scopes, list) or "ai" not in scopes:
+            return _openai_error(403, "El token de usuario no tiene el scope 'ai'",
+                                 "permission_error", "scope_denied")
+        if not row:
+            return _openai_error(404, "Endpoint AI no encontrado: pasá el header"
+                                      " x-nubecita-ai-endpoint o el campo model con el"
+                                      " id o nombre del endpoint",
+                                 "invalid_request_error", "endpoint_not_found")
+    elif not row:
         return _openai_error(401, "API key inválida", "authentication_error", "invalid_api_key")
     row = dict(row)
     if row["status"] != "running":
@@ -1392,7 +1436,9 @@ async def _create_impl(body: EndpointCreate, client: dict):
         autostop = spec.autostop_minutes or DEFAULT_AUTOSTOP_MINUTES
 
     endpoint_id = _new_id()
-    key = ai_spec.new_api_key()
+    # 22/12: los endpoints NO generan API key propia — el proxy se autentica
+    # con tokens de usuario nativos (scope 'ai').  Las keys legacy de endpoints
+    # existentes siguen funcionando (hash en la fila).
     now = _now()
     # El disco se dimensiona desde el tamaño REAL del artefacto (pico del
     # flujo docker-save ~3x + base); ver _min_disk_gib_for_artifact.
@@ -1410,7 +1456,7 @@ async def _create_impl(body: EndpointCreate, client: dict):
                 (endpoint_id, client["id"], name, spec.id, spec.image, spec.engine,
                  spec.model, spec.api, spec.port, spec.cpu, spec.ram_mb,
                  effective_disk,
-                 spec.gpu, spec.gpu_model, ai_spec.hash_api_key(key), autostop, now, now),
+                 spec.gpu, spec.gpu_model, "", autostop, now, now),
             )
     except Exception as e:
         if "UNIQUE" in str(e):
@@ -1435,7 +1481,7 @@ async def _create_impl(body: EndpointCreate, client: dict):
     if adopted:
         with m.db() as c:
             fresh = c.execute("SELECT * FROM ai_endpoints WHERE id=?", (endpoint_id,)).fetchone()
-        return _serialize(dict(fresh), include_key=key)
+        return _serialize(dict(fresh))
 
     # Reservar y crear la VM GPU existente de nubecita.  POST /vm aplica cuota,
     # saldo, placement y GPU; el engine se arranca dentro de ella por cloud-init.
@@ -1487,7 +1533,7 @@ async def _create_impl(body: EndpointCreate, client: dict):
 
     with m.db() as c:
         fresh = c.execute("SELECT * FROM ai_endpoints WHERE id=?", (endpoint_id,)).fetchone()
-    return _serialize(dict(fresh), include_key=key)
+    return _serialize(dict(fresh))
 
 
 async def _list_impl(client: dict):

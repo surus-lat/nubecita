@@ -2537,24 +2537,43 @@ async def _gpu_health(node_id: str = "") -> dict:
 
 
 async def gpu_inventory() -> list:
-    """Inventario live de GPUs: [{addr, name, model, iommu, in_use_by: vmid|mapping|None}].
+    """Inventario live de GPUs de todos los nodos.
 
-    En uso = alguna QEMU la tiene como hostpci (directo o vía mapping).
-    `model` es un nombre amigable para la UI (ej. "RTX A5000") derivado del
-    device_name de PVE; si no se reconoce, se usa el device PCI.
-    La UI NUNCA muestra la info de ocupación; se usa solo al crear.
-    W2.5: usa driver del nodo pve-1 (único con GPUs actualmente).
+    Proxmox no es el único origen: los agentes de barrio anuncian su hardware
+    por heartbeat. La ocupación se enriquece con el worker de salud cuando
+    existe; la UI nunca muestra ocupación, sólo se usa al crear.
     """
-    drv = _driver_for_node("pve-1")
+    out = []
     try:
-        inv = await drv.gpu_inventory()
-    except drivers.DriverError:
-        return []
-    # Enriquecer con _gpu_health (estado eléctrico via worker)
+        with db() as c:
+            nodes = [dict(r) for r in c.execute(
+                "SELECT id, kind, status FROM nodes WHERE status != 'disabled'"
+            )]
+    except Exception:
+        nodes = [{"id": "pve-1", "kind": "pve"}]
+
+    if not nodes:
+        nodes = [{"id": "pve-1", "kind": "pve"}]
+
     health = await _gpu_health()
-    for g in inv:
-        g["dead"] = health.get(g.get("addr", ""), {}).get("alive", True) is False
-    return inv
+    for node in nodes:
+        try:
+            drv = _driver_for_node(node["id"])
+        except Exception:
+            continue
+        try:
+            inv = await drv.gpu_inventory()
+        except (AttributeError, NotImplementedError, drivers.DriverError):
+            continue
+        except Exception:
+            continue
+        for g in inv:
+            item = dict(g)
+            item.setdefault("node_id", node["id"])
+            item.setdefault("passthrough_ready", True)
+            item["dead"] = health.get(item.get("addr", ""), {}).get("alive", True) is False
+            out.append(item)
+    return out
 
 
 def _gpu_pick_order(free: list, prefer_model: str) -> list:
@@ -2865,7 +2884,10 @@ async def gpus_available():
     si no queda ninguna, el create responde 409 y eso es el aviso.
     """
     inv = await gpu_inventory()
-    models = sorted({g["model"] for g in inv if g["model"] and not g.get("dead")})
+    models = sorted({
+        g["model"] for g in inv
+        if g["model"] and not g.get("dead") and g.get("passthrough_ready", True)
+    })
     return models
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -3738,7 +3760,8 @@ def _nodes_admin_view() -> list:
         inv_rows = {
             r["node_id"]: dict(r)
             for r in c.execute(
-                "SELECT node_id, owner_active, owner_reason, last_seen FROM agent_inventory"
+                "SELECT node_id, owner_active, owner_reason, last_seen, "
+                "free_capacity_json FROM agent_inventory"
             )
         }
     for n in rows:
@@ -3754,6 +3777,18 @@ def _nodes_admin_view() -> list:
         inv = inv_rows.get(n["id"], {})
         n["owner_active"] = bool(inv.get("owner_active", 0))
         n["owner_reason"] = inv.get("owner_reason", "")
+        try:
+            free = json.loads(inv.get("free_capacity_json") or "{}")
+        except Exception:
+            free = {}
+        gpu_inventory = free.get("gpus") or []
+        n["gpu_inventory"] = gpu_inventory
+        n["gpu_passthrough"] = sum(
+            1 for g in gpu_inventory if g.get("passthrough_ready") is True
+        )
+        n["gpu_pending"] = sum(
+            1 for g in gpu_inventory if g.get("passthrough_ready") is False
+        )
         n["tunnel_connected"] = tunnel_manager.has_node(n["id"])
         out.append(n)
     return out
@@ -4431,6 +4466,8 @@ class AgentHeartbeatBody(BaseModel):
     owner_reason: str = ""        # "idle_off" | "schedule" | "manual"
     # Issue #15: telemetría GPU viva (utilization, VRAM, temperatura)
     gpu_metrics: list = []
+    # Snapshot liviano de capacidades que cambia entre heartbeats (GPU/VFIO).
+    capabilities: dict = {}
 
 
 @app.post("/agent/heartbeat")
@@ -4513,8 +4550,28 @@ async def agent_heartbeat(body: AgentHeartbeatBody, agent: dict = Depends(_agent
              node_id)
         )
 
-        # Actualizar last_seen del nodo también
-        c.execute("UPDATE nodes SET last_seen=datetime('now') WHERE id=?", (node_id,))
+        gpu_count = len(body.gpus)
+        cap_json = None
+        if body.capabilities:
+            row = c.execute(
+                "SELECT capabilities_json FROM nodes WHERE id=?", (node_id,)
+            ).fetchone()
+            try:
+                caps = json.loads(row[0] or "{}") if row else {}
+            except Exception:
+                caps = {}
+            caps.update(body.capabilities)
+            cap_json = json.dumps(caps)
+        if cap_json is not None:
+            c.execute(
+                "UPDATE nodes SET last_seen=datetime('now'), gpus=?, capabilities_json=? WHERE id=?",
+                (gpu_count, cap_json, node_id),
+            )
+        else:
+            c.execute(
+                "UPDATE nodes SET last_seen=datetime('now'), gpus=? WHERE id=?",
+                (gpu_count, node_id),
+            )
 
     # W6: Si owner_active=True y el nodo es shared, procesar preempción
     # Esto encola comandos suspend para VMs interrumpibles running

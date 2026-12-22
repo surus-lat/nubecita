@@ -41,7 +41,8 @@ def run_test(wt, test_file, name, failures, skipped):
         skipped.append(f"{name}: archivo no existe")
         return
     python = get_python()
-    r = subprocess.run([python, path], capture_output=True, text=True, cwd=wt, timeout=120)
+    env = dict(os.environ, PYTHONPATH=wt)
+    r = subprocess.run([python, path], capture_output=True, text=True, cwd=wt, timeout=120, env=env)
     if r.returncode != 0:
         failures.append(f"{name}: {(r.stdout + r.stderr).strip()[-500:]}")
     else:
@@ -253,7 +254,8 @@ def check_unittest_main_placement(wt, failures):
 
         # Correr el test y verificar que corre >= test_count tests
         python = get_python()
-        r = subprocess.run([python, path], capture_output=True, text=True, cwd=wt, timeout=120)
+        env = dict(os.environ, PYTHONPATH=wt)
+        r = subprocess.run([python, path], capture_output=True, text=True, cwd=wt, timeout=120, env=env)
         output = r.stdout + r.stderr
         # Buscar "Ran N tests"
         import re as re_mod

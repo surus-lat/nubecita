@@ -272,7 +272,7 @@ def _ai_vm_user_data(spec: ai_spec.ImageSpec, artifact_url: str = "",
         lines += [
             "rm -f /etc/cloud/cloud.cfg.d/99-disable-network-config.cfg",
             "[ -s /etc/machine-id ] || head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \\n' > /etc/machine-id",
-            "NIC=$(ls /sys/class/net/ 2>/dev/null | grep -vx lo | head -1 || true)",
+            "NIC=$(ls /sys/class/net/ 2>/dev/null | grep -vE '^(lo|docker0|veth.*|br-.*|lxc.*|tun.*|zt.*|virbr.*|docker_gwbridge.*)$' | head -1 || true)",
             '[ -n "$NIC" ] || NIC=eth0',
             "NETFILE=/etc/systemd/network/10-nubecita.network",
             "rm -f $NETFILE /etc/systemd/network/10-eth0.network",

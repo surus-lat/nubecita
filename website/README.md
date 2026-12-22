@@ -11,7 +11,7 @@ en `/consola`. Se deploya con el mismo hook post-receive que el backend (sin dep
   (React/Babel por CDN). No editar `support.js`.
 - "Ingresar" lleva a `/consola`; el login de la consola tiene "Conocé nubecita" → `/`.
 - Si `website/public/index.html` no está deployado, `/` cae a la consola (nada se rompe).
-- Test: `test_site.py` (corre en `ci/check.py`).
+- Test: `tests/test_site.py` (corre en `ci/check.py`).
 
 ## Identidad (Minka 3b · Vivid Textile Band)
 

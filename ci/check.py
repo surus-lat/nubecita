@@ -36,12 +36,13 @@ def get_python():
 
 def run_test(wt, test_file, name, failures, skipped):
     """Corre un test y registra el resultado."""
-    path = os.path.join(wt, test_file)
+    path = os.path.join(wt, "tests", test_file)
     if not os.path.exists(path):
         skipped.append(f"{name}: archivo no existe")
         return
     python = get_python()
-    r = subprocess.run([python, path], capture_output=True, text=True, cwd=wt, timeout=120)
+    env = dict(os.environ, PYTHONPATH=wt)
+    r = subprocess.run([python, path], capture_output=True, text=True, cwd=wt, timeout=120, env=env)
     if r.returncode != 0:
         failures.append(f"{name}: {(r.stdout + r.stderr).strip()[-500:]}")
     else:
@@ -191,7 +192,8 @@ def check_unittest_main_placement(wt, failures):
     """
     import ast
 
-    for fn in sorted(os.listdir(wt)):
+    tests_dir = os.path.join(wt, "tests")
+    for fn in sorted(os.listdir(tests_dir)):
         if not fn.startswith("test_") or not fn.endswith(".py"):
             continue
         path = os.path.join(wt, fn)
@@ -252,7 +254,8 @@ def check_unittest_main_placement(wt, failures):
 
         # Correr el test y verificar que corre >= test_count tests
         python = get_python()
-        r = subprocess.run([python, path], capture_output=True, text=True, cwd=wt, timeout=120)
+        env = dict(os.environ, PYTHONPATH=wt)
+        r = subprocess.run([python, path], capture_output=True, text=True, cwd=wt, timeout=120, env=env)
         output = r.stdout + r.stderr
         # Buscar "Ran N tests"
         import re as re_mod

@@ -5,16 +5,16 @@ on:
   pull_request:
     paths:
       - "website/**"
-      - "test_site.py"
+      - "tests/test_site.py"
       - "web/index.html"
-      - "test_console_ai_ux.py"
+      - "tests/test_console_ai_ux.py"
   push:
     branches: [main]
     paths:
       - "website/**"
-      - "test_site.py"
+      - "tests/test_site.py"
       - "web/index.html"
-      - "test_console_ai_ux.py"
+      - "tests/test_console_ai_ux.py"
 
 jobs:
   test-site:
@@ -30,6 +30,6 @@ jobs:
       - name: Install deps
         run: pip install -r requirements.txt
       - name: Run AI endpoint UX tests
-        run: python3 test_console_ai_ux.py
+        run: python3 tests/test_console_ai_ux.py
       - name: Run site tests
-        run: python3 test_site.py
+        run: python3 tests/test_site.py

@@ -108,8 +108,7 @@ cli/nubecita.py           CLI de la plataforma
 worker/inject_worker.py   worker HTTP en el host (claves SSH, límites de tmpfs)
 gateway/                  scripts del gateway SSH (dispatch + salto a la VM)
 ci/check.py               gate de CI (py_compile + node --check + bash -n)
-test_tickets.py           tests e2e de la ticketera (DB aislada, no toca producción)
-test_site.py              tests del sitio único (landing, consola, allowlist de assets)
+tests/                     suite de tests (sitio, ticketera, agentes, AI endpoints, ratchets)
 assets/                   logos institucionales (UNRN, SURUS) y símbolo de la marca
 ```
 
@@ -182,7 +181,7 @@ Antes de pushear, corré el gate local:
 
 ```bash
 python3 ci/check.py
-python3 test_tickets.py      # tests de la ticketera, con DB aislada
+python3 tests/test_tickets.py  # tests de la ticketera, con DB aislada
 ```
 
 Los cambios de la documentación de la API dentro de la app viven en `renderApi()` de

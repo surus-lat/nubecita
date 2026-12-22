@@ -404,7 +404,7 @@ def _ai_vm_user_data(spec: ai_spec.ImageSpec, artifact_url: str = "",
         if spec.verify:
             guard += (f" && docker run --rm --entrypoint /bin/sh {iq} "
                       f"-c {shlex.quote(spec.verify)} >/dev/null 2>&1")
-        lines += [f"if ! {guard}; then"] + fetch + ["fi"]
+        lines += [f"if ! ({guard}); then"] + fetch + ["fi"]
     else:
         lines += [
             f"if ! docker image inspect {image} >/dev/null 2>&1; then docker pull {image}; fi",

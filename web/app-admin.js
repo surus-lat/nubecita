@@ -38,6 +38,8 @@ function adminHtml(){
           <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:end">
             <div><label style="display:block;font-size:12px">Clase del equipo</label>
               <select id="enClass"><option value="dedicated">Dedicado (servidor 24/7)</option><option value="shared">Compartido (workstation / PC)</option></select></div>
+            <div><label style="display:block;font-size:12px">Hardware</label>
+              <label style="display:block;font-size:12px;margin-top:6px;white-space:nowrap"><input type="checkbox" id="enGpu"> Integrar GPU NVIDIA (Linux, preserva video)</label></div>
             <div><label style="display:block;font-size:12px">Horario libre (opcional, compartida)</label>
               <input id="enSched" placeholder="19:00-08:00" style="width:140px"></div>
             <div><label style="display:block;font-size:12px">Nota / etiqueta</label>
@@ -552,7 +554,7 @@ async function renderNodes(){
       <td style="font-size:12px">${fmt(a.cpu,n.capacity_cpu)}</td>
       <td style="font-size:12px">${fmt(Math.round((a.ram_mb||0)/1024),n.capacity_ram_mb?Math.round(n.capacity_ram_mb/1024):null)} G</td>
       <td style="font-size:12px">${fmt(a.disk_gb,n.capacity_disk_gb)} G</td>
-      <td style="font-size:12px">${n.gpus||0}</td>
+      <td style="font-size:12px">${n.gpu_pending?`${n.gpu_passthrough||0}/${n.gpus||0} listas<br><span class="muted" title="${esc((n.gpu_inventory||[]).map(g=>`${g.model||"GPU"}: ${g.passthrough_ready?"lista para VM":(g.passthrough_blocker||"pendiente de VFIO")}`).join(" · "))}">${n.gpu_pending} en preparación VFIO</span>`:(n.gpus||0)}</td>
       <td class="muted" style="font-size:12px">${esc(n.last_seen||"—")}</td>
       <td style="white-space:nowrap;text-align:right">
         <button class="ghost sm" onclick="probeNode('${esc(n.id)}',this)" title="Consultar backend">Probar</button>
@@ -592,12 +594,15 @@ async function generateEnrollToken(btn){
     const r=await api("/admin/agent-tokens","POST",{ttl_seconds:86400},"admin");
     const srv=location.origin;
     const schedFlag=sched?` --schedule "${sched}"`:"";
-    const shCmd=`curl -fsSL ${srv}/install/agent.sh | bash -s -- --server ${srv} --token ${r.token} --class ${cls}${schedFlag}`;
+    const gpu=!!$("#enGpu")?.checked;
+    const gpuFlag=gpu?" --gpu-passthrough":"";
+    const shCmd=`curl -fsSL ${srv}/install/agent.sh | bash -s -- --server ${srv} --token ${r.token} --class ${cls}${schedFlag}${gpuFlag}`;
     const psCmd=`irm ${srv}/install/agent.ps1 -OutFile install-agent.ps1; .\install-agent.ps1 -Server ${srv} -Token ${r.token} -NodeClass ${cls}`;
     if(out)out.innerHTML=`
       <div class="msg ok" style="margin-bottom:8px">Token de un solo uso válido por 24h: <code>${esc(r.token)}</code></div>
       <div class="hint">Linux / macOS (instalador completo):</div>
       <pre class="mono" style="padding:10px;border-radius:8px;background:#111;color:#eee;overflow-x:auto;font-size:12px">${esc(shCmd)}</pre>
+      ${gpu?'<div class="hint mt">La opción GPU prepara IOMMU/VFIO y conserva el video local en una GPU integrada con salida conectada; la NVIDIA queda para VMs. Si no hay video de respaldo, el instalador se detiene para no dejar el equipo sin pantalla. Tras configurar, hay que reiniciar el host.</div>':''}
       <div class="hint mt">Windows PowerShell:</div>
       <pre class="mono" style="padding:10px;border-radius:8px;background:#111;color:#eee;overflow-x:auto;font-size:12px">${esc(psCmd)}</pre>`;
   }catch(e){errT(e.message);}

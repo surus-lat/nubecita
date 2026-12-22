@@ -212,11 +212,16 @@ class AgentDriver:
         await self._wait_ack(cmd_id)
 
     async def ensure_gone(self, vmid: int, kind: str = "") -> None:
-        """Garantiza que la VM no existe."""
-        # Primero verificar si existe
-        exists = await self.exists_map()
-        if str(vmid) not in exists:
-            return  # Ya no existe
+        """Garantiza que la VM no existe.
+
+        El inventario del heartbeat no es una precondición fiable: el
+        servidor filtra VMIDs que ya no tienen resource activo y un
+        heartbeat puede llegar entre el alta y la baja de ese resource.
+        Si hubo al menos un heartbeat, enviar siempre el delete: el agente
+        lo ejecuta de forma idempotente y así no quedan VMs huérfanas.
+        """
+        if not self._get_last_heartbeat():
+            return
 
         cmd_id = self._enqueue_command("delete", {"vmid": vmid})
         await self._wait_ack(cmd_id)
@@ -231,16 +236,25 @@ class AgentDriver:
 
         cap = json.loads(hb.get("free_capacity_json") or "{}")
         gpus = cap.get("gpus", [])
-        return [g for g in gpus if g.get("in_use_by") is None]
+        return [
+            g for g in gpus
+            if g.get("in_use_by") is None and g.get("passthrough_ready", True)
+        ]
 
     async def gpu_inventory(self) -> list:
-        """Inventario completo de GPUs."""
+        """Inventario completo de GPUs, incluidas las pendientes de VFIO."""
         hb = self._get_last_heartbeat()
         if not hb:
             return []
 
         cap = json.loads(hb.get("free_capacity_json") or "{}")
-        return cap.get("gpus", [])
+        out = []
+        for g in cap.get("gpus", []):
+            item = dict(g)
+            item.setdefault("node_id", self.node_id)
+            item.setdefault("passthrough_ready", True)
+            out.append(item)
+        return out
 
     async def claim_gpu(self, prefer_model: str = "") -> dict:
         """Reserva una GPU vía el agente."""

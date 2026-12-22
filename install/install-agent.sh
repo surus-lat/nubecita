@@ -2,7 +2,7 @@
 # Instalador multiplataforma de nubecita-agent (Linux x86_64/arm64 y macOS).
 # Uso:
 #   curl -fsSL https://tu-nubecita/install-agent.sh | bash -s -- \
-#     --server https://tu-nubecita --token TOKEN [--class dedicated|shared] [--schedule "19:00-08:00"] [--bootstrap] [--gpu-passthrough]
+#     --server https://tu-nubecita --token TOKEN [--class dedicated|shared] [--schedule "19:00-08:00"] [--bootstrap] [--gpu-passthrough|--gpu-passthrough-headless]
 set -euo pipefail
 
 SERVER=""
@@ -15,6 +15,7 @@ ADVERTISE_HOST=""
 NO_SERVICE=0
 BOOTSTRAP=0
 GPU_PASSTHROUGH=0
+GPU_FORCE_ACTIVE_DISPLAY=0
 GPU_OPTOUT=0
 BASE_IMAGE_URL="https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img"
 SUMS_URL="${BASE_IMAGE_URL%/*}/SHA256SUMS"
@@ -30,13 +31,15 @@ while [[ $# -gt 0 ]]; do
     --advertise-host) ADVERTISE_HOST="$2"; shift 2 ;;
     --bootstrap) BOOTSTRAP=1; shift ;;
     --gpu-passthrough) GPU_PASSTHROUGH=1; shift ;;
+    --gpu-passthrough-headless) GPU_PASSTHROUGH=1; GPU_FORCE_ACTIVE_DISPLAY=1; shift ;;
     --no-gpu-passthrough) GPU_OPTOUT=1; shift ;;
     --base-image-url) BASE_IMAGE_URL="$2"; SUMS_URL="${BASE_IMAGE_URL%/*}/SHA256SUMS"; shift 2 ;;
     --no-service) NO_SERVICE=1; shift ;;
     -h|--help)
-      echo "Uso: $0 --server URL [--token TOKEN] [--class dedicated|shared] [--schedule HH:MM-HH:MM] [--idle-seconds N] [--runtime auto|qemu|fake] [--bootstrap] [--gpu-passthrough] [--base-image-url URL] [--no-service]"
+      echo "Uso: $0 --server URL [--token TOKEN] [--class dedicated|shared] [--schedule HH:MM-HH:MM] [--idle-seconds N] [--runtime auto|qemu|fake] [--bootstrap] [--gpu-passthrough|--gpu-passthrough-headless] [--base-image-url URL] [--no-service]"
       echo "Con --bootstrap (Linux) se instalan dependencias y la imagen base Ubuntu noble antes del enroll."
       echo "Con --gpu-passthrough se integra la GPU NVIDIA presente para VMs (IOMMU/VFIO)."
+      echo "Con --gpu-passthrough-headless se fuerza aunque maneje el monitor local (puede dejar el equipo sin video)."
       echo "--bootstrap detecta la GPU NVIDIA y activa --gpu-passthrough salvo --no-gpu-passthrough."
       exit 0
       ;;
@@ -210,7 +213,11 @@ chmod 755 "${BIN_DIR}/nubecita-agent"
 
 if [[ "$GPU_PASSTHROUGH" -eq 1 ]]; then
   next "Integrando GPU NVIDIA para VMs (IOMMU/VFIO)"
-  if ! as_root "${BIN_DIR}/nubecita-agent" setup-gpu --apply; then
+  gpu_setup_args=(setup-gpu --apply)
+  if [[ "$GPU_FORCE_ACTIVE_DISPLAY" -eq 1 ]]; then
+    gpu_setup_args+=(--force-active-display)
+  fi
+  if ! as_root "${BIN_DIR}/nubecita-agent" "${gpu_setup_args[@]}"; then
     echo "No se pudo preparar la GPU. El resto del nodo puede seguir, pero no se anunciará como asignable." >&2
     exit 1
   fi

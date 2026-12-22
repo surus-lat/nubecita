@@ -38,8 +38,8 @@ while [[ $# -gt 0 ]]; do
     -h|--help)
       echo "Uso: $0 --server URL [--token TOKEN] [--class dedicated|shared] [--schedule HH:MM-HH:MM] [--idle-seconds N] [--runtime auto|qemu|fake] [--bootstrap] [--gpu-passthrough|--gpu-passthrough-headless] [--base-image-url URL] [--no-service]"
       echo "Con --bootstrap (Linux) se instalan dependencias y la imagen base Ubuntu noble antes del enroll."
-      echo "Con --gpu-passthrough se integra la GPU NVIDIA presente para VMs (IOMMU/VFIO)."
-      echo "Con --gpu-passthrough-headless se fuerza aunque maneje el monitor local (puede dejar el equipo sin video)."
+      echo "Con --gpu-passthrough se integra la GPU NVIDIA para VMs (IOMMU/VFIO) y se preserva el video local en una iGPU con salida conectada."
+      echo "Con --gpu-passthrough-headless se fuerza sin video de respaldo (sólo para equipos sin pantalla)."
       echo "--bootstrap detecta la GPU NVIDIA y activa --gpu-passthrough salvo --no-gpu-passthrough."
       exit 0
       ;;

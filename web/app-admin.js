@@ -39,7 +39,7 @@ function adminHtml(){
             <div><label style="display:block;font-size:12px">Clase del equipo</label>
               <select id="enClass"><option value="dedicated">Dedicado (servidor 24/7)</option><option value="shared">Compartido (workstation / PC)</option></select></div>
             <div><label style="display:block;font-size:12px">Hardware</label>
-              <label style="display:block;font-size:12px;margin-top:6px;white-space:nowrap"><input type="checkbox" id="enGpu"> Integrar GPU NVIDIA (Linux)</label></div>
+              <label style="display:block;font-size:12px;margin-top:6px;white-space:nowrap"><input type="checkbox" id="enGpu"> Integrar GPU NVIDIA (Linux, preserva video)</label></div>
             <div><label style="display:block;font-size:12px">Horario libre (opcional, compartida)</label>
               <input id="enSched" placeholder="19:00-08:00" style="width:140px"></div>
             <div><label style="display:block;font-size:12px">Nota / etiqueta</label>
@@ -602,7 +602,7 @@ async function generateEnrollToken(btn){
       <div class="msg ok" style="margin-bottom:8px">Token de un solo uso válido por 24h: <code>${esc(r.token)}</code></div>
       <div class="hint">Linux / macOS (instalador completo):</div>
       <pre class="mono" style="padding:10px;border-radius:8px;background:#111;color:#eee;overflow-x:auto;font-size:12px">${esc(shCmd)}</pre>
-      ${gpu?'<div class="hint mt">La opción GPU instala prerrequisitos, detecta la NVIDIA y prepara IOMMU/VFIO. Si cambia el kernel cmdline, hay que reiniciar el host para activar el passthrough.</div>':''}
+      ${gpu?'<div class="hint mt">La opción GPU prepara IOMMU/VFIO y conserva el video local en una GPU integrada con salida conectada; la NVIDIA queda para VMs. Si no hay video de respaldo, el instalador se detiene para no dejar el equipo sin pantalla. Tras configurar, hay que reiniciar el host.</div>':''}
       <div class="hint mt">Windows PowerShell:</div>
       <pre class="mono" style="padding:10px;border-radius:8px;background:#111;color:#eee;overflow-x:auto;font-size:12px">${esc(psCmd)}</pre>`;
   }catch(e){errT(e.message);}

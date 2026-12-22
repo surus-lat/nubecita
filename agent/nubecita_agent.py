@@ -154,7 +154,11 @@ def _lspci_gpu_model(addr: str) -> str:
     m = re.search(r"NVIDIA Corporation\s+(.+)", out)
     if m:
         return re.sub(r"\s*\[[0-9a-fA-F:]+\].*$", "", m.group(1)).strip()
-    return ""
+    m = re.search(
+        r"^\S+\s+[^:]+:\s*(.+?)\s*\[[0-9a-fA-F]{4}:[0-9a-fA-F]{4}\](?:\s|$)",
+        out,
+    )
+    return m.group(1).strip() if m else ""
 
 
 def _pci_driver_name(dev_path: Path) -> str:
@@ -196,20 +200,18 @@ def _gpu_passthrough_state(addr: str, driver: str, group: str,
     return True, ""
 
 
-def _gpu_drives_active_display(addr: str, sysfs_root: Optional[Path] = None) -> bool:
-    """True si esta PCI maneja una salida DRM conectada y activa.
-
-    En laptops Optimus es habitual que Intel dibuje el escritorio y la GPU
-    NVIDIA esté libre. Si en cambio la NVIDIA está manejando un monitor, no
-    hay que desligarla de su driver en caliente ni en el próximo boot.
-    """
+def _display_outputs_for_addr(addr: str,
+                              sysfs_root: Optional[Path] = None) -> list[dict]:
+    """Salidas DRM de una PCI, con estado de conector y uso actual."""
     root = sysfs_root or NUBECITA_SYSFS_ROOT
     drm = root / "class" / "drm"
     target = _normalize_pci_addr(addr)
+    out = []
+    seen = set()
     try:
         cards = list(drm.glob("card[0-9]*"))
     except Exception:
-        return False
+        return out
     for card in cards:
         try:
             card_dev = _normalize_pci_addr(Path(os.path.realpath(card / "device")).name)
@@ -220,11 +222,29 @@ def _gpu_drives_active_display(addr: str, sysfs_root: Optional[Path] = None) -> 
         connectors = list(card.glob(f"{card.name}-*"))
         connectors += list(drm.glob(f"{card.name}-*"))
         for conn in connectors:
-            status = _read_sysfs_value(conn / "status")
-            enabled = _read_sysfs_value(conn / "enabled")
-            if status == "connected" and enabled == "enabled":
-                return True
-    return False
+            key = os.path.realpath(conn)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append({
+                "connector": conn.name,
+                "status": _read_sysfs_value(conn / "status"),
+                "enabled": _read_sysfs_value(conn / "enabled"),
+            })
+    return out
+
+
+def _gpu_drives_active_display(addr: str, sysfs_root: Optional[Path] = None) -> bool:
+    """True si la GPU maneja (o puede volver a manejar) una salida local.
+
+    ``status`` puede variar por hotplug y ``enabled`` por DPMS. Cualquiera de
+    las dos señales alcanza para no arriesgar una desconexión en caliente o un
+    reboot sin video.
+    """
+    return any(
+        o["status"] == "connected" or o["enabled"] == "enabled"
+        for o in _display_outputs_for_addr(addr, sysfs_root)
+    )
 
 
 def _detect_gpus_sysfs(sysfs_root: Optional[Path] = None) -> list[dict]:
@@ -1917,13 +1937,79 @@ def _nvidia_pci_functions() -> list[dict]:
         if base_class not in (0x03, 0x04):
             continue
         device_id = _read_sysfs_value(dev / "device", "0x0000").replace("0x", "").lower()
+        addr = _normalize_pci_addr(dev.name)
         out.append({
-            "addr": _normalize_pci_addr(dev.name),
+            "addr": addr,
             "id": f"10de:{device_id}",
             "class": base_class,
             "driver": _pci_driver_name(dev),
+            "path": str(dev),
+            "model": _lspci_gpu_model(addr) or "NVIDIA GPU",
         })
     return out
+
+
+def _pci_display_functions(sysfs_root: Optional[Path] = None) -> list[dict]:
+    """Todas las controladoras de video PCI (para elegir video de respaldo)."""
+    root = sysfs_root or NUBECITA_SYSFS_ROOT
+    devices_dir = root / "bus" / "pci" / "devices"
+    out = []
+    try:
+        devices = sorted(devices_dir.iterdir())
+    except Exception:
+        return out
+    for dev in devices:
+        pci_class = _read_sysfs_value(dev / "class")
+        try:
+            base_class = int(pci_class, 16) >> 16
+        except ValueError:
+            continue
+        if base_class != 0x03:
+            continue
+        vendor = _read_sysfs_value(dev / "vendor")
+        device_id = _read_sysfs_value(dev / "device", "0x0000").replace("0x", "").lower()
+        out.append({
+            "addr": _normalize_pci_addr(dev.name),
+            "vendor": vendor,
+            "device": device_id,
+            "driver": _pci_driver_name(dev),
+            "path": str(dev),
+            "model": _lspci_gpu_model(_normalize_pci_addr(dev.name)) or (
+                "GPU integrada" if vendor != "0x10de" else "NVIDIA GPU"
+            ),
+        })
+    return out
+
+
+def _video_fallback(sysfs_root: Optional[Path] = None) -> Optional[dict]:
+    """GPU no-NVIDIA con salida conectada para conservar el video local.
+
+    En una laptop Optimus buscamos la iGPU Intel/AMD y un conector conectado
+    (LVDS/eDP/HDMI). Al reservar la NVIDIA para VFIO, el escritorio queda en
+    esta GPU. Si no hay respaldo, el onboarding debe pedir modo headless en
+    vez de dejar el equipo sin salida de video.
+    """
+    for f in _pci_display_functions(sysfs_root):
+        if f["vendor"] == "0x10de":
+            continue
+        known_driver = f["driver"] in ("i915", "xe", "amdgpu", "radeon")
+        # Si el firmware dejó la iGPU en un driver genérico, igual podemos
+        # usarla: agregamos i915/amdgpu al initramfs durante el setup.
+        firmware_igpu = (
+            f["vendor"] in ("0x8086", "0x1002")
+            and f["driver"] in ("", "simple-framebuffer", "simpledrm", "vesa", "efifb")
+        )
+        if not (known_driver or firmware_igpu):
+            continue
+        outputs = [
+            o for o in _display_outputs_for_addr(f["addr"], sysfs_root)
+            if o["status"] == "connected"
+        ]
+        if outputs:
+            enabled = [o for o in outputs if o["enabled"] == "enabled"]
+            chosen = enabled[0] if enabled else outputs[0]
+            return {**f, "connector": chosen["connector"]}
+    return None
 
 
 def _iommu_groups_present() -> bool:
@@ -2000,7 +2086,28 @@ def configure_gpu_passthrough(apply: bool = False,
         status["error"] = "no se detectó una GPU NVIDIA en PCI"
         return status
 
+    active_displays = [
+        f for f in functions
+        if f["driver"] in ("nouveau", "nvidia")
+        and _gpu_drives_active_display(f["addr"])
+    ]
+    fallback = _video_fallback()
+    status["video_fallback"] = fallback
+    if active_displays:
+        status["display_preserved"] = bool(fallback)
+
     if not apply:
+        if active_displays and fallback:
+            status["warnings"].append(
+                f"el video local quedará en {fallback['model']} "
+                f"({fallback['addr']}, {fallback['connector']}) al reservar "
+                "la NVIDIA para VMs"
+            )
+        elif active_displays:
+            status["warnings"].append(
+                "hay una salida activa en NVIDIA y no se detectó video de "
+                "respaldo; --apply no hará cambios salvo modo headless"
+            )
         status["ok"] = True
         return status
 
@@ -2013,32 +2120,39 @@ def configure_gpu_passthrough(apply: bool = False,
         status["error"] = "se requiere root; ejecutá: sudo nubecita-agent setup-gpu --apply"
         return status
 
-    active_displays = [
-        f for f in functions
-        if _pci_driver_name(Path(f["path"])) in ("nouveau", "nvidia")
-        and _gpu_drives_active_display(f["addr"])
-    ]
     if active_displays:
         names = ", ".join(f"{f['model']} ({f['addr']})" for f in active_displays)
-        if not allow_active_display:
+        if fallback:
+            status["display_preserved"] = True
+            status["warnings"].append(
+                "la GPU NVIDIA maneja una salida activa: " + names + ". "
+                f"El video local se conserva en {fallback['model']} "
+                f"({fallback['addr']}, {fallback['connector']}); al reiniciar "
+                "la NVIDIA queda reservada para VMs. Las salidas cableadas a la "
+                "NVIDIA dejan de tener señal, pero el panel/salida de la iGPU sigue activo."
+            )
+        elif not allow_active_display:
             status["ok"] = False
+            status["display_preserved"] = False
             status["error"] = (
                 "la GPU NVIDIA maneja una salida gráfica activa: " + names +
-                ". No se aplicaron cambios para no dejar el equipo sin video; "
-                "mové el escritorio a Intel/otra GPU y volvé a ejecutar setup-gpu --apply "
-                "(o usá --force-active-display si el equipo quedará headless)"
+                ". No se detectó otra GPU con salida conectada para preservar el "
+                "video local. Conectá el monitor a la GPU integrada y reintentá, "
+                "o usá --gpu-passthrough-headless si el equipo no necesita pantalla."
             )
             return status
-        status["warnings"].append(
-            "la GPU NVIDIA maneja una salida gráfica activa: " + names +
-            ". Se fuerza el passthrough: al reiniciar esa salida dejará de tener video "
-            "hasta que se configure otra GPU para el escritorio."
-        )
+        else:
+            status["display_preserved"] = False
+            status["warnings"].append(
+                "la GPU NVIDIA maneja una salida gráfica activa: " + names +
+                ". Se fuerza el passthrough sin video de respaldo: al reiniciar "
+                "esa salida dejará de tener señal (modo headless)."
+            )
 
-    vendor = _cpu_vendor()
-    if "GenuineIntel" in vendor:
+    vendor = _cpu_vendor().lower()
+    if "genuineintel" in vendor:
         iommu_arg = "intel_iommu=on"
-    elif "AuthenticAMD" in vendor:
+    elif "authenticamd" in vendor:
         iommu_arg = "amd_iommu=on"
     else:
         iommu_arg = ""
@@ -2069,7 +2183,12 @@ def configure_gpu_passthrough(apply: bool = False,
 
     initramfs_modules = Path("/etc/initramfs-tools/modules")
     if initramfs_modules.exists():
-        for mod in ("vfio", "vfio_iommu_type1", "vfio_pci"):
+        modules = ["vfio", "vfio_iommu_type1", "vfio_pci"]
+        if fallback and fallback.get("vendor") == "0x8086":
+            modules.insert(0, "i915")
+        elif fallback and fallback.get("vendor") == "0x1002":
+            modules.insert(0, "amdgpu")
+        for mod in modules:
             if _ensure_line(initramfs_modules, mod):
                 status["changes"].append(f"initramfs: {mod}")
 
@@ -2110,10 +2229,10 @@ def configure_gpu_passthrough(apply: bool = False,
     status["ok"] = True
     status["reboot_required"] = True
     status["next_step"] = (
-        "reiniciá el equipo; verificá `sudo nubecita-agent setup-gpu --json` "
-        "y que las GPUs queden en vfio-pci"
+        "reiniciá el equipo; el video local queda en la GPU integrada (si aplica) "
+        "y la NVIDIA queda ligada a vfio-pci para VMs"
     )
-    if not Path("/sys/firmware/acpi/tables/DMAR").exists() and "GenuineIntel" in vendor:
+    if not Path("/sys/firmware/acpi/tables/DMAR").exists() and "genuineintel" in vendor:
         status["warnings"].append(
             "no hay tabla DMAR visible; si tras reiniciar sigue sin IOMMU, habilitá VT-d en BIOS"
         )

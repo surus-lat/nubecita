@@ -97,6 +97,126 @@ class TestGpuSysfs(unittest.TestCase):
             (conn / "enabled").write_text("disabled\n")
             self.assertFalse(na._gpu_drives_active_display("0000:01:00.0", root))
 
+    def _fake_video_fn(self, root: Path, addr: str, vendor: str,
+                       driver: str, outputs: list[tuple[str, str, str]]):
+        """Crea una controladora PCI de video y sus conectores DRM."""
+        dev = root / "bus" / "pci" / "devices" / addr
+        dev.mkdir(parents=True)
+        (dev / "vendor").write_text(vendor + "\n")
+        (dev / "class").write_text("0x030000\n")
+        (dev / "device").write_text("0x0166\n")
+        drv = root / "fake-drivers" / driver
+        drv.mkdir(parents=True, exist_ok=True)
+        os.symlink(drv, dev / "driver")
+        card_name = "card" + str(len(list((root / "class" / "drm").glob("card[0-9]*"))))
+        card = root / "class" / "drm" / card_name
+        card.mkdir(parents=True)
+        os.symlink(dev, card / "device")
+        for suffix, status, enabled in outputs:
+            conn = root / "class" / "drm" / f"{card_name}-{suffix}"
+            conn.mkdir()
+            (conn / "status").write_text(status + "\n")
+            (conn / "enabled").write_text(enabled + "\n")
+        return dev
+
+    def test_video_fallback_detecta_igpu_con_panel_conectado(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._fake_video_fn(
+                root, "0000:00:02.0", "0x8086", "i915",
+                [("LVDS-1", "connected", "disabled")],
+            )
+            with mock.patch.object(na, "_lspci_gpu_model", return_value=""):
+                fallback = na._video_fallback(root)
+            self.assertIsNotNone(fallback)
+            self.assertEqual(fallback["addr"], "0000:00:02.0")
+            self.assertEqual(fallback["driver"], "i915")
+            self.assertEqual(fallback["connector"], "card0-LVDS-1")
+
+    def test_video_fallback_igpu_con_driver_de_firmware(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._fake_video_fn(
+                root, "0000:00:02.0", "0x8086", "simpledrm",
+                [("eDP-1", "connected", "enabled")],
+            )
+            fallback = na._video_fallback(root)
+            self.assertIsNotNone(fallback)
+            self.assertEqual(fallback["vendor"], "0x8086")
+            self.assertEqual(fallback["connector"], "card0-eDP-1")
+
+    def test_display_activo_no_depende_de_un_solo_campo_drm(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._fake_video_fn(
+                root, "0000:01:00.0", "0x10de", "nouveau",
+                [("VGA-2", "disconnected", "enabled")],
+            )
+            self.assertTrue(na._gpu_drives_active_display("0000:01:00.0", root))
+
+    def test_video_fallback_no_promete_video_sin_salida_conectada(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._fake_video_fn(
+                root, "0000:00:02.0", "0x8086", "i915",
+                [("LVDS-1", "disconnected", "disabled")],
+            )
+            self.assertIsNone(na._video_fallback(root))
+
+    def test_nvidia_functions_incluye_path_y_model(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._fake_pci(root)
+            with mock.patch.object(na, "NUBECITA_SYSFS_ROOT", root), \
+                 mock.patch.object(na, "_lspci_gpu_model", return_value=""):
+                funcs = na._nvidia_pci_functions()
+            self.assertTrue(funcs)
+            self.assertIn("path", funcs[0])
+            self.assertIn("model", funcs[0])
+
+    def test_setup_preserva_video_con_igpu_y_sigue_vfio(self):
+        funcs = [{"addr": "0000:01:00.0", "id": "10de:0de3", "class": 3,
+                  "driver": "nouveau", "path": "/fake", "model": "GT 635M"}]
+        fallback = {"addr": "0000:00:02.0", "vendor": "0x8086",
+                    "driver": "i915", "model": "Intel HD", "connector": "card1-LVDS-1"}
+        with mock.patch.object(na, "_nvidia_pci_functions", return_value=funcs), \
+             mock.patch.object(na, "gpu_setup_status", return_value={"gpus": []}), \
+             mock.patch.object(na, "_gpu_drives_active_display", return_value=True), \
+             mock.patch.object(na, "_video_fallback", return_value=fallback), \
+             mock.patch.object(na, "_cpu_vendor", return_value="genuineintel"), \
+             mock.patch.object(na.os, "geteuid", return_value=0), \
+             mock.patch.object(na.platform, "system", return_value="Linux"), \
+             mock.patch.object(na, "_write_if_changed", return_value=False) as m_write, \
+             mock.patch.object(na, "_ensure_line", return_value=False), \
+             mock.patch.object(na, "_run_root_step", return_value=(0, "")), \
+             mock.patch.object(na.shutil, "which", return_value=None):
+            report = na.configure_gpu_passthrough(apply=True)
+        self.assertTrue(report["ok"])
+        self.assertTrue(report["display_preserved"])
+        self.assertEqual(report["video_fallback"]["addr"], "0000:00:02.0")
+        self.assertTrue(any("video local se conserva" in w for w in report["warnings"]))
+        grub_writes = [
+            c for c in m_write.call_args_list
+            if "99-nubecita-gpu.cfg" in str(c.args[0])
+        ]
+        self.assertTrue(grub_writes)
+        self.assertIn("intel_iommu=on", grub_writes[0].args[1])
+
+    def test_setup_bloquea_si_no_hay_respaldo_de_video(self):
+        funcs = [{"addr": "0000:01:00.0", "id": "10de:0de3", "class": 3,
+                  "driver": "nouveau", "path": "/fake", "model": "GT 635M"}]
+        with mock.patch.object(na, "_nvidia_pci_functions", return_value=funcs), \
+             mock.patch.object(na, "gpu_setup_status", return_value={"gpus": []}), \
+             mock.patch.object(na, "_gpu_drives_active_display", return_value=True), \
+             mock.patch.object(na, "_video_fallback", return_value=None), \
+             mock.patch.object(na.os, "geteuid", return_value=0), \
+             mock.patch.object(na.platform, "system", return_value="Linux"):
+            report = na.configure_gpu_passthrough(apply=True)
+        self.assertFalse(report["ok"])
+        self.assertFalse(report["display_preserved"])
+        self.assertIn("video local", report["error"])
+        self.assertEqual(report["changes"], [])
+
     def test_gpu_inventory_no_reclamable_si_falta_passthrough(self):
         d = AgentDriver({"id": "agent-test", "hostname": "test"})
         hb = {

@@ -1691,6 +1691,8 @@ def cmd_enroll(args):
         "schedule": args.schedule or "",
         "idle_seconds": args.idle_seconds,
         "tunnel": not args.no_tunnel,
+        "runtime": args.runtime,
+        "advertise_host": args.advertise_host or "",
     }
     CONFIG_FILE.write_text(json.dumps(config, indent=2))
     CONFIG_FILE.chmod(0o600)
@@ -1748,7 +1750,11 @@ def cmd_run(args):
     idle_seconds = args.idle_seconds if args.idle_seconds is not None else int(config.get("idle_seconds", 300))
     owner_policy = _build_owner_policy(node_class, schedule_spec, idle_seconds)
 
-    advertise_host = getattr(args, "advertise_host", None) or os.environ.get("NUBECITA_ADVERTISE_HOST")
+    advertise_host = (
+        getattr(args, "advertise_host", None)
+        or os.environ.get("NUBECITA_ADVERTISE_HOST")
+        or config.get("advertise_host", "")
+    )
     tunnel_enabled = config.get("tunnel", True) if not args.no_tunnel else False
 
     agent = Agent(
@@ -1795,6 +1801,10 @@ def main():
     p_enroll = subparsers.add_parser("enroll", help="Enrolar el agente")
     p_enroll.add_argument("--server", required=True, help="URL del servidor nubecita")
     p_enroll.add_argument("--token", required=True, help="Token de enrolamiento")
+    p_enroll.add_argument("--runtime", choices=["auto", "fake", "qemu"], default="auto",
+                          help="Runtime a usar al arrancar el servicio (default: auto)")
+    p_enroll.add_argument("--advertise-host", dest="advertise_host",
+                          help="IP de salida a advertir para SSH (default: autodetectar)")
     p_enroll.add_argument("--class", dest="node_class", choices=["dedicated", "shared"],
                           default="dedicated", help="dedicated (24/7) o shared (dueño primero)")
     p_enroll.add_argument("--schedule", default="", help="Horarios de dueño activo (ej: 9-18,20-22)")

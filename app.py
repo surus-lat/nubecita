@@ -5860,6 +5860,13 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
     if tpl_meta.get("gpu_required") and not body.gpu:
         raise HTTPException(400, f"la plantilla {tpl_id} requiere gpu=true")
     _check_vm_quota(client, body.cpu, body.ram_gb, body.disk_gb)
+    # F-059 (caos 22/12): ssh_keys del body se validan para TODO create (antes
+    # sólo en el camino GPU): una clave inválida dejaba la VM con SSH muerto
+    # sin warning y el cliente sólo lo descubría al conectar. Mismo validador
+    # que la carga de claves de usuario (F-022/F-023) → 422 accionable.
+    extra_ssh = _normalize_ssh_keys(getattr(body, "ssh_keys", None))
+    if extra_ssh and not _valid_ssh_keys(extra_ssh):
+        raise HTTPException(422, _SSH_KEY_ERR)
     is_gpu = bool(body.gpu)
     is_managed_ai = _managed_by_from_context().startswith("ai:")
     # Los AI endpoints siempre corren en QEMU (aunque su imagen no pida GPU).
@@ -5901,11 +5908,6 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
         # una clave inválida hace fallar el provisioning EN BACKGROUND (fila
         # 'failed' + drift). Fallar acá, síncrono, con un 422 accionable.
         ukey = (client.get("ssh_key") or "").strip()
-        # Normalize and validate extra ssh_keys from request
-        extra_ssh = _normalize_ssh_keys(getattr(body, 'ssh_keys', None))
-        if extra_ssh and not _valid_ssh_keys(extra_ssh):
-            raise HTTPException(400, "ssh_keys inválidas")
-
         if ukey and not _valid_ssh_keys(ukey):
             raise HTTPException(422, "tu clave SSH configurada es inválida y las VMs con "
                                      "GPU la rechazan: corrígela en Configuración → Mis "
@@ -5954,6 +5956,24 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
         with db() as c:
             # A-4: BEGIN IMMEDIATE toma el lock de escritura ANTES de leer
             c.execute("BEGIN IMMEDIATE")
+            # F-029 (caos 11/12) + F-058 (caos 22/12): idempotencia de POST /vm.
+            # El dedupe por (client, name) en ventana 120s va ANTES del check de
+            # cuota: un doble-submit/retry con el tope alcanzado devolvía 403
+            # 'max_vms alcanzado' aunque la VM del primer submit siguiera viva
+            # (para el cliente, 'te pasaste de cuota' cuando su VM existe).
+            # BEGIN IMMEDIATE serializa los POST concurrentes: el segundo siempre
+            # ve la fila del primero.
+            dup = c.execute(
+                "SELECT ref_id, name, cpu, ram_mb, disk_gb, status, host_id, gpu_model "
+                "FROM resources WHERE client_id=? AND kind='vm' AND name=? "
+                "AND status IN ('running','provisioning') "
+                "AND created_at >= datetime('now','-120 seconds') "
+                "ORDER BY id DESC LIMIT 1", (client["id"], name)).fetchone()
+            if dup:
+                c.execute("ROLLBACK")
+                dup_row = dup
+                inserted = True
+                break
             # Contar VMs vivas DENTRO de la transacción
             usage_row = c.execute(
                 "SELECT COUNT(*) n, COALESCE(SUM(cpu),0) cpu, COALESCE(SUM(ram_mb),0) ram, COALESCE(SUM(disk_gb),0) disk "
@@ -5997,24 +6017,7 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
                     quota_error = f"créditos insuficientes ({user_credits:.2f} < {total_cost:.2f} cr/h necesarios para todas tus VMs)"
                     c.execute("ROLLBACK")
                 else:
-                    # F-029 (caos 11/12): idempotencia de POST /vm. Doble-click /
-                    # retry con backoff del cliente creaba VMs DOBLES (ambas 200
-                    # + facturando). Dedupe por (client, name) en ventana corta:
-                    # si ya existe una VM viva con el mismo nombre creada hace
-                    # <120s, se DEVUELVE esa (duplicate:true) en vez de insertar
-                    # otra. BEGIN IMMEDIATE serializa los POST concurrentes, así
-                    # que el segundo siempre ve la fila del primero.
-                    dup = c.execute(
-                        "SELECT ref_id, name, cpu, ram_mb, disk_gb, status, host_id, gpu_model "
-                        "FROM resources WHERE client_id=? AND kind='vm' AND name=? "
-                        "AND status IN ('running','provisioning') "
-                        "AND created_at >= datetime('now','-120 seconds') "
-                        "ORDER BY id DESC LIMIT 1", (client["id"], name)).fetchone()
-                    if dup:
-                        c.execute("ROLLBACK")
-                        dup_row = dup
-                        inserted = True
-                        break
+                    # (F-029/F-058: el dedupe ya corrió ANTES del check de cuota)
                     # A-4: INSERT atómico (también verifica vmid único)
                     # W6: incluye columna interruptible
                     # host_id {org}-{6}: índice UNIQUE parcial + retry en

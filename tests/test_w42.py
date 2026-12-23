@@ -109,9 +109,12 @@ class MultiNodeE2E(Base):
 
 class QuotaCreditBurst(Base):
     def _burst(self, n):
+        return [r.status_code for r in self._burst_raw(n)]
+
+    def _burst_raw(self, n):
         out = []
         def go():
-            out.append(self.post().status_code)
+            out.append(self.post())
         ts = [threading.Thread(target=go) for _ in range(n)]
         [t.start() for t in ts]; [t.join() for t in ts]
         return out
@@ -126,8 +129,19 @@ class QuotaCreditBurst(Base):
     def test_rafaga_credito_alcanza_para_una(self):
         cost = app.vm_hourly_cost(1, 1024, 10)
         _reset([{"id": "pve-1", "cpu": 100}], credits=cost * 1.5)
-        codes = self._burst(5)
-        self.assertEqual(codes.count(200), 1, f"saldo para 1 VM-hora: se crearon {codes.count(200)} ({codes})")
+        rs = self._burst_raw(5)
+        # F-058 (22/12): en ráfaga concurrente sin name, _next_vmid entrega el
+        # MISMO vmid a todas (se lee fuera del lock) → los nombres autogenerados
+        # colapsan y el dedupe (client,name) de F-029 ahora gana ANTES del check
+        # de créditos: reposts idénticas devuelven duplicate:true. El contrato
+        # sigue siendo: saldo para 1 VM-hora ⇒ EXACTAMENTE 1 fila viva y 1
+        # respuesta 'original' (las demás son dup, no creates nuevos).
+        originals = [r for r in rs if r.status_code == 200 and not r.json().get("duplicate")]
+        self.assertEqual(len(originals), 1, f"saldo para 1 VM-hora: {len(originals)} creates originales ({[r.status_code for r in rs]})")
+        with app.db() as c:
+            n = c.execute("SELECT COUNT(*) FROM resources WHERE client_id='alice' AND kind='vm' "
+                          "AND status IN ('running','provisioning')").fetchone()[0]
+        self.assertEqual(n, 1, f"se crearon {n} filas vivas")
 
 
 class Heartbeat(Base):

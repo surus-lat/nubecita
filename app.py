@@ -36,6 +36,8 @@ from typing import Optional
 import threading
 import httpx
 from fastapi import FastAPI, HTTPException, Depends, Header, WebSocket, WebSocketDisconnect, Request
+from fastapi.exceptions import RequestValidationError
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.responses import Response, FileResponse, JSONResponse, PlainTextResponse
 from pydantic import BaseModel, StrictInt
@@ -214,6 +216,191 @@ CLOUD_NET = os.environ.get("CLOUD_NET", f"{VM_NET_PREFIX}.0/24")  # subred para 
 CLOUD_GW = os.environ.get("CLOUD_GW", f"{VM_NET_PREFIX}.1")
 
 app = FastAPI(title="Cloud API", version="1.0")
+
+
+# ─── Contrato de errores accionables para agentes ────────────────────────
+# Antes cada endpoint inventaba su forma de error (detail, error, texto
+# libre). Un agente autónomo necesita: un código estable para decidir, una
+# explicación humana y una próxima acción concreta. El handler conserva
+# detail (compatibilidad) y agrega code, next y request_id.
+_ERROR_CODES = {
+    400: "bad_request",
+    401: "unauthorized",
+    402: "insufficient_credits",
+    403: "forbidden",
+    404: "not_found",
+    405: "method_not_allowed",
+    409: "conflict",
+    413: "payload_too_large",
+    422: "validation_error",
+    429: "rate_limited",
+    500: "internal_error",
+    501: "not_implemented",
+    502: "upstream_error",
+    503: "service_unavailable",
+    504: "upstream_timeout",
+}
+
+
+def _request_id(request: Request) -> str:
+    """Request-id del cliente o uno nuevo; se devuelve en header y body."""
+    incoming = (request.headers.get("x-request-id") or "").strip()
+    return incoming[:80] if incoming else uuid.uuid4().hex
+
+
+def _error_code(status_code: int, detail) -> str:
+    """Deriva un código estable sin obligar a migrar los 300 HTTPException."""
+    if isinstance(detail, dict):
+        code = detail.get("code")
+        if isinstance(code, str) and code.strip():
+            return code.strip()
+        text = str(detail.get("detail") or detail.get("error") or "")
+    else:
+        text = str(detail or "")
+    low = text.lower()
+    if status_code == 402 or "crédito" in low or "credito" in low:
+        return "insufficient_credits"
+    if "scope" in low:
+        return "scope_denied"
+    if any(k in low for k in ("max_vms", "max_containers", "quota", "cuota")):
+        return "quota_exceeded"
+    if "cuerpo vacío" in low:
+        return "empty_request"
+    if "usuario o contraseña" in low:
+        return "invalid_credentials"
+    if status_code == 401 and "bearer" in low:
+        return "missing_token"
+    if status_code == 401 and "token" in low:
+        return "invalid_token"
+    if status_code == 429:
+        return "rate_limited"
+    if status_code == 409 and "ya existe" in low:
+        return "already_exists"
+    if status_code == 404 or "no encontrad" in low or "no existe" in low:
+        return "not_found"
+    if status_code == 409:
+        return "conflict"
+    if status_code == 422:
+        return "validation_error"
+    return _ERROR_CODES.get(status_code, "error")
+
+
+def _error_next(code: str, status_code: int):
+    """Próxima acción sugerida; code es la parte estable para un agente."""
+    actions = {
+        "missing_token": {"action": "authenticate", "method": "POST",
+                          "path": "/auth/device/code",
+                          "detail": "flujo con humano; luego POST /auth/device/token"},
+        "invalid_token": {"action": "authenticate", "method": "POST",
+                          "path": "/auth/device/code"},
+        "invalid_credentials": {"action": "check_credentials", "method": "POST",
+                                "path": "/api/login"},
+        "insufficient_credits": {"action": "top_up_or_reduce", "method": "GET",
+                                 "path": "/quota"},
+        "quota_exceeded": {"action": "inspect_quota_or_reduce",
+                           "method": "GET", "path": "/quota"},
+        "scope_denied": {"action": "create_scoped_token", "method": "POST",
+                         "path": "/me/tokens"},
+        "replicas_limit": {"action": "create_scoped_token", "method": "POST",
+                           "path": "/me/tokens"},
+        "rate_limited": {"action": "retry_after", "header": "Retry-After"},
+        "validation_error": {"action": "fix_fields", "method": "GET",
+                             "path": "/.well-known/nubecita.json"},
+        "empty_request": {"action": "fix_fields", "method": "GET",
+                          "path": "/.well-known/nubecita.json"},
+        "not_found": {"action": "list_valid_ids",
+                      "paths": ["/vm", "/service", "/tickets"]},
+        "already_exists": {"action": "use_existing_or_rename"},
+    }
+    if code in actions:
+        return actions[code]
+    if status_code >= 500:
+        return {"action": "retry_with_backoff", "method": "GET", "path": "/health"}
+    return {"action": "inspect_request", "method": "GET",
+            "path": "/.well-known/nubecita.json"}
+
+
+@app.exception_handler(StarletteHTTPException)
+async def _agent_http_exception_handler(request: Request, exc: StarletteHTTPException):
+    rid = _request_id(request)
+    raw = exc.detail
+    if isinstance(raw, dict):
+        body = dict(raw)
+        body.setdefault("detail", raw.get("error") or raw.get("message") or "error")
+    elif isinstance(raw, (list, tuple)):
+        body = {"detail": "request inválido", "fields": list(raw)}
+    else:
+        body = {"detail": str(raw)}
+    body.setdefault("code", _error_code(exc.status_code, raw))
+    body.setdefault("next", _error_next(body["code"], exc.status_code))
+    body["request_id"] = rid
+    headers = dict(getattr(exc, "headers", None) or {})
+    headers["X-Request-ID"] = rid
+    return JSONResponse(body, status_code=exc.status_code, headers=headers)
+
+
+@app.exception_handler(RequestValidationError)
+async def _agent_validation_exception_handler(request: Request, exc: RequestValidationError):
+    rid = _request_id(request)
+    fields = []
+    for err in exc.errors():
+        loc = [str(x) for x in (err.get("loc") or ()) if x not in ("body", "query", "path", "header")]
+        fields.append({
+            "field": ".".join(loc) or "request",
+            "code": err.get("type", "invalid"),
+            "detail": err.get("msg", "valor inválido"),
+        })
+    body = {
+        "code": "validation_error",
+        "detail": "request inválido: revisá los campos señalados",
+        "fields": fields,
+        "next": {"action": "fix_fields", "fields": [f["field"] for f in fields]},
+        "request_id": rid,
+    }
+    return JSONResponse(body, status_code=422, headers={"X-Request-ID": rid})
+
+
+def _paged(request: Request, response: Response, items: list, limit, offset: int):
+    """Pagina colecciones sin romper el array legacy cuando no se pide página.
+
+    Con limit (o offset) devuelve un sobre con items, total y next; sin esos
+    parámetros devuelve el array de siempre. Así la consola y los clientes
+    viejos no se rompen y un agente puede acotar respuestas.
+    """
+    if limit is not None and (limit < 1 or limit > 500):
+        raise HTTPException(422, {"code": "validation_error",
+                                  "detail": "limit debe estar entre 1 y 500",
+                                  "field": "limit"})
+    if offset < 0:
+        raise HTTPException(422, {"code": "validation_error",
+                                  "detail": "offset debe ser >= 0",
+                                  "field": "offset"})
+    total = len(items)
+    if limit is None and offset == 0:
+        return items
+    page_size = limit or 100
+    page = items[offset:offset + page_size]
+    next_offset = offset + len(page)
+    has_next = next_offset < total
+    base = f"{request.url.path}?limit={page_size}&offset="
+    response.headers["X-Total-Count"] = str(total)
+    response.headers["X-Limit"] = str(page_size)
+    response.headers["X-Offset"] = str(offset)
+    links = {"self": f"{base}{offset}"}
+    if has_next:
+        response.headers["X-Next-Offset"] = str(next_offset)
+        response.headers["Link"] = f'<{base}{next_offset}>; rel="next"'
+        links["next"] = f"{base}{next_offset}"
+    return {
+        "items": page,
+        "total": total,
+        "count": len(page),
+        "limit": page_size,
+        "offset": offset,
+        "next": {"method": "GET", "offset": next_offset,
+                 "limit": page_size, "path": f"{request.url.path}"} if has_next else None,
+        "links": links,
+    }
 
 # ─── Sistema de créditos (billing por recursos asignados, solo running) ───
 # Costo por hora (créditos/h) por recurso asignado a la VM:
@@ -2896,21 +3083,25 @@ async def gpus_available():
 
 @app.get("/.well-known/nubecita.json")
 async def wellknown_nubecita():
-    """Agent discovery endpoint: capabilities, rates, limits, contracts.
+    """Manifiesto para agentes: capacidades, auth, errores y workflows.
 
-    An agent can read this once and know what nubecita offers without
-    parsing OpenAPI or reading docs.
+    Complementa (no reemplaza) a /openapi.json: acá están las convenciones
+    que OpenAPI no expresa — device flow, paginación, rate limits, dry-run,
+    ids y próxima acción ante un error.
     """
     inv = await gpu_inventory()
     gpu_models = sorted({g["model"] for g in inv if g["model"] and not g.get("dead")})
+    base = f"https://{CLOUD_DOMAIN}"
 
     return {
-        "version": "1.0",
+        "version": "1.1",
         "name": "nubecita",
         "description": "Plataforma de cómputo elástico con VMs y servicios containerizados",
         "domain": CLOUD_DOMAIN,
-        "docs": f"https://{CLOUD_DOMAIN}/docs",
-        "openapi": f"https://{CLOUD_DOMAIN}/openapi.json",
+        "docs": f"{base}/docs",
+        "openapi": f"{base}/openapi.json",
+        "agent_manifest": f"{base}/.well-known/nubecita.json",
+        "llms_txt": f"{base}/llms.txt",
 
         "capabilities": {
             "vms": {
@@ -2942,19 +3133,115 @@ async def wellknown_nubecita():
 
         "auth": {
             "type": "bearer_token",
-            "obtain": f"https://{CLOUD_DOMAIN}/docs#/default/api_login_api_login_post",
-            "header": "Authorization: Bearer <token>"
+            "header": "Authorization: Bearer <token>",
+            "recommended": "device_flow",
+            "obtain": f"{base}/docs#/default/api_login_api_login_post",
+            "methods": {
+                "device_flow": {
+                    "summary": "RFC 8628; apto para CLI/agentes con aprobación humana",
+                    "start": {"method": "POST", "path": "/auth/device/code"},
+                    "approve": {"method": "POST", "path": "/auth/device/authorize",
+                                "body": {"user_code": "<user_code>"}},
+                    "poll": {"method": "POST", "path": "/auth/device/token",
+                             "body": {"device_code": "<device_code>"},
+                             "grant_type": "urn:ietf:params:oauth:grant-type:device_code"},
+                    "ttl_seconds": 600,
+                    "poll_interval_seconds": 2,
+                    "pending_error": "authorization_pending"
+                },
+                "api_token": {
+                    "summary": "Token con scopes y presupuesto; requiere un token existente",
+                    "create": {"method": "POST", "path": "/me/tokens",
+                               "body": {"label": "hermes", "scopes": ["vm", "service", "read"],
+                                        "max_replicas": 2, "spend_limit": 100}},
+                    "list": {"method": "GET", "path": "/me/tokens"},
+                    "revoke": {"method": "DELETE", "path": "/me/tokens/{token_id}"},
+                    "token_id": "SHA-256 del token (ver id en GET /me/tokens)",
+                    "scopes": ["vm", "service", "read"]
+                },
+                "web_session": {
+                    "summary": "POST /api/login con username/password",
+                    "warning": "Rota el token web del usuario; un agente debería preferir device_flow o api_token"
+                }
+            }
         },
 
         "errors": {
             "structured": True,
-            "fields": ["code", "detail", "next"],
-            "next_actions": ["POST /tickets", "contact_admin", "retry_after"]
+            "content_type": "application/json",
+            "fields": ["code", "detail", "next", "request_id", "fields"],
+            "request_id_header": "X-Request-ID",
+            "compat": ("detail conserva el mensaje histórico; los clientes viejos pueden "
+                       "seguir leyéndolo. Core REST usa code/detail/next al nivel raíz; "
+                       "/api/ai/* conserva {error:{code,...}} y el device flow conserva "
+                       "el error OAuth plano."),
+            "examples": {
+                "auth": {"status": 401, "code": "missing_token"},
+                "quota": {"status": 403, "code": "quota_exceeded"},
+                "credits": {"status": 402, "code": "insufficient_credits"},
+                "validation": {"status": 422, "code": "validation_error", "fields": ["cpu"]},
+                "rate_limit": {"status": 429, "code": "rate_limited", "header": "Retry-After"}
+            }
         },
+
+        "pagination": {
+            "style": "limit_offset",
+            "query": {"limit": "1..500 (default 100 al paginar)", "offset": ">=0"},
+            "endpoints": ["/vm", "/service", "/tickets", "/me/tokens"],
+            "legacy": "Sin limit/offset, /vm y /service devuelven el array completo",
+            "envelope": ["items", "total", "count", "limit", "offset", "next", "links"],
+            "headers": ["X-Total-Count", "X-Limit", "X-Offset", "X-Next-Offset", "Link"]
+        },
+
+        "dry_run": {
+            "endpoints": [
+                {"method": "POST", "path": "/vm/plan",
+                 "checks": ["validación", "cuota", "créditos", "GPU/SSH"],
+                 "does_not": "reservar capacidad ni crear recursos"},
+                {"method": "POST", "path": "/service/plan",
+                 "checks": ["nombre final", "cuota total (cpu*replicas)", "réplicas del token", "duplicados"],
+                 "does_not": "desplegar ni gastar créditos"}
+            ]
+        },
+
+        "idempotency": {
+            "vm": "POST /vm deduplica por name y devuelve la VM existente",
+            "service": "POST /service no es idempotente: un name activo responde 409; usar dry-run y GET /service/{job_id}",
+            "safe_retry": "Ante 5xx/timeout, consultar GET /vm o GET /service antes de reintentar el POST"
+        },
+
+        "rate_limits": {
+            "device_code": {"max": DEVICE_CODE_RATE_MAX,
+                            "window_seconds": DEVICE_CODE_RATE_WINDOW,
+                            "scope": "IP", "status": 429, "header": "Retry-After"},
+            "login_failures": {"max": LOGIN_RATE_MAX,
+                               "window_seconds": LOGIN_RATE_WINDOW,
+                               "scope": "IP+username", "status": 429, "header": "Retry-After"},
+            "general": "No hay límite global documentado; respetar 429/Retry-After"
+        },
+
+        "endpoints": [
+            {"method": "GET", "path": "/health", "auth": False},
+            {"method": "GET", "path": "/quota", "auth": True, "scope": "read"},
+            {"method": "GET", "path": "/me/rates", "auth": True, "scope": "read"},
+            {"method": "GET", "path": "/me/tokens", "auth": True, "scope": "read"},
+            {"method": "POST", "path": "/me/tokens", "auth": True},
+            {"method": "POST", "path": "/vm/plan", "auth": True, "scope": "vm"},
+            {"method": "POST", "path": "/vm", "auth": True, "scope": "vm"},
+            {"method": "GET", "path": "/vm", "auth": True, "scope": "read", "pagination": True},
+            {"method": "GET", "path": "/vm/{vmid}", "auth": True, "scope": "read"},
+            {"method": "POST", "path": "/service/plan", "auth": True, "scope": "service"},
+            {"method": "POST", "path": "/service", "auth": True, "scope": "service"},
+            {"method": "GET", "path": "/service", "auth": True, "scope": "read", "pagination": True},
+            {"method": "GET", "path": "/service/{job_id}", "auth": True, "scope": "read"},
+            {"method": "GET", "path": "/tickets", "auth": True, "scope": "read", "pagination": True},
+            {"method": "POST", "path": "/tickets", "auth": True, "scope": "read"},
+            {"method": "GET", "path": "/openapi.json", "auth": False}
+        ],
 
         "federation": {
             "enabled": True,
-            "discovery": f"https://{CLOUD_DOMAIN}/fed/v1/identity"
+            "discovery": f"{base}/fed/v1/identity"
         }
     }
 
@@ -2966,24 +3253,36 @@ def llms_txt():
         content=f"""# nubecita - Elastic Compute Platform
 # Domain: {CLOUD_DOMAIN}
 # Docs: https://{CLOUD_DOMAIN}/docs
+# Manifest: https://{CLOUD_DOMAIN}/.well-known/nubecita.json
+# OpenAPI: https://{CLOUD_DOMAIN}/openapi.json
 
 ## What this is
 nubecita is a cloud platform for VMs and containerized services with autoscaling.
 Services include L7 load balancing (Caddy) and scale-to-zero support.
 
 ## Quick Start for Agents
-1. Get a token: POST /api/login {{"username": "...", "password": "..."}}
-2. Check your quota: GET /quota (with Bearer token)
-3. Plan before creating: POST /service/plan (dry-run, no credits spent)
-4. Create: POST /service or POST /vm
+1. Read the manifest: GET /.well-known/nubecita.json
+2. Authenticate. Prefer the device flow (human approval) or a scoped API token:
+   POST /auth/device/code -> show verification_uri/user_code -> poll POST /auth/device/token
+   Then send: Authorization: Bearer <token>
+   POST /api/login exists, but rotates the user's web token; avoid it for unattended agents.
+3. Check your quota: GET /quota (with Bearer token)
+4. Plan before creating: POST /vm/plan or POST /service/plan (dry-run, no resources created)
+5. Create: POST /service or POST /vm
+6. On a timeout, list before retrying: POST /vm dedupes by name; POST /service returns 409 for an active name.
 
 ## Key Endpoints
-- GET /.well-known/nubecita.json - Machine-readable capabilities
+- GET /.well-known/nubecita.json - Machine-readable capabilities and conventions
 - GET /quota - Your limits and current usage
 - GET /me/rates - Credit costs per resource
-- POST /service/plan - Dry-run: see cost before creating
+- POST /me/tokens - Create a scoped token (scopes: vm, service, read)
+- POST /vm/plan - Dry-run VM: validation, quota, credits, GPU/SSH blockers
+- POST /service/plan - Dry-run service: final name, quota and blockers
 - POST /service - Create a service (supports autoscaling)
 - POST /vm - Create a VM
+- GET /vm and GET /service - Add ?limit=100&offset=0 for a paginated envelope
+- GET /vm/{{vmid}} - Read one VM; GET /service/{{job_id}} - Read one service
+- GET /tickets - List tickets; POST /tickets - Ask for quota/help
 
 ## Service Autoscaling Parameters
 - min_replicas: 0 for scale-to-zero
@@ -2991,11 +3290,23 @@ Services include L7 load balancing (Caddy) and scale-to-zero support.
 - scale_cpu_threshold: percentage (default 70)
 - scale_cooldown_seconds: seconds between scale decisions
 
+## Pagination
+GET /vm, /service, /tickets and /me/tokens accept limit (1..500) and offset (>=0).
+When limit or offset is present, /vm and /service return:
+  {{items, total, count, limit, offset, next, links}}
+Without those params they keep the legacy array response.
+Headers: X-Total-Count, X-Next-Offset, Link (rel=next).
+
 ## Error Handling
-All 4xx errors include:
-- code: machine-readable error code
-- detail: human explanation
-- next: suggested action (endpoint or instruction)
+Errors are JSON and keep a stable code plus a human message:
+- code: machine-readable error code (missing_token, quota_exceeded, insufficient_credits, validation_error, rate_limited, ...)
+- detail: human explanation (backward-compatible)
+- next: suggested action, usually {{action, method, path}}
+- request_id: also returned in X-Request-ID; quote it when opening a ticket
+- fields: for validation_error, [{{field, code, detail}}]
+Core REST uses the envelope above. AI endpoints keep {{error:{{code, ...}}}}
+and device flow keeps the flat OAuth error (e.g. authorization_pending).
+429 responses include Retry-After. Honor it; do not hammer the API.
 
 ## Rate Info
 CPU: {CREDIT_RATES.get("cpu", 0.1)} credits/hour/core
@@ -3023,54 +3334,79 @@ class ServicePlanRequest(BaseModel):
 
 @app.post("/service/plan")
 def service_plan(body: ServicePlanRequest, client: dict = Depends(current_client)):
-    """Dry-run service creation: returns cost estimate and quota check without spending credits.
+    """Dry-run de servicio: mismo nombre final, cuota y costo que POST /service.
 
-    Agent workflow:
-    1. POST /service/plan → see estimated cost, quota fit, cold start info
-    2. If acceptable, POST /service with same body to actually create
-
-    Returns 200 with plan even if quota would be exceeded (plan.quota_ok = false).
+    Devuelve 200 incluso si no se podría crear; los bloqueos vienen en
+    `blockers` con `code` y `next`. No despliega ni reserva capacidad.
     """
-    # Calculate cost
+    cpu_total = body.cpu * body.replicas
+    ram_total_mb = body.ram_mb * body.replicas
     cpu_cost = body.cpu * CREDIT_RATES.get("cpu", 0.1)
     ram_cost = (body.ram_mb / 1024) * CREDIT_RATES.get("ram_gb", 0.05)
     per_replica_cost = cpu_cost + ram_cost
     total_cost_per_hour = per_replica_cost * body.replicas
 
-    # Check quota (without raising)
-    # FIX F-042 (16/12): la tabla 'quotas' nunca existió — la cuota vive en
-    # 'users' desde la unificación 30/09. Antes el plan siempre caía al default 5.
+    # Mismo nombre que usa create_service: antes el plan mostraba un nombre
+    # que no era el real (faltaba el prefijo del cliente).
+    svc_name = _sanitename(f"{client['id']}-{body.name}", f"{client['id']}-svc")
+    service_url = f"https://{svc_name}.svc.{CLOUD_DOMAIN}"
+
+    blockers = []
+    quota_ok = True
+    max_rep = client.get("token_max_replicas")
+    if max_rep is not None and body.replicas > max_rep:
+        quota_ok = False
+        blockers.append({
+            "code": "replicas_limit", "status": 403,
+            "detail": f"token permite máximo {max_rep} réplicas, pediste {body.replicas}",
+            "next": {"action": "create_new_token", "method": "POST",
+                     "path": "/me/tokens", "max_replicas": max_rep},
+        })
+    try:
+        _check_container_quota(client, cpu_total, ram_total_mb)
+    except HTTPException as e:
+        quota_ok = False
+        code = _error_code(e.status_code, e.detail)
+        blockers.append({
+            "code": code, "status": e.status_code, "detail": str(e.detail),
+            "next": _error_next(code, e.status_code),
+        })
+
     with db() as c:
-        q = c.execute("SELECT max_containers FROM users WHERE username=?", (client["id"],)).fetchone()
+        dup = c.execute(
+            "SELECT 1 FROM resources WHERE client_id=? AND kind='container' "
+            "AND ref_id=? AND status!='deleted' LIMIT 1",
+            (client["id"], svc_name)).fetchone()
+        usage = _usage(client["id"])
+        q = c.execute(
+            "SELECT max_containers, cpu_quota, ram_quota_mb, disk_quota_gb "
+            "FROM users WHERE username=?", (client["id"],)).fetchone()
+    if dup:
+        blockers.append({
+            "code": "already_exists", "status": 409,
+            "detail": f"ya existe un servicio llamado {svc_name}",
+            "next": {"action": "use_existing_or_rename",
+                     "method": "GET", "path": f"/service/{svc_name}"},
+        })
 
-    max_containers = q["max_containers"] if q else 3
-
-    # Current usage
-    with db() as c:
-        current = c.execute(
-            "SELECT COUNT(*) as cnt FROM resources WHERE client_id=? AND kind='container' AND status!='deleted'",
-            (client["id"],)
-        ).fetchone()
-    current_count = current["cnt"] if current else 0
-
-    quota_ok = (current_count + 1) <= max_containers
-
-    # Credits check
-    # FIX F-042 (16/12): current_client expone 'id' (username), no 'user' —
-    # el KeyError tiraba 500 incluso con la query de cuotas ya corregida.
     credits = _user_credits(client["id"])
     credits_ok = credits >= total_cost_per_hour
     hours_affordable = credits / total_cost_per_hour if total_cost_per_hour > 0 else float("inf")
-
-    # Service URL
-    svc_name = _sanitename(body.name, "svc")
-    service_url = f"https://{svc_name}.svc.{CLOUD_DOMAIN}"
+    if not credits_ok:
+        blockers.append({
+            "code": "insufficient_credits", "status": 402,
+            "detail": f"créditos insuficientes: {total_cost_per_hour:.2f} cr/h, saldo {credits:.2f}",
+            "next": _error_next("insufficient_credits", 402),
+        })
 
     return {
+        "dry_run": True,
         "plan": {
             "name": svc_name,
+            "job_id": svc_name,
             "image": body.image,
             "replicas": body.replicas,
+            "resources": {"cpu_total": cpu_total, "ram_mb_total": ram_total_mb},
             "autoscaling": {
                 "min": body.min_replicas,
                 "max": body.max_replicas,
@@ -3089,9 +3425,13 @@ def service_plan(body: ServicePlanRequest, client: dict = Depends(current_client
         },
         "quota": {
             "ok": quota_ok,
-            "containers_used": current_count,
-            "containers_limit": max_containers,
-            "would_use": current_count + 1
+            "containers_used": usage.get("containers", 0),
+            "containers_limit": q["max_containers"] if q else 3,
+            "cpu_used": usage.get("c_cpu", 0),
+            "cpu_limit": q["cpu_quota"] if q else 0,
+            "ram_mb_used": usage.get("c_ram", 0),
+            "ram_mb_limit": q["ram_quota_mb"] if q else 0,
+            "would_use": {"containers": 1, "cpu": cpu_total, "ram_mb": ram_total_mb}
         },
         "credits": {
             "ok": credits_ok,
@@ -3099,11 +3439,106 @@ def service_plan(body: ServicePlanRequest, client: dict = Depends(current_client
             "cost_first_hour": round(total_cost_per_hour, 4),
             "hours_affordable": round(hours_affordable, 1) if hours_affordable < 10000 else "unlimited"
         },
-        "can_create": quota_ok and credits_ok,
-        "next": "POST /service" if (quota_ok and credits_ok) else (
-            {"action": "POST /tickets", "reason": "quota_exceeded"} if not quota_ok else
-            {"action": "add_credits", "reason": "insufficient_credits"}
-        )
+        "blockers": blockers,
+        "can_create": not blockers,
+        "next": {"method": "POST", "path": "/service"} if not blockers else
+                {"action": "fix_blockers", "method": "GET", "path": "/quota"}
+    }
+
+
+@app.post("/vm/plan")
+async def vm_plan(body: VMCreate, client: dict = Depends(current_client)):
+    """Dry-run de VM: mismos chequeos síncronos que POST /vm.
+
+    No elige nodo, no reserva capacidad y no crea filas. Devuelve 200 con
+    `blockers` para que el agente decida sin parsear mensajes de error.
+    """
+    blockers = []
+    quota_ok = True
+    is_gpu = bool(body.gpu)
+    gpu_model = (body.gpu_model or "").strip()
+    est = vm_hourly_cost(body.cpu, body.ram_gb * 1024, body.disk_gb,
+                         body.gpu, gpu_model, body.interruptible)
+
+    def block(status, code, detail, next_action=None):
+        b = {"code": code, "status": status, "detail": detail}
+        if next_action:
+            b["next"] = next_action
+        blockers.append(b)
+
+    if not body.model_fields_set:
+        block(422, "empty_request",
+              "cuerpo vacío: elegí al menos un parámetro antes de crear",
+              _error_next("empty_request", 422))
+    if body.cpu < 1:
+        block(422, "validation_error", "cpu debe ser >= 1",
+              {"action": "fix_fields", "fields": ["cpu"]})
+    if body.ram_gb < 1:
+        block(422, "validation_error", "ram_gb debe ser >= 1",
+              {"action": "fix_fields", "fields": ["ram_gb"]})
+    if body.disk_gb < 1:
+        block(422, "validation_error", "disk_gb debe ser >= 1",
+              {"action": "fix_fields", "fields": ["disk_gb"]})
+
+    if is_gpu:
+        if gpu_model:
+            inv = await gpu_inventory()
+            known = sorted({g["model"] for g in inv if g.get("model")})
+            if known and gpu_model not in known:
+                block(422, "gpu_model_not_found",
+                      f"GPU {gpu_model} no existe. Disponibles: {known}",
+                      {"action": "list_gpus", "method": "GET", "path": "/api/gpus"})
+        if body.disk_gb < 8:
+            block(422, "validation_error",
+                  "las VMs con GPU arrancan desde un template de 8GB y no se puede achicar el disco",
+                  {"action": "fix_fields", "fields": ["disk_gb"]})
+
+    # Mismas validaciones de plantilla que POST /vm (fail-fast, sin reservar).
+    tpl_id = (body.template or "ubuntu-24.04").strip()
+    tpl_meta = VM_TEMPLATES.get(tpl_id)
+    if tpl_meta is None:
+        block(400, "template_not_found",
+              f"plantilla desconocida: {tpl_id} (disponibles: {', '.join(VM_TEMPLATES)})",
+              {"action": "list_templates", "method": "GET", "path": "/templates"})
+    elif tpl_meta.get("gpu_required") and not body.gpu:
+        block(400, "gpu_required", f"la plantilla {tpl_id} requiere gpu=true",
+              {"action": "fix_fields", "fields": ["gpu"]})
+
+    if is_gpu and body.ssh_keys:
+        keys = body.ssh_keys if isinstance(body.ssh_keys, list) else str(body.ssh_keys).split("\n")
+        bad = [k.strip()[:60] for k in keys if k.strip() and not _valid_ssh_key(k)]
+        if bad:
+            block(422, "invalid_ssh_key",
+                  f"clave SSH inválida: {bad[0]}",
+                  {"action": "fix_fields", "fields": ["ssh_keys"]})
+
+    try:
+        _check_vm_quota(client, body.cpu, body.ram_gb, body.disk_gb)
+    except HTTPException as e:
+        quota_ok = False
+        code = _error_code(e.status_code, e.detail)
+        block(e.status_code, code, str(e.detail), _error_next(code, e.status_code))
+
+    credits = _user_credits(client["id"])
+    if credits < est:
+        block(402, "insufficient_credits",
+              f"créditos insuficientes: ~{est:.2f} cr/h; saldo {credits:.2f}",
+              _error_next("insufficient_credits", 402))
+
+    return {
+        "dry_run": True,
+        "can_create": not blockers,
+        "quota_ok": quota_ok,
+        "estimated_credits_hour": round(est, 4),
+        "credits": {"current": round(credits, 2), "ok": credits >= est},
+        "resources": {"cpu": body.cpu, "ram_gb": body.ram_gb, "disk_gb": body.disk_gb,
+                      "gpu": body.gpu, "gpu_model": gpu_model,
+                      "template": tpl_id, "interruptible": body.interruptible},
+        "capacity": {"checked": False,
+                     "note": "El scheduler asigna nodo recién en POST /vm; este plan no reserva capacidad"},
+        "blockers": blockers,
+        "next": {"method": "POST", "path": "/vm"} if not blockers else
+                {"action": "fix_blockers", "method": "GET", "path": "/quota"}
     }
 
 
@@ -3144,7 +3579,11 @@ def _login_rate_check(host: str) -> None:
     with _LOGIN_ATTEMPTS_LOCK:
         attempts = [t for t in _LOGIN_ATTEMPTS.get(host, []) if now - t < LOGIN_RATE_WINDOW]
         if len(attempts) >= LOGIN_RATE_MAX:
-            raise HTTPException(429, "demasiados intentos de login, esperá 1 minuto")
+            raise HTTPException(429, {
+                "code": "rate_limited",
+                "detail": "demasiados intentos de login, esperá 1 minuto",
+                "next": {"action": "retry_after", "retry_after_seconds": LOGIN_RATE_WINDOW},
+            }, headers={"Retry-After": str(LOGIN_RATE_WINDOW)})
         attempts.append(now)
         _LOGIN_ATTEMPTS[host] = attempts
 
@@ -6114,13 +6553,20 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
                 "status": dup_row["status"], "host_id": dup_row["host_id"],
                 "ssh_url": None, "gpu": bool(dup_row["gpu_model"]),
                 "gpu_model": dup_row["gpu_model"], "vmid": dup_vmid,
+                "vm_id": str(dup_vmid), "existing": True,
+                "links": {"self": f"/vm/{dup_vmid}"},
+                "next": {"action": "wait_until_running", "method": "GET",
+                         "path": f"/vm/{dup_vmid}"},
                 "duplicate": True}
     # W3: despertar al worker en lugar de asyncio.create_task
     _wake_provision_worker()
     return {"name": name, "cpu": body.cpu, "ram_gb": body.ram_gb,
             "disk_gb": body.disk_gb, "ip": ip.split("/")[0], "status": "provisioning",
             "host_id": host_id, "ssh_url": None, "gpu": is_gpu,
-            "gpu_model": gpu_model, "vmid": vmid}
+            "gpu_model": gpu_model, "vmid": vmid, "vm_id": str(vmid),
+            "links": {"self": f"/vm/{vmid}"},
+            "next": {"action": "wait_until_running", "method": "GET",
+                     "path": f"/vm/{vmid}"}}
 
 
 async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
@@ -6579,7 +7025,9 @@ def _guard_ai_managed_vm(vmid: int, client: dict, *, not_found: bool = False):
 
 
 @app.get("/vm")
-def list_vms(client: dict = Depends(current_client)):
+def list_vms(request: Request, response: Response,
+             client: dict = Depends(current_client),
+             limit: int | None = None, offset: int = 0):
     _check_token_scope(client, "read")  # Allow read scope
     # Ocultar terminales (deleted, failed) y deleting
     hidden = ','.join(f"'{s}'" for s in sorted(lifecycle.TERMINAL | {'deleting'}))
@@ -6610,8 +7058,10 @@ def list_vms(client: dict = Depends(current_client)):
             d["ssh_via"] = "tunnel" if tunnel_manager.has_node(d.get("node_id", "")) else "direct"
         else:
             d["ssh_via"] = "pve"
+        d["vm_id"] = d.get("ref_id")
+        d["links"] = {"self": f"/vm/{d.get('ref_id')}"}
         out.append(d)
-    return out
+    return _paged(request, response, out, limit, offset)
 
 @app.post("/vm/{vmid}/start")
 async def client_vm_start(vmid: int, client: dict = Depends(current_client)):
@@ -6640,6 +7090,14 @@ def get_vm(vmid: int, client: dict = Depends(current_client)):
         raise HTTPException(404, "VM no encontrada")
     d = dict(r)
     d.pop("rid", None)
+    d["vm_id"] = d.get("ref_id")
+    d["links"] = {"self": f"/vm/{d['vm_id']}"}
+    if d.get("status") == "provisioning":
+        d["next"] = {"action": "wait_until_running", "method": "GET",
+                     "path": f"/vm/{d['vm_id']}"}
+    elif d.get("status") == "stopped":
+        d["next"] = {"action": "start_vm", "method": "POST",
+                     "path": f"/vm/{d['vm_id']}/start"}
     return d
 
 @app.delete("/vm/{vmid}")
@@ -6882,10 +7340,15 @@ async def create_service(body: ServiceCreate, client: dict = Depends(current_cli
                           (f"nomad_submit_failed: {e}", client["id"], name))
             raise HTTPException(502, f"Nomad submit falló: {e}")
     return {"job_id": name, "name": name, "cpu": total_cpu, "ram_mb": total_ram,
+            "links": {"self": f"/service/{name}"},
+            "next": {"action": "wait_until_running", "method": "GET",
+                     "path": f"/service/{name}"},
             "replicas": body.replicas, "ports": ports, "backend": CONTAINER_BACKEND}
 
 @app.get("/service")
-async def list_services(client: dict = Depends(current_client)):
+async def list_services(request: Request, response: Response,
+                        client: dict = Depends(current_client),
+                        limit: int | None = None, offset: int = 0):
     _check_token_scope(client, "read")  # Allow read scope
     with db() as c:
         rows = c.execute("SELECT * FROM resources WHERE client_id=? AND kind='container' AND status!='deleted'", (client["id"],)).fetchall()
@@ -6897,18 +7360,24 @@ async def list_services(client: dict = Depends(current_client)):
                 d["ports"] = await docker_driver.service_ports(d["ref_id"])
             except Exception:
                 d["ports"] = []
+        d["job_id"] = d.get("ref_id")
+        d["links"] = {"self": f"/service/{d.get('ref_id')}"}
         out.append(d)
-    return out
+    return _paged(request, response, out, limit, offset)
 
 @app.get("/service/{job_id}")
 def get_service(job_id: str, client: dict = Depends(current_client)):
     """F-020 (caos 09/12): fetch por id — antes 405."""
+    _check_token_scope(client, "read")
     with db() as c:
         r = c.execute("SELECT * FROM resources WHERE client_id=? AND kind='container' AND ref_id=? AND status!='deleted' ORDER BY rowid DESC LIMIT 1",
                       (client["id"], job_id)).fetchone()
     if not r:
         raise HTTPException(404, "servicio no encontrado")
-    return dict(r)
+    out = dict(r)
+    out["job_id"] = out.get("ref_id")
+    out["links"] = {"self": f"/service/{out['job_id']}"}
+    return out
 
 class ServiceUpdate(BaseModel):
     min_replicas: Optional[int] = None
@@ -7552,8 +8021,17 @@ def _my_tokens(client: dict):
     } for r in (dict(x) for x in rows)]
 
 @app.get("/me/tokens")
-def list_my_tokens(client: dict = Depends(current_client)):
-    return {"tokens": _my_tokens(client)}
+def list_my_tokens(request: Request, response: Response,
+                   client: dict = Depends(current_client),
+                   limit: int | None = None, offset: int = 0):
+    tokens = _my_tokens(client)
+    if limit is None and offset == 0:
+        return {"tokens": tokens}
+    page = _paged(request, response, tokens, limit, offset)
+    return {"tokens": page["items"], "total": page["total"],
+            "count": page["count"], "limit": page["limit"],
+            "offset": page["offset"], "next": page["next"],
+            "links": page["links"]}
 
 @app.post("/me/tokens")
 def create_my_token(body: TokenCreate, client: dict = Depends(current_client)):
@@ -8051,7 +8529,11 @@ def _device_code_rate_check(host: str) -> None:
     with _DEVICE_CODE_LOCK:
         attempts = [t for t in _DEVICE_CODE_ATTEMPTS.get(host, []) if now - t < DEVICE_CODE_RATE_WINDOW]
         if len(attempts) >= DEVICE_CODE_RATE_MAX:
-            raise HTTPException(429, "demasiadas solicitudes de device code, esperá 1 minuto")
+            raise HTTPException(429, {
+                "code": "rate_limited",
+                "detail": "demasiadas solicitudes de device code, esperá 1 minuto",
+                "next": {"action": "retry_after", "retry_after_seconds": DEVICE_CODE_RATE_WINDOW},
+            }, headers={"Retry-After": str(DEVICE_CODE_RATE_WINDOW)})
         attempts.append(now)
         _DEVICE_CODE_ATTEMPTS[host] = attempts
 
@@ -8312,7 +8794,11 @@ def create_lead(body: LeadCreate, request: Request):
     now = time.time()
     recent = [t for t in _LEAD_RATE_BUCKET.get(ip, []) if now - t < 3600]
     if len(recent) >= 10:
-        raise HTTPException(429, "demasiados envíos; probá en unos minutos")
+        raise HTTPException(429, {
+            "code": "rate_limited",
+            "detail": "demasiados envíos; probá en unos minutos",
+            "next": {"action": "retry_after", "retry_after_seconds": 3600},
+        }, headers={"Retry-After": "3600"})
     recent.append(now)
     _LEAD_RATE_BUCKET[ip] = recent
 
@@ -8411,7 +8897,10 @@ def create_ticket(body: TicketCreate, client: dict = Depends(current_client)):
             "category": category}
 
 @app.get("/tickets")
-def my_tickets(client: dict = Depends(current_client)):
+def my_tickets(request: Request, response: Response,
+               client: dict = Depends(current_client),
+               limit: int | None = None, offset: int = 0):
+    _check_token_scope(client, "read")
     with db() as c:
         rows = c.execute(
             "SELECT * FROM tickets WHERE username=? ORDER BY id DESC",
@@ -8423,7 +8912,13 @@ def my_tickets(client: dict = Depends(current_client)):
                          (t["id"],)).fetchone()[0]
             t["n_replies"] = n
             out.append(t)
-    return {"tickets": out}
+    if limit is None and offset == 0:
+        return {"tickets": out}
+    page = _paged(request, response, out, limit, offset)
+    return {"tickets": page["items"], "total": page["total"],
+            "count": page["count"], "limit": page["limit"],
+            "offset": page["offset"], "next": page["next"],
+            "links": page["links"]}
 
 @app.get("/tickets/{tid}")
 def get_ticket(tid: int, client: dict = Depends(current_client)):

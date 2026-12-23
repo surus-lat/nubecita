@@ -192,12 +192,12 @@ class TestInflatedCredits(unittest.TestCase):
         # Debe ser 409 disputed
         self.assertEqual(result["code"], 409, f"inflated credits accepted: {result}")
         resp = json.loads(result["text"])
-        # HTTPException wraps in 'detail'
+        # HTTPException wraps in 'detail'; el handler global puede aplanar los
+        # campos de dominio al top-level y dejar un string en 'detail'
         detail = resp.get("detail", resp)
-        if isinstance(detail, dict):
-            self.assertEqual(detail.get("status"), "disputed")
-        else:
-            self.fail(f"Expected dict detail with status=disputed, got: {resp}")
+        status = detail.get("status") if isinstance(detail, dict) else resp.get("status")
+        self.assertEqual(status, "disputed",
+                         f"Expected status=disputed (detail dict o top-level), got: {resp}")
 
         # Verificar que el asiento quedó como disputed, SIN consumer_signature
         ledger = self.A.q("SELECT * FROM fed_ledger WHERE peer_id=? AND seq=?",

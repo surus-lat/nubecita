@@ -96,7 +96,7 @@ class AIVMIsolationTest(unittest.TestCase):
     def test_list_vms_hides_ai_managed_vms(self):
         _insert_resource(6100)
         _insert_resource(6101, managed_by="ai:ep-x")
-        out = app.list_vms(client=CLIENT)
+        out = app.list_vms(request=None, response=None, client=CLIENT)
         refs = [str(r["ref_id"]) for r in out]
         self.assertIn("6100", refs)
         self.assertNotIn("6101", refs)

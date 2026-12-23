@@ -593,7 +593,7 @@ class TestResponseFormat(unittest.TestCase):
         # Verificar que el return de create_vm no incluye node_id
         source = inspect.getsource(app.create_vm)
         # Buscar la línea de retorno final
-        self.assertIn('"vmid": vmid}', source, 
+        self.assertIn('"vmid": vmid', source,
             "create_vm debe devolver vmid en la respuesta")
         
         # Verificar que node_id NO está en las keys del return

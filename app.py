@@ -7365,10 +7365,25 @@ async def list_services(request: Request, response: Response,
         out.append(d)
     return _paged(request, response, out, limit, offset)
 
+# F-061 (caos 23/12): GET/PUT/DELETE /service/plan caían en /service/{job_id}
+# con job_id='plan' → 404 engañoso 'servicio no encontrado'. Los job_id reales
+# de Nomad son alfanuméricos, así que estas palabras se reservan y se responde
+# con un error accionable en vez de un 404 que hace creer que el servicio no
+# existe (el plan de servicio es POST /service/plan, dry-run).
+_RESERVED_SERVICE_IDS = {"plan", "job", "logs"}
+
+def _reject_reserved_service_id(job_id: str) -> None:
+    if job_id in _RESERVED_SERVICE_IDS:
+        raise HTTPException(
+            400,
+            f"'{job_id}' es una palabra reservada de rutas, no un job_id: "
+            "el plan de servicio es POST /service/plan (dry-run)")
+
 @app.get("/service/{job_id}")
 def get_service(job_id: str, client: dict = Depends(current_client)):
     """F-020 (caos 09/12): fetch por id — antes 405."""
     _check_token_scope(client, "read")
+    _reject_reserved_service_id(job_id)
     with db() as c:
         r = c.execute("SELECT * FROM resources WHERE client_id=? AND kind='container' AND ref_id=? AND status!='deleted' ORDER BY rowid DESC LIMIT 1",
                       (client["id"], job_id)).fetchone()
@@ -7388,6 +7403,7 @@ class ServiceUpdate(BaseModel):
 @app.put("/service/{job_id}")
 def update_service(job_id: str, body: ServiceUpdate, client: dict = Depends(current_client)):
     """Actualiza la configuración de autoscaling de un servicio."""
+    _reject_reserved_service_id(job_id)
     with db() as c:
         r = c.execute("SELECT * FROM resources WHERE client_id=? AND kind='container' AND ref_id=? AND status!='deleted'",
                       (client["id"], job_id)).fetchone()
@@ -7418,6 +7434,7 @@ def update_service(job_id: str, body: ServiceUpdate, client: dict = Depends(curr
 
 @app.delete("/service/{job_id}")
 async def delete_service(job_id: str, client: dict = Depends(current_client)):
+    _reject_reserved_service_id(job_id)
     with db() as c:
         r = c.execute("SELECT * FROM resources WHERE client_id=? AND kind='container' AND ref_id=?",
                       (client["id"], job_id)).fetchone()

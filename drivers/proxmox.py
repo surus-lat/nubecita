@@ -183,41 +183,60 @@ class ProxmoxDriver:
         """W4.3 B1: Usa _build_auth_header para soportar formato completo o legacy."""
         return {"Authorization": _build_auth_header(self._token_val)}
     
+    # F-060 (caos 23/12): errores de CONEXIÓN httpx (ReadError/ConnectError/…)
+    # a la API de PVE se propagaban SIN catchear → 500 crudo al cliente
+    # (1/220 deletes bajo storm; conexiones keep-alive muertas entre llamadas).
+    # Ahora: métodos idempotentes (GET/DELETE/PUT) reintentan con backoff;
+    # POST sólo reintenta si la conexión NUNCA se estableció (ConnectError/
+    # ConnectTimeout — sin riesgo de duplicar el side-effect). Error de
+    # transporte tras agotar reintentos → DriverError 502/503 accionable,
+    # nunca 500.
+    _F060_RETRYABLE_POST = (httpx.ConnectError, httpx.ConnectTimeout)
+
+    async def _request(self, method: str, path: str, *,
+                       data: dict | None = None, timeout: int = 120) -> dict:
+        url = f"{self._base_url}/api2/json{path}"
+        attempts = 3
+        last: Exception | None = None
+        r = None
+        for i in range(attempts):
+            try:
+                async with httpx.AsyncClient(verify=False, timeout=timeout) as c:
+                    r = await getattr(c, method)(
+                        url, headers=self._headers(),
+                        **({"data": data} if data is not None else {}))
+                break
+            except httpx.RequestError as e:
+                last = e
+                retryable = method != "post" or isinstance(e, self._F060_RETRYABLE_POST)
+                if not retryable or i == attempts - 1:
+                    break
+                await asyncio.sleep(0.5 * (i + 1))
+        if last is not None:
+            raise DriverError(
+                502,
+                f"PVE conexión: error de transporte ({type(last).__name__}): {last}",
+                http_status=503)
+        if r.status_code >= 400:
+            raise DriverError(502, f"PVE error {r.status_code}: {r.text[:200]}",
+                             http_status=_pve_http_status(r.status_code, r.text))
+        return r.json()
+
     async def _get(self, path: str) -> dict:
         """GET a la API de PVE."""
-        async with httpx.AsyncClient(verify=False, timeout=30) as c:
-            r = await c.get(f"{self._base_url}/api2/json{path}", headers=self._headers())
-        if r.status_code >= 400:
-            raise DriverError(502, f"PVE error {r.status_code}: {r.text[:200]}",
-                             http_status=_pve_http_status(r.status_code, r.text))
-        return r.json()
-    
+        return await self._request("get", path, timeout=30)
+
     async def _post(self, path: str, data: dict) -> dict:
         """POST a la API de PVE."""
-        async with httpx.AsyncClient(verify=False, timeout=120) as c:
-            r = await c.post(f"{self._base_url}/api2/json{path}", headers=self._headers(), data=data)
-        if r.status_code >= 400:
-            raise DriverError(502, f"PVE error {r.status_code}: {r.text[:200]}",
-                             http_status=_pve_http_status(r.status_code, r.text))
-        return r.json()
-    
+        return await self._request("post", path, data=data)
+
     async def _delete(self, path: str) -> dict:
         """DELETE a la API de PVE."""
-        async with httpx.AsyncClient(verify=False, timeout=120) as c:
-            r = await c.delete(f"{self._base_url}/api2/json{path}", headers=self._headers())
-        if r.status_code >= 400:
-            raise DriverError(502, f"PVE error {r.status_code}: {r.text[:200]}",
-                             http_status=_pve_http_status(r.status_code, r.text))
-        return r.json()
-    
+        return await self._request("delete", path)
+
     async def _put(self, path: str, data: dict) -> dict:
         """PUT a la API de PVE."""
-        async with httpx.AsyncClient(verify=False, timeout=120) as c:
-            r = await c.put(f"{self._base_url}/api2/json{path}", headers=self._headers(), data=data)
-        if r.status_code >= 400:
-            raise DriverError(502, f"PVE error {r.status_code}: {r.text[:200]}",
-                             http_status=_pve_http_status(r.status_code, r.text))
-        return r.json()
+        return await self._request("put", path, data=data)
     
     def _get_sync(self, path: str) -> dict:
         """GET síncrono (para probe, que es sync)."""

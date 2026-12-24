@@ -1372,7 +1372,6 @@ function clientHtml(){
 function skelTable(){return `<nc-skel-table rows="3" cols="6"></nc-skel-table>`;}
 /* ── health cards del Resumen: indicadores mínimos que escalan de 1 a 100 unidades
    sin alterar el layout (alto fijo, filas acotadas a HMAX + «+N más») ── */
-function tipIco(t){return `<span class="tip" tabindex="0" role="note" title="${esc(t)}" aria-label="${esc(t)}">?</span>`;}
 function healthOf(st){const s=String(st||"");if(s==="running"||s==="ok"||s==="done")return "ok";if(s==="failed"||s==="error")return "bad";if(s==="stopped"||s==="deleted")return "idle";return "warn";}
 const HMAX=4;
 function hCard(title,items,loadPct,loadCls,tab,emptyTxt){
@@ -2225,6 +2224,7 @@ document.addEventListener("keydown",e=>{
   else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first.focus();}
 });
 /* AI_TESTABLE_BEGIN */
+function tipIco(t){return `<span class="tip" tabindex="0" role="note" title="${esc(t)}" aria-label="${esc(t)}">?</span>`;}
 const aiState={images:[],endpoints:[],loaded:false,loading:false,deploying:false,lastFocus:null,createdId:null};
 const AI_STATUS={
   running:["Activo","running"],

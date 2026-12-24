@@ -1,8 +1,8 @@
 #!/bin/bash
-# QUÉ HACE: despliega /opt/nubecita en CT137 al commit pedido (default origin/main).
-# Backup del árbol vivo y de las SQLite antes de tocar nada; reset --hard al commit;
-# reinstala deps idempotente; restart + health check; rollback automático del backup
-# si la app no levanta. No toca /etc/nubecita, el venv ni ssh-gateway.
+# QUÉ HACE: despliega la app al commit pedido (default origin/main) en el servidor
+# de producción. Backup del árbol vivo y de las SQLite antes de tocar nada;
+# checkout del commit; restart + health check; rollback automático del backup
+# si la app no levanta. No toca configuración ni el gateway de SSH.
 set -euo pipefail
 REF="${1:-origin/main}"
 cd /opt/nubecita

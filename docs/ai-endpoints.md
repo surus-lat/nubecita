@@ -6,7 +6,9 @@ es una **imagen autocontenida del catálogo**; la imagen ya contiene motor y
 modelo.
 
 > Esta es una primera versión para demostrar la visión. Las limitaciones y el
-> trabajo pendiente están en `docs/ai-endpoints-backlog.md`.
+> trabajo pendiente están en `docs/ai-endpoints-backlog.md`. La autoría,
+> build y publicación de imágenes del catálogo están en
+> `docs/ai-image-authoring.md`.
 
 ## 1. Arquitectura
 

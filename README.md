@@ -63,7 +63,8 @@ de la landing mapea directo sobre el producto:
 - **Servicios Nomad**: además de VMs, podés desplegar jobs docker (APIs, sitios web).
 - **AI endpoints autocontenidos**: elegís una imagen del catálogo y obtenés una
   API OpenAI-compatible; nubecita resuelve motor, GPU, nodo y ciclo de vida.
-  Ver `docs/ai-endpoints.md`.
+  Ver `docs/ai-endpoints.md`; para construir y publicar tus propias imágenes
+  del catálogo, `docs/ai-image-authoring.md`.
 - **Tokens de API por usuario**: varios tokens con etiqueta, revocables uno por uno.
 - **Ticketera de soporte** integrada (cliente ↔ admin) y documentación de la API dentro de la
   propia app, más Swagger en `/docs`.

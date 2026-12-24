@@ -209,6 +209,47 @@ class NodeDriver(Protocol):
         """
         ...
 
+    # ─── Operaciones de host (deslock PVE: el transporte vive en el driver) ──
+    # Antes app.py hablaba directo con el worker del host PVE (INJECT_HOST /
+    # INJECT_TOKEN) para estas tres cosas. Son escape hatches de PVE: la API
+    # REST de PVE no puede escribir archivos dentro de un LXC, no tiene la
+    # opción 'cloudinit' en /qemu/{vmid}/config (F-048) y el cloudapi (LXC)
+    # no ve el sysfs de las GPUs del host. Cada driver las resuelve con su
+    # mecanismo nativo o con su equivalente:
+    #   - proxmox: worker cloud-inject (root en el nodo PVE)
+    #   - agent:   comandos al agente del nodo (user-data en create(), etc.)
+    #   - fake:    registran la llamada (tests)
+    # Semántica de error: DriverError(502) si el mecanismo falla, 501 si el
+    # backend no tiene equivalente. app.py traduce a HTTPException.
+
+    async def write_cloudinit_snippet(self, vmid: int, content: str) -> str:
+        """Provee el user-data cloud-init de una VM y devuelve su referencia.
+
+        PVE: escribe un snippet en el storage del host vía el worker y devuelve
+        el volid para `cicustom` (p.ej. 'STORAGE:snippets/nubecita-cd-6100.yaml').
+        Otros backends: implementarlo si tienen mecanismo equivalente; si no,
+        DriverError(501) con mensaje claro.
+        """
+        ...
+
+    async def inject_tmpfs_service(self, vmid: int) -> dict:
+        """(LXC en PVE) Inyecta tmpfs-limits.service vía el worker del host.
+
+        systemd dimensiona /dev/shm, /run y /run/user/0 contra la RAM del HOST
+        antes de que lxcfs sirva el valor del container; el service remonta los
+        tmpfs a proporción de la RAM real del container en cada boot.
+        No-op ({"ok": True, "skipped": True}) en backends donde no aplica.
+        """
+        ...
+
+    async def gpu_health(self) -> dict:
+        """Salud eléctrica de las GPUs del nodo: {addr: {"alive": bool, ...}}.
+
+        Fail-open: {} si el backend no lo soporta o la probe falla — nunca
+        castigar al pool de GPUs por un monitor caído.
+        """
+        ...
+
     # ─── Operaciones adicionales (W2.5) ───────────────────────────────────
 
     async def system_info(self) -> dict:

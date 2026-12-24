@@ -85,91 +85,80 @@ CONTAINER_BACKEND = os.environ.get(
 tunnel_manager = tunnel.TunnelManager()
 docker_driver = containers.DockerContainerDriver()
 incus_container_driver = containers.IncusContainerDriver()
-# worker de inyección SSH en el host (pct push, solo vía token)
-INJECT_HOST = os.environ.get("INJECT_HOST", "http://inject.example:8090")
-INJECT_TOKEN = os.environ.get("INJECT_TOKEN", "")
+# ─── Operaciones de host (escape hatches PVE) — deslock: el transporte vive
+# en drivers/. inject_ssh / tmpfs-limits / snippets cloud-init / gpu_health
+# hablaban directo con el worker del host PVE (INJECT_HOST/INJECT_TOKEN). Ese
+# transporte es mecanismo PVE y vive en ProxmoxDriver (drivers/proxmox.py);
+# acá quedan wrappers finos que resuelven el driver del nodo y traducen
+# DriverError a HTTPException (mismos códigos que antes). La política (unión
+# de keys con la service key) sigue en app.py. El ratchet
+# (scripts/ratchet_pve_calls.py) penaliza INJECT_HOST/INJECT_TOKEN fuera de
+# drivers/ para que esto no vuelva a aparecer.
+
+def _driver_for_vmid(vmid: int):
+    """Driver del nodo que hospeda un vmid (resources.node_id); fallback pve-1."""
+    node_id = ""
+    try:
+        with db() as c:
+            r = c.execute("SELECT node_id FROM resources WHERE ref_id=? "
+                          "ORDER BY id DESC LIMIT 1", (str(vmid),)).fetchone()
+        if r is not None:
+            node_id = dict(r).get("node_id") or ""
+    except Exception:
+        node_id = ""
+    return _driver_for_node(node_id or "pve-1")
+
 
 async def inject_ssh(vmid: int, ssh_key: str):
-    """Escribe /root/.ssh/authorized_keys en el LXC vía el worker del host."""
+    """Inyecta claves SSH en el guest vía el driver del nodo.
+
+    El worker del host REEMPLAZA authorized_keys, así que se manda la UNIÓN
+    (service key + keys del usuario). El transporte (worker HTTP en PVE,
+    comando al agente, exec en incus) vive en el driver — ver
+    ProxmoxDriver.inject_ssh y AgentDriver.inject_ssh.
+    """
     keys = [l for l in (ssh_key or "").splitlines() if l.strip()]
     sp = service_key_pub()
     if sp and sp not in keys:
         keys.append(sp)
-    if not INJECT_TOKEN or not keys:
+    if not keys:
         return
-    r = None
-    last_err = None
-    for attempt in range(4):  # el worker del host puede estar reiniciando (reboot PVE)
-        try:
-            async with httpx.AsyncClient(verify=False, timeout=90) as c:
-                r = await c.post(f"{INJECT_HOST}/inject",
-                                 headers={"Authorization": f"Bearer {INJECT_TOKEN}"},
-                                 json={"ct": str(vmid), "key": "\n".join(keys)})
-            break
-        except httpx.HTTPError as e:
-            last_err = e
-            await asyncio.sleep(5 * (attempt + 1))
-    if r is None:
-        raise HTTPException(502, f"inject SSH: worker del host inalcanzable: {last_err}")
-    if r.status_code >= 400:
-        raise HTTPException(502, f"inject SSH falló: {r.text[:200]}")
-    return r.json()
+    drv = _driver_for_vmid(vmid)
+    try:
+        return await drv.inject_ssh(vmid, "\n".join(keys))
+    except drivers.DriverError as e:
+        raise HTTPException(e.status_code, e.detail)
 
 
 async def inject_tmpfs_service(vmid: int):
-    """Inyecta tmpfs-limits.service al LXC vía el worker del host.
-
-    systemd monta /dev/shm (50%), /run (20%), /run/user/0 (10%) leyendo
-    /proc/meminfo ANTES de que lxcfs sirva el valor del container → los
-    tmpfs quedan sized contra la RAM del HOST (63G de /dev/shm en una VM
-    de 2GB). Es techo visual (el cgroup memory.max corta la RAM al límite
-    asignado), pero se inyecta un service que remonta /dev/shm y /run/user/0
-    a proporción de la RAM real del container en cada boot. /run y /run/lock
-    no se pueden remontar desde el LXC unprivileged (PVE los monta desde el
-    host, write-protected). Requiere el container corriendo (pct push)."""
-    if not INJECT_TOKEN:
-        return
-    async with httpx.AsyncClient(verify=False, timeout=90) as c:
-        r = await c.post(f"{INJECT_HOST}/tmpfs",
-                         headers={"Authorization": f"Bearer {INJECT_TOKEN}"},
-                         json={"ct": str(vmid)})
-    if r.status_code >= 400:
-        raise HTTPException(502, f"inject tmpfs falló: {r.text[:200]}")
-    return r.json()
+    """Inyecta tmpfs-limits.service al LXC vía el driver del nodo (ver
+    ProxmoxDriver.inject_tmpfs_service). No-op en backends sin worker PVE."""
+    drv = _driver_for_vmid(vmid)
+    fn = getattr(drv, "inject_tmpfs_service", None)
+    if fn is None:
+        return {"ok": True, "skipped": True}
+    try:
+        return await fn(vmid)
+    except drivers.DriverError as e:
+        raise HTTPException(e.status_code, e.detail)
 
 
 async def write_cloudinit_snippet(vmid: int, content: str) -> str:
-    """Escribe el user-data cloud-init de una VM QEMU como snippet en el
-    storage del host, vía el worker (root en el host). Devuelve el volid
-    para cicustom (p.ej. 'INTELSSD0:snippets/nubecita-cd-6100.yaml').
+    """Provee el user-data cloud-init de la VM vía el driver del nodo y
+    devuelve la referencia para cicustom.
 
     F-048: PVE 8.4 NO tiene la opción 'cloudinit' en /qemu/{vmid}/config
-    (400 'Unknown option'): antes el user-data se mandaba así, el 400 se
-    tragaba en silencio y el bootstrap de los AI endpoints jamás corría
-    (el Engine nunca arrancaba → timeout de NUBECITA_AI_STARTUP_TIMEOUT).
-    El mecanismo real es cicustom=user=<storage>:snippets/<archivo>."""
-    if not INJECT_TOKEN:
-        raise HTTPException(502, "INJECT_TOKEN sin configurar: no se puede escribir el snippet cloud-init")
-    name = f"nubecita-cd-{vmid}.yaml"
-    last_err = None
-    for attempt in range(3):  # el worker puede estar reiniciando (reboot PVE)
-        try:
-            async with httpx.AsyncClient(verify=False, timeout=60) as c:
-                r = await c.post(f"{INJECT_HOST}/snippet",
-                                 headers={"Authorization": f"Bearer {INJECT_TOKEN}"},
-                                 json={"name": name, "content": content})
-            break
-        except httpx.HTTPError as e:
-            last_err = e
-            await asyncio.sleep(3 * (attempt + 1))
-    else:
-        raise HTTPException(502, f"snippet cloud-init: worker del host inalcanzable: {last_err}")
-    if r.status_code >= 400:
-        raise HTTPException(502, f"snippet cloud-init falló: {r.text[:200]}")
-    volid = (r.json() or {}).get("volid")
-    if not volid:
-        raise HTTPException(502, "worker /snippet devolvió respuesta sin volid")
-    return volid
+    (400 'Unknown option'): el mecanismo real es
+    cicustom=user=<storage>:snippets/<archivo> (ProxmoxDriver).
+    """
+    drv = _driver_for_vmid(vmid)
+    fn = getattr(drv, "write_cloudinit_snippet", None)
+    if fn is None:
+        raise HTTPException(501, f"el driver del nodo no soporta snippets cloud-init ({type(drv).__name__})")
+    try:
+        return await fn(vmid, content)
+    except drivers.DriverError as e:
+        raise HTTPException(e.status_code, e.detail)
 
 NOMAD_TOKEN = os.environ.get("NOMAD_TOKEN", "")  # opcional
 VM_ID_BASE = 6100
@@ -2699,27 +2688,25 @@ async def _pci_mappings(drv=None) -> dict:
     return out
 
 async def _gpu_health(node_id: str = "") -> dict:
-    """Estado electrico de las GPUs del host via el worker (sysfs del host).
+    """Estado eléctrico de las GPUs del nodo vía el driver (deslock PVE).
 
-    El cloudapi corre en un LXC y no puede leer /sys/bus/pci del host: el
-    worker cloud-inject expone POST /gpu_health -> {addr: {alive, power}}.
-    alive=False = config space lee todo ff (GPU colgada a nivel PCIe; solo
-    revive con power-cycle/reboot). Fail-OPEN: si el worker no responde,
-    ninguna GPU se marca muerta (no castigar al pool por un worker caido).
+    El transporte (worker /gpu_health leyendo el sysfs del host PVE) vive en
+    ProxmoxDriver.gpu_health. Fail-OPEN: {} si el driver no lo soporta o la
+    probe falla — ninguna GPU se marca muerta por un monitor caído.
 
-    W4.2: Recibe node_id para soportar múltiples nodos con GPU (futuro: el
-    endpoint del worker dependerá del nodo). Por ahora usa INJECT_HOST global.
+    W4.2: Recibe node_id para soportar múltiples nodos con GPU.
     """
-    if not INJECT_TOKEN:
+    try:
+        drv = _driver_for_node(node_id)
+    except HTTPException:
+        return {}
+    fn = getattr(drv, "gpu_health", None)
+    if fn is None:
         return {}
     try:
-        async with httpx.AsyncClient(verify=False, timeout=10) as c:
-            r = await c.post(f"{INJECT_HOST}/gpu_health",
-                             headers={"Authorization": f"Bearer {INJECT_TOKEN}"})
-        if r.status_code != 200:
-            return {}
-        return r.json() if isinstance(r.json(), dict) else {}
-    except (httpx.HTTPError, ValueError):
+        h = await fn()
+        return h if isinstance(h, dict) else {}
+    except Exception:
         return {}
 
 

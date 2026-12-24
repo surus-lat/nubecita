@@ -126,7 +126,7 @@ salvo los tokens):
 | `CLOUDAPI_DB` | ruta de la base SQLite |
 | `PVE_TOKEN_VAL` | token de la API de Proxmox VE (`PVE_USER` / `PVE_TOKEN_NAME` en el código) |
 | `ADMIN_TOKEN` | token del panel de administración |
-| `INJECT_HOST`, `INJECT_TOKEN` | worker del host (inyección SSH / tmpfs) |
+| `INJECT_HOST`, `INJECT_TOKEN` | worker del host PVE (inyección SSH / tmpfs / snippets cloud-init / salud de GPUs); los consume `drivers/proxmox.py` |
 | `NOMAD_HOST`, `NOMAD_TOKEN` | cluster Nomad (opcional) |
 | `CLOUD_DOMAIN` / `SSH_DOMAIN` | dominios públicos de la app y del gateway SSH — **`CLOUD_DOMAIN` es obligatoria** (sin default: el server falla al arrancar si falta; docker-compose.yml y los instaladores ya la setean) |
 | `GPU_TEMPLATE_VID`, `GPU_DISK_STORAGE` | template QEMU con driver NVIDIA y storage de discos GPU |

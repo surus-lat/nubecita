@@ -312,6 +312,21 @@ class AgentDriver:
         result = await self._wait_ack(cmd_id)
         return result
 
+    # ─── Operaciones de host: el agente NO tiene worker PVE ───────────────
+    # El user-data cloud-init lo aplica el agente en create() (ISO propia);
+    # los tmpfs de LXC y la salud eléctrica del host no aplican a este backend.
+
+    async def write_cloudinit_snippet(self, vmid: int, content: str) -> str:
+        raise DriverError(501, "write_cloudinit_snippet: el driver agent aplica user-data en create(); el snippet es mecanismo del worker PVE")
+
+    async def inject_tmpfs_service(self, vmid: int) -> dict:
+        return {"ok": True, "skipped": True}
+
+    async def gpu_health(self) -> dict:
+        # Fail-open: el hardware del agente se anuncia por heartbeat; la salud
+        # eléctrica por sysfs no existe acá.
+        return {}
+
     async def export_vm(self, vmid: int, kind: str = "", dest_path: Optional[str] = None) -> dict:
         """Solicita al agente exportar el disco qcow2 de la VM (tested exit capability)."""
         cmd_id = self._enqueue_command("export_vm", {"vmid": vmid, "dest_path": dest_path or ""})

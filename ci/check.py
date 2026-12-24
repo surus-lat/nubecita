@@ -99,12 +99,14 @@ def check_ratchet_pve_calls(wt, failures):
         if fn not in ("app.py",):
             continue
 
-        for lineno, kind in rpc.count_pve_calls(path) + rpc.count_node_paths(path):
+        for lineno, kind in (rpc.count_pve_calls(path)
+                             + rpc.count_node_paths(path)
+                             + rpc.count_worker_refs(path)):
             hits.append(f"{fn}:{lineno} {kind}")
 
     # W2.5: ratchet bloqueante — 0 violations fuera de drivers/
     if hits:
-        failures.append(f"ratchet pve_*/nodes/: {len(hits)} violations fuera de drivers/ (meta: 0): " + ", ".join(hits[:5]))
+        failures.append(f"ratchet pve_*/nodes/worker: {len(hits)} violations fuera de drivers/ (meta: 0): " + ", ".join(hits[:5]))
 
 
 def check_tla(wt, failures, skipped):

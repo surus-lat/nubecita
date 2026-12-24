@@ -13,6 +13,11 @@ import sys
 PVE_FUNCS = {"pve_get", "pve_post", "pve_delete", "pve_put", "pve_get_sync"}
 NODE_PATH_PAT = re.compile(r"/nodes/\{")
 
+# Deslock PVE: el worker cloud-inject del host (INJECT_HOST/INJECT_TOKEN) es
+# mecanismo PVE: su transporte vive en drivers/proxmox.py. Estas referencias
+# fuera de drivers/ son el mismo lock-in que ya penaliza este ratchet.
+WORKER_IDENTS = {"INJECT_HOST", "INJECT_TOKEN"}
+
 # W2.6: HTTP clients que podrían usarse para bypass fuera de drivers/
 HTTP_CLIENT_MODULES = {"httpx", "requests", "urllib.request"}
 
@@ -102,17 +107,41 @@ def count_node_paths(path):
     return sorted(set(hits))
 
 
+def count_worker_refs(path):
+    """Cuenta referencias al worker del host (INJECT_HOST/INJECT_TOKEN) fuera
+    de drivers/: identificadores y strings que los mencionen.
+
+    El transporte del worker vive en ProxmoxDriver; app.py solo delega vía
+    drivers. Si esto vuelve a aparecer fuera de drivers/, el lock-in PVE
+    regresó.
+    """
+    tree = ast.parse(open(path, encoding="utf-8").read(), path)
+    hits = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id in WORKER_IDENTS:
+            hits.append((node.lineno, f"worker:{node.id}"))
+        elif isinstance(node, ast.Attribute) and node.attr in WORKER_IDENTS:
+            hits.append((node.lineno, f"worker:{node.attr}"))
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            for w in WORKER_IDENTS:
+                if w in node.value:
+                    hits.append((node.lineno, f"worker:{w}"))
+                    break
+    return sorted(set(hits))
+
+
 def main():
     path = sys.argv[1] if len(sys.argv) > 1 else "app.py"
     calls = count_pve_calls(path)
     paths = count_node_paths(path)
-    
-    all_hits = sorted(set(calls + paths), key=lambda x: x[0])
+    workers = count_worker_refs(path)
+
+    all_hits = sorted(set(calls + paths + workers), key=lambda x: x[0])
     
     for lineno, kind in all_hits:
         print(f"{path}:{lineno} {kind}")
     
-    print(f"Total: {len(all_hits)} (calls: {len(calls)}, paths: {len(paths)})")
+    print(f"Total: {len(all_hits)} (calls: {len(calls)}, paths: {len(paths)}, worker: {len(workers)})")
     return len(all_hits)
 
 

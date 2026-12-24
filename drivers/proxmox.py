@@ -832,12 +832,126 @@ class ProxmoxDriver:
         except DriverError:
             return []
     
-    # ─── Inject SSH (para LXC, no QEMU) ───────────────────────────────────
-    # La inyección real la hace el worker inject_host; el driver no la hace
+    # ─── Operaciones de host vía el worker cloud-inject (deslock PVE) ─────
+    # La API REST de PVE no puede: escribir archivos dentro de un LXC, fijar
+    # user-data cloud-init en QEMU (F-048: 400 'Unknown option' en la opción
+    # 'cloudinit') ni leer el sysfs de las GPUs del host. El worker
+    # cloud-inject (worker/inject_worker.py, root en el nodo PVE) cubre esos
+    # tres escape hatches. El transporte vive ACÁ (no en app.py): el ratchet
+    # (scripts/ratchet_pve_calls.py) penaliza INJECT_HOST/INJECT_TOKEN fuera
+    # de drivers/. El token se lee del env en cada llamada (no en import).
+
+    @staticmethod
+    def _worker_cfg() -> tuple:
+        return (os.environ.get("INJECT_HOST", "http://inject.example:8090"),
+                os.environ.get("INJECT_TOKEN", ""))
+
+    async def _worker_post(self, path: str, payload: dict, timeout: int = 90,
+                           attempts: int = 1, backoff: int = 0,
+                           err_prefix: str = "worker") -> dict:
+        """POST al worker del host. Devuelve el JSON (o {}); DriverError(502).
+
+        attempts>1 con backoff creciente: el worker puede estar reiniciando
+        (reboot del nodo PVE). Los errores de red se reintenta; los HTTP >=400
+        fallan directo (no son transitorios).
+        """
+        host, token = self._worker_cfg()
+        if not token:
+            raise DriverError(502, "INJECT_TOKEN sin configurar: no se puede hablar con el worker del host")
+        last_err = None
+        r = None
+        for attempt in range(max(1, attempts)):
+            try:
+                async with httpx.AsyncClient(verify=False, timeout=timeout) as c:
+                    r = await c.post(f"{host}{path}",
+                                     headers={"Authorization": f"Bearer {token}"},
+                                     json=payload)
+                break
+            except httpx.HTTPError as e:
+                last_err = e
+                if attempt < attempts - 1:
+                    await asyncio.sleep(backoff * (attempt + 1))
+        if r is None:
+            raise DriverError(502, f"{err_prefix}: worker del host inalcanzable: {last_err}")
+        if r.status_code >= 400:
+            raise DriverError(502, f"{err_prefix} falló: {r.text[:200]}")
+        try:
+            j = r.json()
+        except ValueError:
+            return {}
+        return j if isinstance(j, dict) else {}
+
     async def inject_ssh(self, vmid: int, keys: str) -> dict:
-        """No-op: la inyección SSH la hace el worker, no el driver PVE."""
-        return {}
-    
+        """Inyecta authorized_keys en el LXC vía el worker del host (/inject).
+
+        El worker REEMPLAZA el archivo: el llamador pasa la unión completa de
+        claves (service key + keys del usuario). No-op si no hay keys o no está
+        configurado INJECT_TOKEN (mismo comportamiento que antes de la
+        migración: el provisioning no hard-falla en un PVE sin worker).
+        """
+        keys = (keys or "").strip()
+        if not keys or not self._worker_cfg()[1]:
+            return {"ok": True, "skipped": True}
+        r = await self._worker_post("/inject", {"ct": str(vmid), "key": keys},
+                                    timeout=90, attempts=4, backoff=5,
+                                    err_prefix="inject SSH")
+        return r or {"ok": True}
+
+    async def write_cloudinit_snippet(self, vmid: int, content: str) -> str:
+        """F-048: escribe el user-data cloud-init como snippet en el storage del
+        host vía el worker y devuelve el volid para cicustom.
+
+        PVE 8.4 NO tiene la opción 'cloudinit' en /qemu/{vmid}/config (400
+        'Unknown option'): el mecanismo real es
+        cicustom=user=<storage>:snippets/<archivo>.
+        """
+        r = await self._worker_post(
+            "/snippet",
+            {"name": f"nubecita-cd-{vmid}.yaml", "content": content},
+            timeout=60, attempts=3, backoff=3, err_prefix="snippet cloud-init")
+        volid = (r or {}).get("volid")
+        if not volid:
+            raise DriverError(502, "worker /snippet devolvió respuesta sin volid")
+        return volid
+
+    async def inject_tmpfs_service(self, vmid: int) -> dict:
+        """Inyecta tmpfs-limits.service al LXC vía el worker del host (/tmpfs).
+
+        systemd monta /dev/shm (50%), /run (20%), /run/user/0 (10%) leyendo
+        /proc/meminfo ANTES de que lxcfs sirva el valor del container → los
+        tmpfs quedan sized contra la RAM del HOST. El service remonta /dev/shm
+        y /run/user/0 a proporción de la RAM real del container en cada boot.
+        /run y /run/lock no se pueden remontar desde el LXC unprivileged.
+        Requiere el container corriendo (pct push). No-op sin INJECT_TOKEN.
+        """
+        if not self._worker_cfg()[1]:
+            return {"ok": True, "skipped": True}
+        r = await self._worker_post("/tmpfs", {"ct": str(vmid)}, timeout=90,
+                                    err_prefix="inject tmpfs")
+        return r or {"ok": True}
+
+    async def gpu_health(self) -> dict:
+        """Salud eléctrica de las GPUs del host vía el worker (/gpu_health).
+
+        El cloudapi corre en un LXC y no puede leer /sys/bus/pci del host:
+        alive=False = config space lee todo ff (GPU colgada a nivel PCIe; solo
+        revive con power-cycle/reboot). Fail-OPEN: si el worker no responde,
+        ninguna GPU se marca muerta (no castigar al pool por un worker caído).
+        """
+        host, token = self._worker_cfg()
+        if not token:
+            return {}
+        try:
+            async with httpx.AsyncClient(verify=False, timeout=10) as c:
+                r = await c.post(f"{host}/gpu_health",
+                                 headers={"Authorization": f"Bearer {token}"})
+            if r.status_code != 200:
+                return {}
+            j = r.json()
+            return j if isinstance(j, dict) else {}
+        except (httpx.HTTPError, ValueError):
+            return {}
+
     async def exec_command(self, vmid: int, cmd: str) -> dict:
         """No soportado directamente por el driver PVE."""
         raise DriverError(501, "exec_command no soportado en ProxmoxDriver")

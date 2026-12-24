@@ -212,6 +212,18 @@ class FakeDriver:
     async def inject_ssh(self, vmid: int, keys: str) -> dict:
         self.calls.append(("inject_ssh", vmid, keys))
         return {"ok": True}
+
+    async def write_cloudinit_snippet(self, vmid: int, content: str) -> str:
+        self.calls.append(("write_cloudinit_snippet", vmid, content))
+        return f"fake:snippets/nubecita-cd-{vmid}.yaml"
+
+    async def inject_tmpfs_service(self, vmid: int) -> dict:
+        self.calls.append(("inject_tmpfs_service", vmid))
+        return {"ok": True}
+
+    async def gpu_health(self) -> dict:
+        self.calls.append(("gpu_health",))
+        return dict(getattr(self, "_gpu_health_data", {}))
     
     async def exec_command(self, vmid: int, cmd: str) -> dict:
         self.calls.append(("exec_command", vmid, cmd))

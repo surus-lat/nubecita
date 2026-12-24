@@ -390,6 +390,19 @@ class IncusDriver:
         )
         return await self.exec_command(vmid, cmd)
 
+    # ─── Operaciones de host: Incus no tiene worker PVE ─────────────────
+    # Incus aplica cloud-init vía su propia config de instancia; los tmpfs de
+    # LXC PVE y el sysfs de GPUs del host no aplican a este backend.
+
+    async def write_cloudinit_snippet(self, vmid: int, content: str) -> str:
+        raise DriverError(501, "write_cloudinit_snippet: incus aplica user-data en la config de la instancia; el snippet es mecanismo del worker PVE")
+
+    async def inject_tmpfs_service(self, vmid: int) -> dict:
+        return {"ok": True, "skipped": True}
+
+    async def gpu_health(self) -> dict:
+        return {}
+
     async def exec_command(self, vmid: int, cmd: str) -> dict:
         name = self._inst_name(vmid)
         meta = await self._req(

@@ -676,6 +676,27 @@ class ProxmoxDriver:
         """
         await self._put(f"/nodes/{self._node_name}/qemu/{vmid}/config", options)
 
+    async def delete_pci_mapping(self, mapping_id: str) -> bool:
+        """Borra un mapping PCI y verifica que quedó borrado/ausente.
+
+        F-063(b) 2026-12-24: al detener un endpoint AI su GPU se libera
+        borrando el mapping DIRECTO (sin reescribir hostpci al BDF crudo:
+        el token cloud-api no puede escribir hostpci no mapeado — 500
+        'only root can set hostpci0 for non-mapped devices'; la referencia
+        colgante de la VM detenida es inofensiva porque el start re-fija
+        hostpci=mapping antes de arrancar).
+
+        Devuelve True si el mapping ya no existe (borrado o ausente).
+        """
+        try:
+            await self._delete(f"/cluster/mapping/pci/{mapping_id}")
+        except DriverError:
+            pass  # ya no existe
+        try:
+            return mapping_id not in await self._pci_mappings()
+        except DriverError:
+            return False
+
     async def release_gpu(self, mapping_id: str) -> None:
         """Libera una GPU: la VM pasa a BDF crudo y recién se borra el mapping.
 

@@ -2807,15 +2807,21 @@ async def _ai_gpu_detach_for_stop(vmid: int, node_id: str) -> str:
     Una VM detenida ya no necesita passthrough: conservar `hostpci0=
     mapping=<id>` retenía la única GPU del cluster (bloqueaba bakes y
     deploys de otros con 409 — evidencia 24/12: horas de GPU bloqueada por
-    un endpoint detenido legítimamente). Libera el mapping con el
-    mecanismo probado de release_gpu (reescribe hostpciN al BDF crudo y
-    recién borra el mapping); el start la re-reclama
-    (_ai_gpu_reattach_for_start).
+    un endpoint detenido legítimamente).
 
-    Devuelve el mapping id liberado, o '' si la VM no tenía GPU asignada
-    (endpoint sin GPU / ya liberado). Best-effort por arriba (lo llama el
-    stop DESPUÉS de haber detenido la VM: un fallo acá no puede ensuciar
-    el stop ya ocurrido).
+    Mecanismo: se BORRA el mapping PCI directo (sin reescribir hostpci al
+    BDF crudo: el token cloud-api de PVE no puede escribir hostpci no
+    mapeado — 500 'only root can set hostpci0 for non-mapped devices',
+    verificado 24/12 — y la VM queda con una referencia colgante
+    inofensiva mientras está detenida). El start SIEMPRE re-fija
+    hostpci0=mapping=<id> antes de arrancar (dispositivo mapeado: el token
+    sí puede), así que la referencia colgante se repara sola. Si el borrado
+    del mapping fallara, el start reutiliza la referencia existente (mismo
+    id determinista) — sin deadlock.
+
+    Devuelve el mapping id liberado (verificado borrado), o '' si la VM no
+    tenía GPU. Best-effort por arriba (lo llama el stop DESPUÉS de haber
+    detenido la VM: un fallo acá no ensucia el stop ya ocurrido).
     """
     if not node_id:
         return ""
@@ -2829,20 +2835,23 @@ async def _ai_gpu_detach_for_stop(vmid: int, node_id: str) -> str:
             break
     if not map_id:
         return ""
-    await _release_gpu(map_id, node_id)
+    deleted = await drv.delete_pci_mapping(map_id)
+    if not deleted:
+        raise RuntimeError(f"mapping {map_id} sigue retenido tras el stop")
     return map_id
 
 
 async def _ai_gpu_reattach_for_start(vmid: int, node_id: str, prefer_model: str = "") -> str:
     """F-063(b): re-anexa una GPU al arrancar un endpoint AI detenido.
 
-    Espejo de _ai_gpu_detach_for_stop: reclama una GPU libre (409 si no
-    hay — el endpoint queda 'stopped' con el motivo, reanudable) y fija
-    hostpci0 en la config de la VM detenida con la misma forma que el
-    create (mapping=<id>,rombar=0). Idempotente: si la config todavía
-    referencia un mapping vivo (stop previo que no pudo liberar), lo
+    Espejo de _ai_gpu_detach_for_stop. El stop borró el mapping y dejó la
+    referencia hostpci colgante: acá se reclama una GPU libre (409 si no
+    hay — el endpoint queda 'stopped' con el motivo, reanudable) y se
+    re-fija hostpci0 en la config de la VM detenida con la misma forma que
+    el create (mapping=<id>,rombar=0). Idempotente: si la config referencia
+    un mapping vivo que NADIE más usa (stop previo cuyo borrado falló), se
     reutiliza sin reclamar otra. Los endpoints SIN GPU (sin hostpciN en la
-    config) no reclaman nada — devuelve ''.
+    config) no reclaman nada — devuelven ''.
     """
     drv = _driver_for_node(node_id)
     cfgs = await drv._all_qemu_configs()
@@ -2850,13 +2859,28 @@ async def _ai_gpu_reattach_for_start(vmid: int, node_id: str, prefer_model: str 
     has_hostpci = any(str(k).startswith("hostpci") for k in cfg.keys())
     if not has_hostpci:
         return ""  # endpoint sin GPU: no reclamar
+    ref = ""
     for k, v in cfg.items():
         if str(k).startswith("hostpci") and "mapping=" in str(v):
-            mid = str(v).split("mapping=")[1].split(",")[0]
-            maps = await drv._pci_mappings()
-            if mid in maps:
-                return mid  # sigue referido y vivo: reutilizar
+            ref = str(v).split("mapping=")[1].split(",")[0]
             break
+    if ref:
+        maps = await drv._pci_mappings()
+        if ref in maps:
+            # ¿lo referencia OTRA VM además de esta? (si es de otro, no es reutilizable)
+            owned_by_other = False
+            for other_id, other_cfg in cfgs.items():
+                if str(other_id) == str(vmid):
+                    continue
+                for k2, v2 in other_cfg.items():
+                    if str(k2).startswith("hostpci") and f"mapping={ref}" in str(v2):
+                        owned_by_other = True
+                        break
+                if owned_by_other:
+                    break
+            if not owned_by_other:
+                await drv.set_qemu_config(vmid, {"hostpci0": f"mapping={ref},rombar=0"})
+                return ref  # sigue siendo nuestra: reutilizar y normalizar
     result = await _claim_free_gpu(prefer_model, node_id)
     mid = result["mapping_id"]
     await drv.set_qemu_config(vmid, {"hostpci0": f"mapping={mid},rombar=0"})

@@ -2859,8 +2859,7 @@ async def _ai_gpu_reattach_for_start(vmid: int, node_id: str, prefer_model: str 
             break
     result = await _claim_free_gpu(prefer_model, node_id)
     mid = result["mapping_id"]
-    await drv._put(f"/nodes/{drv._node_name}/qemu/{vmid}/config",
-                   {"hostpci0": f"mapping={mid},rombar=0"})
+    await drv.set_qemu_config(vmid, {"hostpci0": f"mapping={mid},rombar=0"})
     return mid
 
 VM_TEMPLATES = {

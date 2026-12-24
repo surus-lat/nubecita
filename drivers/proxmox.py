@@ -666,6 +666,16 @@ class ProxmoxDriver:
             return {"gpu": g, "mapping_id": map_id}
         raise DriverError(409, "no hay GPUs disponibles en el cluster")
     
+    async def set_qemu_config(self, vmid: int, options: dict) -> None:
+        """Fija opciones en la config de una VM QEMU (PVE API).
+
+        F-063(b) 2026-12-24: re-anexión de hostpci al arrancar endpoints
+        AI detenidos (la GPU se libera al detener y se re-reclama al
+        arrancar). Vive acá por el ratchet W2.5: las llamadas crudas a la
+        API de nodos PVE viven SOLO en drivers/.
+        """
+        await self._put(f"/nodes/{self._node_name}/qemu/{vmid}/config", options)
+
     async def release_gpu(self, mapping_id: str) -> None:
         """Libera una GPU: la VM pasa a BDF crudo y recién se borra el mapping.
 

@@ -147,6 +147,39 @@ tr.rowdead td:first-child b{font-weight:400;text-decoration:line-through}
 .stat-card .change.down{background:var(--bad-dim,#f3ddd5);color:var(--bad)}
 .stat-card .change.neutral{background:var(--panel2);color:var(--mut)}
 
+/* Tooltips compactos (?) — el texto largo vive acá, no en el formulario */
+.tip{display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;
+  border-radius:50%;border:1px solid var(--line);color:var(--mut);font-size:10px;font-weight:600;
+  cursor:help;margin-left:5px;vertical-align:1px;flex:0 0 14px;user-select:none}
+.tip:hover,.tip:focus{color:var(--acc);border-color:var(--acc);outline:none}
+.rangehint{font-size:11px;color:var(--mut);flex:0 0 auto}
+
+/* Health cards del Resumen: altura estable, filas acotadas, escala a 100 unidades */
+.hcard{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:14px 16px;
+  display:flex;flex-direction:column;gap:9px;min-height:178px;max-height:178px;overflow:hidden;
+  transition:box-shadow .2s;cursor:pointer}
+.hcard:hover{box-shadow:var(--shadow)}
+.hcard-top{display:flex;align-items:baseline;justify-content:space-between;gap:8px}
+.hcard-top .t{font-size:12px;color:var(--mut);text-transform:uppercase;letter-spacing:.06em}
+.hcard-top .n{font:700 20px/1 var(--disp);letter-spacing:-.02em;color:var(--txt)}
+.hcard-top .n small{font:500 12px var(--body);color:var(--mut)}
+.hload{height:4px;border-radius:2px;background:var(--panel2);overflow:hidden;flex:0 0 4px}
+.hload>i{display:block;height:100%;border-radius:2px;background:var(--ok);transition:width .4s}
+.hload>i.warn{background:var(--warn)}
+.hload>i.bad{background:var(--bad)}
+.hrows{display:flex;flex-direction:column;gap:5px;flex:1;min-height:0;overflow:hidden}
+.hrow{display:flex;align-items:center;gap:7px;font-size:12px;min-width:0;color:var(--txt)}
+.hrow .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hrow .sub{color:var(--mut);font-size:11px;flex:0 0 auto}
+.hdot{width:7px;height:7px;border-radius:50%;flex:0 0 7px;background:var(--mut)}
+.hdot.ok{background:var(--ok)}
+.hdot.bad{background:var(--bad)}
+.hdot.warn{background:var(--warn);animation:blink 1.2s ease-in-out infinite}
+.hmore{font-size:12px;color:var(--acc);cursor:pointer;background:none;border:0;padding:0;text-align:left;flex:0 0 auto}
+.hmore:hover{text-decoration:underline}
+.hempty{font-size:12px;color:var(--mut);flex:1;display:flex;align-items:center}
+.dashmeta{display:flex;gap:16px;font-size:12px;color:var(--mut);margin:-8px 0 18px 2px;min-height:16px;flex-wrap:wrap}
+
 /* Metrics grid */
 .metrics-grid{display:grid;grid-template-columns:2fr 1fr;gap:14px;margin-bottom:20px}
 @media(max-width:1100px){.metrics-grid{grid-template-columns:1fr}}
@@ -948,9 +981,9 @@ const ICO={
   users:`<svg ${_sw}><circle cx="7.5" cy="7" r="2.6"/><path d="M3 15.5c1-2.3 2.7-3.4 4.5-3.4s3.5 1.1 4.5 3.4"/><circle cx="14.5" cy="8" r="2"/><path d="M13 12.6c.6-.2 1.1-.3 1.5-.3 1.3 0 2.6.9 3.3 2.6"/></svg>`
 };
 const CLIENT_NAV=[
-  {k:"res",lbl:"Resumen",icon:"dash",hint:"Cuota, uso y saldo"},
+  {k:"res",lbl:"Resumen",icon:"dash",hint:"Salud y uso de tus unidades"},
+  {k:"ai",lbl:"AI nodes",icon:"ai",hint:"Modelos listos para usar como API"},
   {k:"vms",lbl:"VMs y servicios",icon:"vm",hint:"Creá y gestioná tus recursos"},
-  {k:"ai",lbl:"AI Endpoints",icon:"ai",hint:"Modelos listos para usar como API"},
   {k:"credits",lbl:"Costos y créditos",icon:"coin",hint:"Consumo de los últimos 30 días"},
   {k:"api",lbl:"API y tokens",icon:"api",hint:"Integración y credenciales"},
   {k:"cfg",lbl:"Cuenta",icon:"user",hint:"SSH y claves"},
@@ -1257,6 +1290,7 @@ function clientHtml(){
         </div>
       </div>
       <div class="stats-grid" id="dashStats"></div>
+      <div id="dashMeta" class="dashmeta"></div>
       <div id="lowBal"></div>
       <div class="metrics-grid">
         <div class="chart-card">
@@ -1336,6 +1370,39 @@ function clientHtml(){
   </div>`;}
 
 function skelTable(){return `<nc-skel-table rows="3" cols="6"></nc-skel-table>`;}
+/* ── health cards del Resumen: indicadores mínimos que escalan de 1 a 100 unidades
+   sin alterar el layout (alto fijo, filas acotadas a HMAX + «+N más») ── */
+function tipIco(t){return `<span class="tip" tabindex="0" role="note" title="${esc(t)}" aria-label="${esc(t)}">?</span>`;}
+function healthOf(st){const s=String(st||"");if(s==="running"||s==="ok"||s==="done")return "ok";if(s==="failed"||s==="error")return "bad";if(s==="stopped"||s==="deleted")return "idle";return "warn";}
+const HMAX=4;
+function hCard(title,items,loadPct,loadCls,tab,emptyTxt){
+  const run=items.filter(i=>i.h==="ok").length;
+  const bad=items.some(i=>i.h==="bad");
+  const rows=items.slice(0,HMAX).map(i=>`<div class="hrow"><span class="hdot ${i.h}"></span><span class="nm">${esc(i.n)}</span>${i.s?`<span class="sub">${esc(i.s)}</span>`:""}</div>`).join("");
+  const more=items.length>HMAX?`<button class="hmore" onclick="event.stopPropagation();setClientTab('${tab}')">+${items.length-HMAX} más →</button>`:"";
+  const body=items.length?rows+more:`<div class="hempty">${esc(emptyTxt||"Sin unidades todavía.")}</div>`;
+  const p=Math.max(0,Math.min(100,Math.round(loadPct||0)));
+  const cls=bad?"bad":(loadCls||"");
+  return `<div class="hcard" onclick="setClientTab('${tab}')" role="button" tabindex="0" aria-label="${esc(title)}: ${run} de ${items.length} activas">
+    <div class="hcard-top"><span class="t">${esc(title)}</span><span class="n">${run}<small>/${items.length} activas</small></span></div>
+    <div class="hload" title="${items.length?`${run} de ${items.length} activas · carga ${p}%`:"sin unidades"}"><i class="${cls}" style="width:${items.length?p:0}%"></i></div>
+    <div class="hrows">${body}</div></div>`;
+}
+function renderHealthCards(vms,svs,eps,q,cr){
+  const el=$("#dashStats");if(!el)return;
+  const qu=q.quota||{},u=q.used||{};
+  const aiItems=(eps||[]).map(e=>({n:e.name||e.id||"endpoint",h:healthOf(e.status),s:e.status==="running"?"":String(e.status||"")}));
+  const vmItems=(vms||[]).filter(v=>v.status!=="deleted").map(v=>({n:v.name||v.ref_id,h:healthOf(v.status),s:v.cpu?`${v.cpu}c`:""}));
+  const svItems=(svs||[]).filter(s=>s.status!=="deleted").map(s=>({n:s.name||s.ref_id,h:healthOf(s.status),s:s.replicas?`${s.replicas}r`:""}));
+  const loadCls=p=>p>80?"bad":p>60?"warn":"";
+  const vmLoad=qu.cpu?u.vm_cpu/qu.cpu*100:0;
+  const svLoad=qu.cpu?u.c_cpu/qu.cpu*100:0;
+  el.innerHTML=
+    hCard("AI nodes",aiItems,aiItems.length?aiItems.filter(i=>i.h==="ok").length/aiItems.length*100:0,"","ai","Desplegá un modelo para verlo acá.")+
+    hCard("VMs",vmItems,vmLoad,loadCls(vmLoad),"vms","Creá una VM para verla acá.")+
+    hCard("Servicios",svItems,svLoad,loadCls(svLoad),"vms","Creá un servicio para verlo acá.");
+}
+
 let clientDataLoaded=false;
 async function clientData(){
   // Check if private key is loaded (for SSH button state)
@@ -1345,26 +1412,16 @@ async function clientData(){
     if(v)v.innerHTML=skelTable();
     if(s)s.innerHTML=skelTable();
   }
-  const [q,vms,svs,cr]=await Promise.all([cachedApi("/quota",15000),api("/vm"),api("/service"),cachedApi("/me/credits",15000).catch(()=>null)]);
+  const [q,vms,svs,cr,eps]=await Promise.all([cachedApi("/quota",15000),api("/vm"),api("/service"),cachedApi("/me/credits",15000).catch(()=>null),api("/ai/endpoints").catch(()=>[])]);
   clientDataLoaded=true;
   const u=q.used,qu=q.quota;
   const pct=(a,b)=>b?Math.round(a/b*100)+"%":"—";
-  // New dashboard stats
-  const statCard=(label,value,sub,changeText,changeType)=>`<div class="stat-card">
-    <div class="label">${label}</div>
-    <div class="value">${value}${sub?` <small>${sub}</small>`:""}</div>
-    ${changeText?`<div class="change ${changeType||"neutral"}">${changeText}</div>`:""}
-  </div>`;
-  const vmCount=vms.filter(v=>v.status==="running").length;
-  const svcCount=svs.filter(s=>s.status==="running").length;
-  const totalReplicas=svs.reduce((a,s)=>a+(s.replicas||1),0);
-  const costH=cr?.cost_per_hour||0;
-  const dashEl=$("#dashStats");
-  if(dashEl)dashEl.innerHTML=
-    statCard("VMs Activas",vmCount,"",vms.length>vmCount?`${vms.length-vmCount} detenidas`:"","neutral")+
-    statCard("Servicios",svcCount,`/ ${totalReplicas} réplicas`,svs.some(s=>s.min_replicas===0)?"scale-to-zero activo":"","neutral")+
-    statCard("CPU Usado",u.vm_cpu+u.c_cpu,`/ ${qu.cpu} cores`,pct(u.vm_cpu+u.c_cpu,qu.cpu),"neutral")+
-    statCard("Consumo",fmtCr(costH),"cr/hora",cr?.hours_left?`~${Math.round(cr.hours_left)}h restantes`:"","neutral");
+  // Resumen: 3 health cards (AI nodes / VMs / Servicios) + línea de contexto.
+  renderHealthCards(vms,svs,Array.isArray(eps)?eps:(eps?.endpoints||[]),q,cr);
+  const metaEl=$("#dashMeta");
+  if(metaEl)metaEl.innerHTML=cr
+    ?`<span>Consumo ${fmtCr(cr.cost_per_hour||0)} cr/h${cr.hours_left?` · ~${Math.round(cr.hours_left)} h de saldo`:""}</span><span>CPU ${u.vm_cpu+u.c_cpu}/${qu.cpu} cores</span>`
+    :"";
   // Credits are shown in the stats grid now
   // Resource cards
   const resCardsEl=$("#resourceCards");
@@ -1373,7 +1430,9 @@ async function clientData(){
     if(!allRes.length){
       resCardsEl.innerHTML=`<div class="empty" style="grid-column:1/-1">Sin recursos. <button class="ghost sm" onclick="openCreate('vm')">Crear VM</button> o <button class="ghost sm" onclick="openCreate('sv')">Crear servicio</button></div>`;
     }else{
-      resCardsEl.innerHTML=allRes.map(r=>{
+      const RCAP=8,shown=allRes.slice(0,RCAP);
+      const overflow=allRes.length>RCAP?`<div style="grid-column:1/-1"><button class="hmore" onclick="setClientTab('vms')">+${allRes.length-RCAP} recursos más — ver en VMs y servicios →</button></div>`:"";
+      resCardsEl.innerHTML=shown.map(r=>{
         const isVm=r._type==="vm";
         const cpuPct=r.cpu&&qu.cpu?Math.round(r.cpu/qu.cpu*100):0;
         const ramPct=r.ram_mb&&qu.ram_mb?Math.round(r.ram_mb/qu.ram_mb*100):0;
@@ -1399,7 +1458,7 @@ async function clientData(){
             <button class="danger sm" style="margin-left:auto" onclick="${isVm?`delVm('${esc(r.ref_id)}','${esc(r.name)}',this)`:`delSv('${esc(r.ref_id)}','${esc(r.name)}',this)`}">✕</button>
           </div>
         </div>`;
-      }).join("");
+      }).join("")+overflow;
     }
   }
   // Update usage bars
@@ -1751,8 +1810,8 @@ function openCreate(kind){
     </div>
     <h3>${isVm?"Crear VM":"Crear servicio (contenedor)"}</h3>
     <p class="muted" style="margin-top:0">${isVm
-      ?"Ubuntu 24.04 · IP fija en tu LAN · hostname SSH público propio. Puede tardar ~1 min."
-      :"Contenedor con load balancer incluido (Caddy L7)."}</p>
+      ?"Ubuntu 24.04 · IP fija en tu LAN · SSH propio."
+      :"Contenedor con load balancer incluido."}</p>
     ${isVm?`
       <div class="fld"><label>Nombre</label><input id="cName" placeholder="mi-vm" style="margin-top:0" oninput="namePreview()"></div>
       <div id="cNameOut"></div>
@@ -1768,14 +1827,13 @@ function openCreate(kind){
         <div class="fld"><label>RAM (GB)</label><input id="cRam" type="number" value="2" min="1"></div>
         <div class="fld"><label>Disco (GB)</label><input id="cDisk" type="number" value="10" min="1"></div>
       </div>
-      <div class="fld"><label>GPU (opcional)</label>
+      <div class="fld"><label>GPU${tipIco("Opcional. Con GPU la creación puede tardar 2-3 min.")}</label>
         <select id="cGpu" style="margin-top:0"><option value="">Sin GPU</option></select>
-        <p class="hint" style="margin:6px 0 0">Con GPU la creación puede tardar 2-3 min.</p>
       </div>
       <div class="fld" style="margin-top:14px">
         <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
           <input type="checkbox" id="cInterruptible" style="width:auto">
-          <span>Interrumpible (más barato: se puede pausar si el dueño de la máquina la necesita)</span>
+          <span>Interrumpible${tipIco("Más barato: el servicio puede pausar tu VM si el dueño de la máquina la necesita.")}</span>
         </label>
       </div>`
       :`
@@ -1787,17 +1845,17 @@ function openCreate(kind){
         <button data-p="small" class="on" onclick="pickPreset('small',this)">Small 2c/1G/2rep</button>
         <button data-p="medium" onclick="pickPreset('medium',this)">Medium 4c/4G/2rep</button>
       </div>
-      <div class="fld"><label>Imagen</label><input id="cImg" value="nginx:alpine" placeholder="ej: ghcr.io/org/app:v1"><p class="hint" style="margin:4px 0 0">Docker Hub, GitHub (ghcr.io), GitLab, o cualquier registry.</p></div>
+      <div class="fld"><label>Imagen${tipIco("Docker Hub, GitHub (ghcr.io), GitLab o cualquier registry.")}</label><input id="cImg" value="nginx:alpine" placeholder="ej: ghcr.io/org/app:v1"></div>
       <div class="row">
         <div class="fld"><label>Replicas</label><input id="cRep" type="number" value="2" min="1"></div>
         <div class="fld"><label>CPU (cores)</label><input id="cCpu" type="number" value="2" min="1"></div>
         <div class="fld"><label>RAM (MB)</label><input id="cRam" type="number" value="1024" min="1"></div>
       </div>
       <div class="row" style="margin-top:10px">
-        <div class="fld"><label>Min Replicas (0=scale-to-zero)</label><input id="cMinRep" type="number" value="1" min="0"></div>
-        <div class="fld"><label>Max Replicas</label><input id="cMaxRep" type="number" value="10" min="1"></div>
-        <div class="fld"><label>CPU Threshold (%)</label><input id="cCpuThresh" type="number" value="70" min="1" max="100"></div>
-        <div class="fld"><label>Cooldown (s)</label><input id="cCooldown" type="number" value="60" min="10"></div>
+        <div class="fld"><label>Min réplicas${tipIco("0 = scale-to-zero: escala a cero réplicas cuando no hay tráfico.")}</label><input id="cMinRep" type="number" value="1" min="0"></div>
+        <div class="fld"><label>Max réplicas</label><input id="cMaxRep" type="number" value="10" min="1"></div>
+        <div class="fld"><label>CPU threshold${tipIco("% de CPU que dispara escalar horizontalmente.")}</label><input id="cCpuThresh" type="number" value="70" min="1" max="100"></div>
+        <div class="fld"><label>Cooldown${tipIco("Segundos de espera entre cambios de escala.")}</label><input id="cCooldown" type="number" value="60" min="10"></div>
       </div>`}
     <div class="costbox" id="cCost" style="display:none"></div>
     <div class="preview-box" id="cPreview" style="display:none">
@@ -2500,41 +2558,37 @@ function aiDeployContent(first,images,pickerOpen){
   return `<div id="aiModelPicker">${aiPickerContent(first,images,pickerOpen)}</div>
     <div class="ai-form-row">
       <div class="fld">
-        <label for="aiName">Nombre del endpoint <span class="muted">(opcional)</span></label>
+        <label for="aiName">Nombre${tipIco("Minúsculas, números y guiones. Se usa en la URL. Si lo dejás vacío, generamos uno.")}</label>
         <input id="aiName" name="name" maxlength="48" autocomplete="off" placeholder="ej.: mi-modelo" pattern="[a-z0-9](?:[a-z0-9-]{0,46}[a-z0-9])?">
-        <p class="ai-field-help">Minúsculas, números y guiones. Se usa en la URL. Si lo dejás vacío, generamos uno.</p>
       </div>
       <div class="fld">
-        <label for="aiAutostop">Apagado automático</label>
-        <div style="display:flex;align-items:center;gap:7px"><input id="aiAutostop" type="number" min="0" max="10080" step="1" value="${first.autostop_minutes??15}" style="width:90px" aria-describedby="aiAutostopHelp"><span class="muted" style="font-size:12px">min</span></div>
-        <p class="ai-field-help" id="aiAutostopHelp">${aiAutostopHelp()}</p>
+        <label for="aiAutostop">Apagado automático${tipIco(aiAutostopHelp())}</label>
+        <div style="display:flex;align-items:center;gap:7px"><input id="aiAutostop" type="number" min="0" max="10080" step="1" value="${first.autostop_minutes??15}" style="width:90px"><span class="rangehint">min sin uso</span></div>
       </div>
     </div>
     ${aiEngineParamsRow(first)}
-    <div class="ai-deploy-note" id="aiDeployNote"><span aria-hidden="true">ⓘ</span><span>Al desplegar se busca capacidad disponible y se levanta el modelo. Puede tardar unos minutos. La API key se muestra una sola vez al finalizar.</span></div>`;
+    <div class="ai-deploy-note" id="aiDeployNote"><span aria-hidden="true">ⓘ</span><span>Tarda unos minutos. La API key se muestra una sola vez al finalizar.</span></div>`;
 }
 function aiEngineParamsRow(im){
   const L=im?.limits||{};
   const ctx=L.max_context, run=L.max_running;
   if(!ctx&&!run)return "";
   const fmtCtx=v=>v>=1024?`${Math.round(v/1024)}k`:String(v);
+  const ctxTip=`Ventana de contexto en tokens (${ctx.min.toLocaleString("es-AR")}–${ctx.max.toLocaleString("es-AR")}, default ${fmtCtx(ctx.default)}). Pedir más de lo que el modelo y la GPU permiten deprime el rendimiento: parte del modelo termina en RAM.`;
   let h=`<div class="ai-form-row">
       <div class="fld">
-        <label>Contexto (tokens)</label>
+        <label>Contexto${ctx?tipIco(ctxTip):""}</label>
         <div style="display:flex;align-items:center;gap:7px">`;
   if(ctx){
-    h+=`<input id="aiMaxContext" type="number" min="${ctx.min}" max="${ctx.max}" step="1" value="${ctx.default}" style="width:110px" aria-describedby="aiMaxContextHelp">`;
-  }
-  h+=`<span class="muted" style="font-size:12px">tokens</span></div>`;
-  if(ctx){
-    h+=`<p class="ai-field-help" id="aiMaxContextHelp">Ventana de contexto: entre ${ctx.min.toLocaleString("es-AR")} y ${ctx.max.toLocaleString("es-AR")} (por defecto ${fmtCtx(ctx.default)}). Pedir más de lo que el modelo y la GPU permiten deprime el rendimiento: los pesos terminan descargándose a RAM.</p>`;
+    h+=`<input id="aiMaxContext" type="number" min="${ctx.min}" max="${ctx.max}" step="1" value="${ctx.default}" style="width:110px" title="${esc(ctxTip)}"><span class="rangehint">${fmtCtx(ctx.min)}–${fmtCtx(ctx.max)}</span>`;
   }
   h+=`</div>`;
+  h+=`</div>`;
   if(run){
+    const runTip=`Consultas simultáneas que atiende el modelo (${run.min}–${run.max}, default ${run.default}). Más de lo permitido encola; menos reparte el throughput entre menos conversaciones.`;
     h+=`<div class="fld">
-        <label for="aiMaxRunning">Concurrencia</label>
-        <div style="display:flex;align-items:center;gap:7px"><input id="aiMaxRunning" type="number" min="${run.min}" max="${run.max}" step="1" value="${run.default}" style="width:90px" aria-describedby="aiMaxRunningHelp"><span class="muted" style="font-size:12px">requests a la vez</span></div>
-        <p class="ai-field-help" id="aiMaxRunningHelp">Consultas simultáneas que atiende el modelo: entre ${run.min} y ${run.max}. Más de lo permitido encola; menos reparte el throughput entre menos conversaciones.</p>
+        <label>Concurrencia${tipIco(runTip)}</label>
+        <div style="display:flex;align-items:center;gap:7px"><input id="aiMaxRunning" type="number" min="${run.min}" max="${run.max}" step="1" value="${run.default}" style="width:90px" title="${esc(runTip)}"><span class="rangehint">${run.min}–${run.max}</span></div>
       </div>`;
   }
   return h+`</div>`;
@@ -2549,10 +2603,9 @@ function aiOpenDeploy(preId){
   const pickerOpen=!requested;
   const host=document.createElement("div");
   host.id="aiDeployModal";host.className="modal show";
-  host.innerHTML=`<div class="cbox ai-modal" role="dialog" aria-modal="true" aria-labelledby="aiDeployTitle" aria-describedby="aiDeployIntro">
+  host.innerHTML=`<div class="cbox ai-modal" role="dialog" aria-modal="true" aria-labelledby="aiDeployTitle">
     <button class="x" type="button" onclick="aiCloseDeploy()" aria-label="Cerrar">×</button>
     <h3 id="aiDeployTitle">Desplegar un modelo</h3>
-    <p class="ai-modal-intro" id="aiDeployIntro">Elegí un modelo y confirmá. Cuando esté listo, vas a poder conectarlo a tu aplicación.</p>
     <form id="aiDeployForm" onsubmit="aiSubmit(event)">
       ${aiDeployContent(first,images,pickerOpen)}
       <div class="mfoot">

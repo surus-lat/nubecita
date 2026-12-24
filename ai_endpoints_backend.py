@@ -628,7 +628,9 @@ async def _ai_bake_bg(image_id: str, node_id: str = "pve-1") -> None:
         spec, artifact_url, ip=ip, gw=m.CLOUD_GW,
         dns=os.environ.get("NUBECITA_VM_NAMESERVER", ""), bake=True)
     body = m.VMCreate(cpu=4, ram_gb=8, disk_gb=disk_gb,
-                      name=f"ai-bake-{image_id}"[:15], gpu=False)
+                      # rstrip evita colas "-."/"." al truncar (un id con punto
+                      # dejaba un nombre DNS inválido para PVE, error 400).
+                      name=f"ai-bake-{image_id}"[:15].rstrip("-."), gpu=False)
     ok = False
     err = ""
     try:

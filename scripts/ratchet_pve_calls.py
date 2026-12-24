@@ -13,9 +13,10 @@ import sys
 PVE_FUNCS = {"pve_get", "pve_post", "pve_delete", "pve_put", "pve_get_sync"}
 NODE_PATH_PAT = re.compile(r"/nodes/\{")
 
-# Deslock PVE: el worker cloud-inject del host (INJECT_HOST/INJECT_TOKEN) es
-# mecanismo PVE: su transporte vive en drivers/proxmox.py. Estas referencias
-# fuera de drivers/ son el mismo lock-in que ya penaliza este ratchet.
+# El worker cloud-inject del host (INJECT_HOST/INJECT_TOKEN) es mecanismo de
+# un solo backend: su transporte vive en drivers/proxmox.py. Estas referencias
+# fuera de drivers/ reintroducen dependencia de un backend puntual en el
+# código de producción — el mismo lock-in que ya penaliza este ratchet.
 WORKER_IDENTS = {"INJECT_HOST", "INJECT_TOKEN"}
 
 # W2.6: HTTP clients que podrían usarse para bypass fuera de drivers/
@@ -112,8 +113,8 @@ def count_worker_refs(path):
     de drivers/: identificadores y strings que los mencionen.
 
     El transporte del worker vive en ProxmoxDriver; app.py solo delega vía
-    drivers. Si esto vuelve a aparecer fuera de drivers/, el lock-in PVE
-    regresó.
+    drivers. Si esto vuelve a aparecer fuera de drivers/, el transporte se
+    filtró de vuelta al código de producción.
     """
     tree = ast.parse(open(path, encoding="utf-8").read(), path)
     hits = []

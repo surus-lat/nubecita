@@ -390,9 +390,9 @@ class IncusDriver:
         )
         return await self.exec_command(vmid, cmd)
 
-    # ─── Operaciones de host: Incus no tiene worker PVE ─────────────────
-    # Incus aplica cloud-init vía su propia config de instancia; los tmpfs de
-    # LXC PVE y el sysfs de GPUs del host no aplican a este backend.
+    # ─── Operaciones de host: sin equivalente en este backend ─────────────
+    # Incus aplica cloud-init vía su propia config de instancia; los tmpfs y
+    # el sysfs de GPUs del host no aplican.
 
     async def write_cloudinit_snippet(self, vmid: int, content: str) -> str:
         raise DriverError(501, "write_cloudinit_snippet: incus aplica user-data en la config de la instancia; el snippet es mecanismo del worker PVE")

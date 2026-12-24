@@ -312,9 +312,9 @@ class AgentDriver:
         result = await self._wait_ack(cmd_id)
         return result
 
-    # ─── Operaciones de host: el agente NO tiene worker PVE ───────────────
+    # ─── Operaciones de host: sin equivalente en este backend ─────────────
     # El user-data cloud-init lo aplica el agente en create() (ISO propia);
-    # los tmpfs de LXC y la salud eléctrica del host no aplican a este backend.
+    # los tmpfs de contenedores y la salud eléctrica del host no aplican.
 
     async def write_cloudinit_snippet(self, vmid: int, content: str) -> str:
         raise DriverError(501, "write_cloudinit_snippet: el driver agent aplica user-data en create(); el snippet es mecanismo del worker PVE")

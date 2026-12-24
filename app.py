@@ -85,15 +85,15 @@ CONTAINER_BACKEND = os.environ.get(
 tunnel_manager = tunnel.TunnelManager()
 docker_driver = containers.DockerContainerDriver()
 incus_container_driver = containers.IncusContainerDriver()
-# ─── Operaciones de host (escape hatches PVE) — deslock: el transporte vive
-# en drivers/. inject_ssh / tmpfs-limits / snippets cloud-init / gpu_health
-# hablaban directo con el worker del host PVE (INJECT_HOST/INJECT_TOKEN). Ese
-# transporte es mecanismo PVE y vive en ProxmoxDriver (drivers/proxmox.py);
-# acá quedan wrappers finos que resuelven el driver del nodo y traducen
-# DriverError a HTTPException (mismos códigos que antes). La política (unión
-# de keys con la service key) sigue en app.py. El ratchet
-# (scripts/ratchet_pve_calls.py) penaliza INJECT_HOST/INJECT_TOKEN fuera de
-# drivers/ para que esto no vuelva a aparecer.
+# ─── Operaciones de host (escape hatches) — el transporte vive en drivers/ ──
+# inject_ssh / tmpfs-limits / snippets cloud-init / gpu_health son escape
+# hatches que la API del backend no expone (archivos dentro de un guest,
+# user-data cloud-init, sysfs de GPUs del host). El transporte de cada uno
+# vive en el driver del nodo (ProxmoxDriver los resuelve con su worker);
+# acá solo hay wrappers finos que resuelven el driver y traducen
+# DriverError a HTTPException. La política (unión de keys con la service
+# key) sigue en app.py. El ratchet (scripts/ratchet_pve_calls.py) verifica
+# que INJECT_HOST/INJECT_TOKEN no aparezcan fuera de drivers/.
 
 def _driver_for_vmid(vmid: int):
     """Driver del nodo que hospeda un vmid (resources.node_id); fallback pve-1."""
@@ -2688,9 +2688,9 @@ async def _pci_mappings(drv=None) -> dict:
     return out
 
 async def _gpu_health(node_id: str = "") -> dict:
-    """Estado eléctrico de las GPUs del nodo vía el driver (deslock PVE).
+    """Estado eléctrico de las GPUs del nodo vía el driver.
 
-    El transporte (worker /gpu_health leyendo el sysfs del host PVE) vive en
+    El transporte (worker /gpu_health leyendo el sysfs del host) vive en
     ProxmoxDriver.gpu_health. Fail-OPEN: {} si el driver no lo soporta o la
     probe falla — ninguna GPU se marca muerta por un monitor caído.
 

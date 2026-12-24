@@ -1,7 +1,8 @@
-"""Deslock PVE: el transporte del worker cloud-inject (inject SSH, tmpfs,
-snippet cloud-init, gpu_health) vive en drivers/proxmox.py; app.py solo
-delega vía el driver del nodo y los demás drivers tienen implementación
-explícita (no-op / 501). Este test fija el contrato y el ratchet."""
+"""Operaciones de host en drivers/: el transporte del worker cloud-inject
+(inject SSH, tmpfs, snippet cloud-init, gpu_health) vive en
+drivers/proxmox.py; app.py solo delega vía el driver del nodo y los demás
+drivers tienen implementación explícita (no-op / 501). Este test fija el
+contrato y el ratchet."""
 import asyncio, json, os, sys, tempfile, unittest
 from unittest import mock
 

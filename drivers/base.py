@@ -209,14 +209,12 @@ class NodeDriver(Protocol):
         """
         ...
 
-    # ─── Operaciones de host (deslock PVE: el transporte vive en el driver) ──
-    # Antes app.py hablaba directo con el worker del host PVE (INJECT_HOST /
-    # INJECT_TOKEN) para estas tres cosas. Son escape hatches de PVE: la API
-    # REST de PVE no puede escribir archivos dentro de un LXC, no tiene la
-    # opción 'cloudinit' en /qemu/{vmid}/config (F-048) y el cloudapi (LXC)
-    # no ve el sysfs de las GPUs del host. Cada driver las resuelve con su
-    # mecanismo nativo o con su equivalente:
-    #   - proxmox: worker cloud-inject (root en el nodo PVE)
+    # ─── Operaciones de host ──────────────────────────────────────────────
+    # Escape hatches que la API del backend no expone: escribir archivos
+    # dentro de un guest, proveer user-data cloud-init a VMs clonadas de
+    # plantilla y leer la salud eléctrica de las GPUs del host. Cada driver
+    # las resuelve con su mecanismo nativo o con su equivalente:
+    #   - proxmox: worker cloud-inject (root en el nodo)
     #   - agent:   comandos al agente del nodo (user-data en create(), etc.)
     #   - fake:    registran la llamada (tests)
     # Semántica de error: DriverError(502) si el mecanismo falla, 501 si el

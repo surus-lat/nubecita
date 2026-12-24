@@ -832,14 +832,14 @@ class ProxmoxDriver:
         except DriverError:
             return []
     
-    # ─── Operaciones de host vía el worker cloud-inject (deslock PVE) ─────
+    # ─── Operaciones de host vía el worker cloud-inject ───────────────────
     # La API REST de PVE no puede: escribir archivos dentro de un LXC, fijar
     # user-data cloud-init en QEMU (F-048: 400 'Unknown option' en la opción
     # 'cloudinit') ni leer el sysfs de las GPUs del host. El worker
-    # cloud-inject (worker/inject_worker.py, root en el nodo PVE) cubre esos
-    # tres escape hatches. El transporte vive ACÁ (no en app.py): el ratchet
-    # (scripts/ratchet_pve_calls.py) penaliza INJECT_HOST/INJECT_TOKEN fuera
-    # de drivers/. El token se lee del env en cada llamada (no en import).
+    # cloud-inject (worker/inject_worker.py, root en el nodo) cubre esos tres
+    # escape hatches. El token se lee del env en cada llamada (no en import);
+    # el ratchet (scripts/ratchet_pve_calls.py) verifica que INJECT_HOST /
+    # INJECT_TOKEN no aparezcan fuera de drivers/.
 
     @staticmethod
     def _worker_cfg() -> tuple:
@@ -886,8 +886,8 @@ class ProxmoxDriver:
 
         El worker REEMPLAZA el archivo: el llamador pasa la unión completa de
         claves (service key + keys del usuario). No-op si no hay keys o no está
-        configurado INJECT_TOKEN (mismo comportamiento que antes de la
-        migración: el provisioning no hard-falla en un PVE sin worker).
+        configurado INJECT_TOKEN (el provisioning no hard-falla si el worker
+        no está configurado).
         """
         keys = (keys or "").strip()
         if not keys or not self._worker_cfg()[1]:

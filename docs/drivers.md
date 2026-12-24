@@ -145,13 +145,13 @@ Métodos opcionales (pueden devolver vacío/no-op):
 - `free_gpus()`, `claim_gpu()`, `release_gpu()` — para backends con GPU
 - `inject_ssh()`, `exec_command()` — para backends que lo soporten
 
-### Operaciones de host (deslock PVE)
+### Operaciones de host
 
-Tres operaciones cubren escape hatches de que el backend no expone por su API
+Tres operaciones cubren escape hatches que el backend no expone por su API
 (archivos dentro de un guest, user-data cloud-init en VMs clonadas de
-plantilla, salud eléctrica de GPUs del host). app.py NO las llama directo:
+plantilla, salud eléctrica de GPUs del host). app.py no las llama directo:
 resuelve el driver del nodo (`_driver_for_vmid` / `_driver_for_node`) y
-delega; el transporte vive en cada driver:
+delega — el transporte vive en cada driver:
 
 | Método | proxmox | agent | incus | fake |
 |--------|---------|-------|-------|------|
@@ -159,12 +159,13 @@ delega; el transporte vive en cada driver:
 | `inject_tmpfs_service(vmid)` | worker `/tmpfs` (tmpfs sized contra la RAM del host) | no-op | no-op | registra |
 | `gpu_health() -> {addr: {alive,…}}` | worker `/gpu_health` (sysfs del host; fail-open `{}`) | `{}` | `{}` | configurable |
 
-El worker `cloud-inject` (`worker/inject_worker.py`, root en el nodo PVE) es
+El worker `cloud-inject` (`worker/inject_worker.py`, root en el nodo) es
 un detalle de implementación de `ProxmoxDriver`: lee `INJECT_HOST`/`INJECT_TOKEN`
 del env en cada llamada. El ratchet (`scripts/ratchet_pve_calls.py`,
-`count_worker_refs`) penaliza esas dos constantes fuera de `drivers/` para
-que el lock-in no regres: si tu backend no tiene equivalente, devolvé
-`DriverError(501)` o no-op — nunca un HTTP directo a PVE desde app.py.
+`count_worker_refs`) verifica que esas dos constantes no aparezcan fuera de
+`drivers/`: si tu backend no tiene equivalente, devolvé `DriverError(501)` o
+no-op — el transporte específico de un backend vive en su driver, no en
+app.py.
 
 ## Errores
 

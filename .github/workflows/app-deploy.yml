@@ -1,6 +1,5 @@
-# Deploy de la app (FastAPI + consola) a CT137 en cada push a main.
-# Gate: ci/check.py + tests de ticketera en runner hosted; deploy por el runner
-# self-hosted del org (CT101) vía ssh a CT137, con backup y rollback automático.
+# Deploy de la app a producción en cada push a main:
+# gate de CI (compilación/sintaxis + ticketera) y deploy con backup y rollback automático.
 name: app-deploy
 
 on:
@@ -11,6 +10,9 @@ on:
 jobs:
   gate:
     runs-on: ubuntu-latest
+    env:
+      FEDERATION_DB: /tmp/nubecita-ci/federation.db
+      CLOUDAPI_DB: /tmp/nubecita-ci/cloud.db
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -28,13 +30,13 @@ jobs:
     runs-on: [self-hosted, linux]
     steps:
       - uses: actions/checkout@v4
-      - name: Deploy to CT137
+      - name: Deploy to production
         run: |
           ssh -i /home/runner/.ssh/id_ed25519_deploy \
               -o BatchMode=yes -o StrictHostKeyChecking=accept-new \
               root@192.168.1.137 'bash -s -- origin/main' < deploy/app-deploy.sh
       - name: Verify public health
         run: |
-          curl -sS -A 'Mozilla/5.0' --retry 5 --retry-delay 3 --retry-all-errors \
+          curl -sS -fA 'Mozilla/5.0' --retry 5 --retry-delay 3 --retry-all-errors \
                -o /dev/null -w 'public health: %{http_code}\n' \
-               https://nubecita.surus.lat/health
+               https://surus.nubecita.lat/health

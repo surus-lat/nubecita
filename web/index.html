@@ -702,7 +702,7 @@ body.has-nav #contentWrap{margin-left:var(--nav-w);transition:margin-left .18s e
     <svg width="26" height="26" viewBox="0 0 100 100" aria-hidden="true"><polygon points="0,30 33.3,6 66.7,30 100,6 100,24 66.7,48 33.3,24 0,48" fill="#d63f86"/><polygon points="0,56 33.3,32 66.7,56 100,32 100,50 66.7,74 33.3,50 0,74" fill="#2aa39a"/><polygon points="0,82 33.3,58 66.7,82 100,58 100,76 66.7,100 33.3,76 0,100" fill="#e2a73a"/></svg>
     <div class="navbrandtx">
       <div class="nm">nube<b>cita</b></div>
-      <div class="nt">nube self-service</div>
+      <div class="nt">cómputo elástico</div>
     </div>
   </div>
   <nav id="navList" aria-label="Secciones"></nav>
@@ -727,7 +727,7 @@ body.has-nav #contentWrap{margin-left:var(--nav-w);transition:margin-left .18s e
     <svg width="44" height="44" viewBox="0 0 100 100" aria-hidden="true"><polygon points="0,30 33.3,6 66.7,30 100,6 100,24 66.7,48 33.3,24 0,48" fill="#d63f86"/><polygon points="0,56 33.3,32 66.7,56 100,32 100,50 66.7,74 33.3,50 0,74" fill="#2aa39a"/><polygon points="0,82 33.3,58 66.7,82 100,58 100,76 66.7,100 33.3,76 0,100" fill="#e2a73a"/></svg>
     <div>
       <div class="name">nube<b>cita</b></div>
-      <div class="sub">Tu nube, al tamaño que necesites</div>
+      <div class="sub">Ingresá a tu cuenta</div>
     </div>
   </div>
   <div class="card">
@@ -982,7 +982,7 @@ const ICO={
 };
 const CLIENT_NAV=[
   {k:"res",lbl:"Resumen",icon:"dash",hint:"Salud y uso de tus unidades"},
-  {k:"ai",lbl:"AI nodes",icon:"ai",hint:"Modelos listos para usar como API"},
+  {k:"ai",lbl:"AI nodes",icon:"ai",hint:"Modelos publicados como API"},
   {k:"vms",lbl:"VMs y servicios",icon:"vm",hint:"Creá y gestioná tus recursos"},
   {k:"credits",lbl:"Costos y créditos",icon:"coin",hint:"Consumo de los últimos 30 días"},
   {k:"api",lbl:"API y tokens",icon:"api",hint:"Integración y credenciales"},
@@ -2482,9 +2482,9 @@ function aiDraw(){
   root.innerHTML=`
     <section class="ai-hero" aria-labelledby="aiHeroTitle">
       <div class="ai-hero-copy">
-        <div class="ai-eyebrow">Modelos listos para usar</div>
-        <h2 id="aiHeroTitle">Desplegá un modelo. Nosotros hacemos el resto.</h2>
-        <p>Elegí un modelo y desplegalo en un clic. Cuando esté listo, vas a recibir una URL y una clave para usarlo desde tu aplicación.</p>
+        <div class="ai-eyebrow">Modelos del catálogo</div>
+        <h2 id="aiHeroTitle">Desplegá un modelo</h2>
+        <p>Elegí un modelo del catálogo y pedí su despliegue. Al terminar vas a recibir una URL y una clave para usarlo desde tu aplicación.</p>
       </div>
       <button class="ai-primary" onclick="aiOpenDeploy()" ${!available?"disabled title=\"No hay imágenes disponibles para desplegar\"":""}>+ Desplegar modelo</button>
     </section>
@@ -2492,7 +2492,7 @@ function aiDraw(){
       <div>
         <div class="ai-steps" aria-label="Cómo funciona">
           <div class="ai-step"><span class="ai-step-n" aria-hidden="true">1</span><div><b>Elegí un modelo</b><span>El catálogo explica para qué sirve cada opción.</span></div></div>
-          <div class="ai-step"><span class="ai-step-n" aria-hidden="true">2</span><div><b>Desplegalo en un clic</b><span>Preparamos todo automáticamente. Puede tardar unos minutos.</span></div></div>
+          <div class="ai-step"><span class="ai-step-n" aria-hidden="true">2</span><div><b>Desplegalo</b><span>El despliegue puede tardar unos minutos.</span></div></div>
           <div class="ai-step"><span class="ai-step-n" aria-hidden="true">3</span><div><b>Conectá tu aplicación</b><span>Usá la URL y la clave con cualquier cliente compatible.</span></div></div>
         </div>
       </div>

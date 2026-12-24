@@ -11,6 +11,9 @@ on:
 jobs:
   gate:
     runs-on: ubuntu-latest
+    env:
+      FEDERATION_DB: /tmp/nubecita-ci/federation.db
+      CLOUDAPI_DB: /tmp/nubecita-ci/cloud.db
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

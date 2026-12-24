@@ -36,6 +36,21 @@ from drivers.proxmox import ProxmoxDriver  # noqa: E402
 from fastapi import HTTPException  # noqa: E402
 
 
+# F-063(b) 2026-12-24: los helpers de GPU de stop/start hablan con PVE real;
+# en los tests de flujos de provisioning se neutralizan (no es lo que ejercita
+# este archivo: ejercita resiliencia de create/start/stop, no la anexión GPU).
+async def _noop_ai_gpu_detach(*a, **k):
+    return ""
+
+
+async def _noop_ai_gpu_reattach(*a, **k):
+    return ""
+
+
+app._ai_gpu_detach_for_stop = _noop_ai_gpu_detach
+app._ai_gpu_reattach_for_start = _noop_ai_gpu_reattach
+
+
 async def _nosleep(*args, **kwargs):
     return None
 

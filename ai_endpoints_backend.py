@@ -1664,6 +1664,22 @@ async def _stop_impl(endpoint_id: str, client: dict):
                 await _legacy_agent_command(row["node_id"], "stop", {"endpoint_id": endpoint_id})
             except Exception as e:
                 raise HTTPException(502, f"no se pudo detener el AI endpoint: {e}")
+        # F-063(b) 2026-12-24: liberar la GPU al detener (mapping PCI +
+        # hostpci). Una VM detenida ya no retiene la única GPU del cluster —
+        # antes bloqueaba bakes/deploys de otros con 409. Best-effort: el
+        # stop ya ocurrió; si la liberación falla queda el comportamiento
+        # previo y se loguea. El start la re-reclama (ver _start_impl). Los
+        # endpoints sin GPU son no-op.
+        detach = getattr(_app(), "_ai_gpu_detach_for_stop", None)
+        if detach is not None and vmid:
+            try:
+                released = await detach(vmid, str(row["node_id"] or ""))
+                if released:
+                    log.info("AI endpoint %s: GPU %s liberada al detener",
+                             endpoint_id, released)
+            except Exception as e:
+                log.warning("AI endpoint %s: no se pudo liberar la GPU al detener: %s",
+                            endpoint_id, e)
         _update_endpoint(endpoint_id, status="stopped")
         _set_resource_state(endpoint_id, "stopped", gpu_mapping="")
     with _app().db() as c:
@@ -1694,6 +1710,23 @@ async def _start_impl(endpoint_id: str, client: dict):
         raise HTTPException(409, "el endpoint no tiene VM asignada — desplegá uno nuevo")
     _update_endpoint(endpoint_id, status="starting", error="", last_request_at=None)
     _set_resource_state(endpoint_id, "starting")
+    # F-063(b) 2026-12-24: la GPU se liberó al detener — re-reclamarla y
+    # re-anexarla a la VM antes de arrancar (mismo mecanismo que el create).
+    # Sin GPU libre => 409 claro y el endpoint queda 'stopped' reanudable.
+    # Endpoints sin GPU: no-op (devuelve '').
+    gpu_mapping_id = ""
+    reattach = getattr(_app(), "_ai_gpu_reattach_for_start", None)
+    if reattach is not None:
+        try:
+            gpu_mapping_id = await reattach(vmid, node_id)
+        except HTTPException as e:
+            _update_endpoint(endpoint_id, status="stopped", error=str(e.detail)[:300])
+            raise
+        except Exception as e:
+            log.warning("AI endpoint %s: no se pudo re-anexar la GPU: %s", endpoint_id, e)
+            _update_endpoint(endpoint_id, status="stopped",
+                             error=_app()._public_ai_error(e)[:300])
+            raise HTTPException(502, _app()._public_ai_error(e))
     try:
         await _app().client_vm_start(vmid, {"id": row["client_id"], "_ai_internal": True})
     except Exception as e:
@@ -1721,7 +1754,7 @@ async def _start_impl(endpoint_id: str, client: dict):
         with _app().db() as c:
             fresh = c.execute("SELECT * FROM ai_endpoints WHERE id=?", (endpoint_id,)).fetchone()
         return _serialize(dict(fresh))
-    _set_resource_state(endpoint_id, "running")
+    _set_resource_state(endpoint_id, "running", gpu_mapping=gpu_mapping_id or None)
     with _app().db() as c:
         fresh = c.execute("SELECT * FROM ai_endpoints WHERE id=?", (endpoint_id,)).fetchone()
     return _serialize(dict(fresh))

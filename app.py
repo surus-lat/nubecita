@@ -2800,6 +2800,69 @@ async def _release_gpu(mapping_id: str, node_id: str = ""):
     except drivers.DriverError:
         pass  # ya no existe; no bloquear
 
+
+async def _ai_gpu_detach_for_stop(vmid: int, node_id: str) -> str:
+    """F-063(b) 2026-12-24: detener un endpoint AI libera su GPU.
+
+    Una VM detenida ya no necesita passthrough: conservar `hostpci0=
+    mapping=<id>` retenía la única GPU del cluster (bloqueaba bakes y
+    deploys de otros con 409 — evidencia 24/12: horas de GPU bloqueada por
+    un endpoint detenido legítimamente). Libera el mapping con el
+    mecanismo probado de release_gpu (reescribe hostpciN al BDF crudo y
+    recién borra el mapping); el start la re-reclama
+    (_ai_gpu_reattach_for_start).
+
+    Devuelve el mapping id liberado, o '' si la VM no tenía GPU asignada
+    (endpoint sin GPU / ya liberado). Best-effort por arriba (lo llama el
+    stop DESPUÉS de haber detenido la VM: un fallo acá no puede ensuciar
+    el stop ya ocurrido).
+    """
+    if not node_id:
+        return ""
+    drv = _driver_for_node(node_id)
+    cfgs = await drv._all_qemu_configs()
+    cfg = cfgs.get(str(vmid)) or cfgs.get(vmid) or {}
+    map_id = ""
+    for k, v in cfg.items():
+        if str(k).startswith("hostpci") and "mapping=" in str(v):
+            map_id = str(v).split("mapping=")[1].split(",")[0]
+            break
+    if not map_id:
+        return ""
+    await _release_gpu(map_id, node_id)
+    return map_id
+
+
+async def _ai_gpu_reattach_for_start(vmid: int, node_id: str, prefer_model: str = "") -> str:
+    """F-063(b): re-anexa una GPU al arrancar un endpoint AI detenido.
+
+    Espejo de _ai_gpu_detach_for_stop: reclama una GPU libre (409 si no
+    hay — el endpoint queda 'stopped' con el motivo, reanudable) y fija
+    hostpci0 en la config de la VM detenida con la misma forma que el
+    create (mapping=<id>,rombar=0). Idempotente: si la config todavía
+    referencia un mapping vivo (stop previo que no pudo liberar), lo
+    reutiliza sin reclamar otra. Los endpoints SIN GPU (sin hostpciN en la
+    config) no reclaman nada — devuelve ''.
+    """
+    drv = _driver_for_node(node_id)
+    cfgs = await drv._all_qemu_configs()
+    cfg = cfgs.get(str(vmid)) or cfgs.get(vmid) or {}
+    has_hostpci = any(str(k).startswith("hostpci") for k in cfg.keys())
+    if not has_hostpci:
+        return ""  # endpoint sin GPU: no reclamar
+    for k, v in cfg.items():
+        if str(k).startswith("hostpci") and "mapping=" in str(v):
+            mid = str(v).split("mapping=")[1].split(",")[0]
+            maps = await drv._pci_mappings()
+            if mid in maps:
+                return mid  # sigue referido y vivo: reutilizar
+            break
+    result = await _claim_free_gpu(prefer_model, node_id)
+    mid = result["mapping_id"]
+    await drv._put(f"/nodes/{drv._node_name}/qemu/{vmid}/config",
+                   {"hostpci0": f"mapping={mid},rombar=0"})
+    return mid
+
 VM_TEMPLATES = {
     "ubuntu-24.04": {
         "id": "ubuntu-24.04",
@@ -6041,7 +6104,19 @@ async def _start_qemu_vm_fail_fast(drv, vmid: int) -> None:
             try:
                 st = await drv.status(vmid, "qemu")
                 if st.get("status") == "running":
-                    return  # el error fue cosmético: la VM arrancó igual
+                    # F-064 2026-12-24: PVE puede reportar "running" FANTASMA
+                    # pocos segundos tras un qmstart fallido (ventana de reset
+                    # VFIO — evidencia 24/12: la VM reportó running 5 s tras el
+                    # fallo y 7 s después estaba stopped; el provisioner sondeó
+                    # 8 min una VM muerta). Re-chequear tras la ventana antes
+                    # de creerlo; si ya está stopped, el error fue real y se
+                    # continúa con el reintento.
+                    await asyncio.sleep(14)
+                    st2 = await drv.status(vmid, "qemu")
+                    if st2.get("status") == "running":
+                        return  # el error fue cosmético: la VM arrancó igual
+                    log.warning("start vm %s: 'running' fantasma tras el fallo "
+                                "(re-check stopped) — se trata como real", vmid)
             except drivers.DriverError:
                 pass
             if attempt == 1:

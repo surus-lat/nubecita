@@ -321,7 +321,9 @@ class ProxmoxDriver:
                 except DriverError:
                     pass
             return i
-        raise DriverError(500, "no hay vmid libre")
+        # F-067 (chaos 24/12): agotar el rango es TRANSITORIO bajo backlog del
+        # worker serial — 429 reintentable, nunca 500 crudo (internal_error).
+        raise DriverError(429, "no hay vmid libre en el rango 6100-6299 (backlog de provisioning)")
     
     # ─── Plantillas horneadas + guest-exec (fast path AI < 5 min) ────────
 

@@ -39,6 +39,7 @@ from fastapi import FastAPI, HTTPException, Depends, Header, WebSocket, WebSocke
 from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response, FileResponse, JSONResponse, PlainTextResponse
 from pydantic import BaseModel, StrictInt
 
@@ -205,6 +206,31 @@ CLOUD_NET = os.environ.get("CLOUD_NET", f"{VM_NET_PREFIX}.0/24")  # subred para 
 CLOUD_GW = os.environ.get("CLOUD_GW", f"{VM_NET_PREFIX}.1")
 
 app = FastAPI(title="Cloud API", version="1.0")
+
+
+# ─── F-068 (chaos 24/12): HEAD y preflight CORS ──────────────────────────
+# HEAD sobre rutas GET devolvía 405 → los checkers de uptime que usan HEAD
+# (patrón común en UptimeRobot/Pingdom y afines) veían la plataforma CAÍDA
+# aunque GET respondía 200. HEAD ahora se sirve por la ruta GET (h11/uvicorn
+# suprime el body del response per RFC 9110; los headers son idénticos).
+# CORS preflight: scopeado a origen first-party (*.nubecita.lat, *.surus.lat
+# y localhost para dev). Sin credenciales: el token viaja por header, no por
+# cookie, así que un origin ajeno no puede leer respuestas con el token del
+# usuario; los orígenes externos siguen recibiendo 405 en preflight.
+@app.middleware("http")
+async def _head_uses_get_route(request: Request, call_next):
+    if request.scope["method"] == "HEAD":
+        request.scope["method"] = "GET"
+    return await call_next(request)
+
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origin_regex=r"https://([a-z0-9-]+\.)*(nubecita\.lat|surus\.lat)$|http://(localhost|127\.0\.0\.1)(:\d+)?$",
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["*"],
+    max_age=600,
+)
 
 
 # ─── Contrato de errores accionables para agentes ────────────────────────
@@ -3667,6 +3693,12 @@ def _login_rate_reset(host: str) -> None:
 
 @app.post("/api/login")
 async def web_login(body: LoginReq, request: Request):
+    """Login web (usuario/contraseña).
+
+    F-069 (red team 24/12, documentado): la sesión web es ÚNICA — cada login
+    exitoso rota el token web e invalida el anterior (el token viejo responde
+    401). Los tokens API self-service (POST /me/tokens) NO se ven afectados
+    por logins web: para scripts/crons usar un token de /me/tokens."""
     import hashlib
     host = _client_ip(request)
     _login_rate_check(host)
@@ -5992,7 +6024,10 @@ async def _next_vmid(kind: str = "lxc", node_id: str = "pve-1") -> int:
         for i in range(6100, 6300):
             if str(i) not in used_set:
                 return i
-        raise HTTPException(500, "no hay vmid libre en el rango")
+        # F-067 (chaos 24/12): agotamiento del rango es TRANSITORIO (el worker
+        # serial drena filas no-terminales) — 429 reintentable, nunca 500 crudo.
+        raise HTTPException(429, "no hay vmid libre en el rango (backlog de provisioning)",
+                            headers={"Retry-After": "30"})
 
     # F2-2: verificar también qué existe en el backend del nodo destino
     try:
@@ -6007,7 +6042,9 @@ async def _next_vmid(kind: str = "lxc", node_id: str = "pve-1") -> int:
     try:
         return await drv.next_free_id(kind=kind, base=6100, limit=200, used=all_used)
     except drivers.DriverError as e:
-        raise HTTPException(e.status_code, e.detail)
+        # F-067: agotar el rango de vmids es reintentable (429 + Retry-After).
+        hdrs = {"Retry-After": "30"} if e.status_code == 429 else None
+        raise HTTPException(e.status_code, e.detail, headers=hdrs)
 
 
 async def _wait_task(upid: str, timeout: int = 180, node_id: str = "pve-1") -> dict:
@@ -6624,7 +6661,10 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
             gpu_model = None
         await asyncio.sleep(0.5)
     else:
-        raise HTTPException(409, "no se pudo reservar un vmid libre (concurrencia alta)")
+        # F-067 (chaos 24/12): el exhaust de la reserva debe ser reintentable
+        # (409 + Retry-After), nunca un 500 crudo para el cliente.
+        raise HTTPException(409, "no se pudo reservar un vmid libre (concurrencia alta)",
+                            headers={"Retry-After": "15"})
     # F-029: retry/doble-click detectado — la GPU reservada antes del loop se
     # libera (no se crea VM nueva) y se devuelve la existente como respuesta
     # idempotente (mismo shape + duplicate:true).

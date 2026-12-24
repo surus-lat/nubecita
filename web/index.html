@@ -2510,7 +2510,34 @@ function aiDeployContent(first,images,pickerOpen){
         <p class="ai-field-help" id="aiAutostopHelp">${aiAutostopHelp()}</p>
       </div>
     </div>
+    ${aiEngineParamsRow(first)}
     <div class="ai-deploy-note" id="aiDeployNote"><span aria-hidden="true">ⓘ</span><span>Al desplegar se busca capacidad disponible y se levanta el modelo. Puede tardar unos minutos. La API key se muestra una sola vez al finalizar.</span></div>`;
+}
+function aiEngineParamsRow(im){
+  const L=im?.limits||{};
+  const ctx=L.max_context, run=L.max_running;
+  if(!ctx&&!run)return "";
+  const fmtCtx=v=>v>=1024?`${Math.round(v/1024)}k`:String(v);
+  let h=`<div class="ai-form-row">
+      <div class="fld">
+        <label>Contexto (tokens)</label>
+        <div style="display:flex;align-items:center;gap:7px">`;
+  if(ctx){
+    h+=`<input id="aiMaxContext" type="number" min="${ctx.min}" max="${ctx.max}" step="1" value="${ctx.default}" style="width:110px" aria-describedby="aiMaxContextHelp">`;
+  }
+  h+=`<span class="muted" style="font-size:12px">tokens</span></div>`;
+  if(ctx){
+    h+=`<p class="ai-field-help" id="aiMaxContextHelp">Ventana de contexto: entre ${ctx.min.toLocaleString("es-AR")} y ${ctx.max.toLocaleString("es-AR")} (por defecto ${fmtCtx(ctx.default)}). Pedir más de lo que el modelo y la GPU permiten deprime el rendimiento: los pesos terminan descargándose a RAM.</p>`;
+  }
+  h+=`</div>`;
+  if(run){
+    h+=`<div class="fld">
+        <label for="aiMaxRunning">Concurrencia</label>
+        <div style="display:flex;align-items:center;gap:7px"><input id="aiMaxRunning" type="number" min="${run.min}" max="${run.max}" step="1" value="${run.default}" style="width:90px" aria-describedby="aiMaxRunningHelp"><span class="muted" style="font-size:12px">requests a la vez</span></div>
+        <p class="ai-field-help" id="aiMaxRunningHelp">Consultas simultáneas que atiende el modelo: entre ${run.min} y ${run.max}. Más de lo permitido encola; menos reparte el throughput entre menos conversaciones.</p>
+      </div>`;
+  }
+  return h+`</div>`;
 }
 function aiOpenDeploy(preId){
   if($("#aiDeployModal"))return;
@@ -2555,6 +2582,9 @@ function aiImageChanged(collapse){
   const im=aiState.images.find(x=>x.id===checked?.value);
   if(!im)return;
   const a=$("#aiAutostop");if(a)a.value=im.autostop_minutes??15;
+  // Los controles de engine dependen de la imagen: se re-renderizan con sus limits.
+  const rowHost=$("#aiMaxContext")?.closest(".ai-form-row")||$("#aiMaxRunning")?.closest(".ai-form-row");
+  if(rowHost)rowHost.outerHTML=aiEngineParamsRow(im);
   if(collapse){const wrap=$("#aiModelPicker");if(wrap)wrap.innerHTML=aiPickerContent(im,aiImageOptions(),false);}
 }
 function aiCloseDeploy(){
@@ -2579,6 +2609,22 @@ async function aiSubmit(ev){
     if(!Number.isInteger(n)||n<0||n>10080){setMsg(msg,"El autostop debe estar entre 0 y 10080 minutos.","err");return;}
     body.autostop_minutes=n;
   }
+  // Parámetros de engine (opcional): se mandan solo si difieren del default.
+  const im=aiState.images.find(x=>x.id===imageId);
+  const L=im?.limits||{};
+  const params={};
+  const ctxEl=$("#aiMaxContext"), runEl=$("#aiMaxRunning");
+  if(ctxEl&&ctxEl.value!==""){
+    const b=L.max_context||{}, n=Number(ctxEl.value);
+    if(!Number.isInteger(n)||n<b.min||n>b.max){setMsg(msg,`El contexto debe estar entre ${b.min} y ${b.max} tokens.`,"err");return;}
+    if(n!==b.default)params.max_context=n;
+  }
+  if(runEl&&runEl.value!==""){
+    const b=L.max_running||{}, n=Number(runEl.value);
+    if(!Number.isInteger(n)||n<b.min||n>b.max){setMsg(msg,`La concurrencia debe estar entre ${b.min} y ${b.max}.`,"err");return;}
+    if(n!==b.default)params.max_running=n;
+  }
+  if(Object.keys(params).length)body.engine_params=params;
   aiState.deploying=true;
   const btn=$("#aiDeployBtn");busy(btn,"Desplegando…");
   setMsg(msg,"Buscando capacidad y preparando el modelo. Puede tardar unos minutos; no cierres esta ventana.","info");

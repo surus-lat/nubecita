@@ -63,6 +63,9 @@ class EndpointCreate(BaseModel):
     image_id: str = Field(min_length=1, max_length=63)
     name: Optional[str] = Field(default=None, max_length=42)
     autostop_minutes: Optional[int] = Field(default=None, ge=0, le=10080)
+    # Ajustes de engine opcionales, validados contra spec.limits del manifiesto
+    # (p.ej. {"max_context": 65536, "max_running": 2}). Fuera de rango => 422.
+    engine_params: Optional[dict] = None
 
 
 class ChatRequest(BaseModel):
@@ -178,11 +181,25 @@ def _serialize(row: dict, *, include_key: str = "") -> dict:
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
         "error": row["error"] or "",
+        "engine_params": _row_engine_params(row),
     }
     if include_key:
         data["api_key"] = include_key
         data["api_key_note"] = "Guardala ahora: no se vuelve a mostrar."
     return data
+
+
+def _row_engine_params(row: dict) -> dict:
+    """ engine_params persistido de una fila (vacio si la columna no existe
+    o la fila viene de una version anterior)."""
+    raw = row["engine_params"] if "engine_params" in row.keys() else ""
+    if not raw:
+        return {}
+    try:
+        val = json.loads(raw)
+        return val if isinstance(val, dict) else {}
+    except Exception:
+        return {}
 
 
 def _set_resource_state(endpoint_id: str, status: str, node_id: Optional[str] = None,
@@ -703,6 +720,15 @@ def _prepare_vm_bootstrap(endpoint_id: str, ip: str = "", gw: str = "",
         raise RuntimeError("AI endpoint no encontrado")
     row = dict(row)
     spec = _load_registry().get(row["image_id"])
+    # Parámetros elegidos al crear el endpoint (si los hay): se inyectan en
+    # el command del spec antes de generar el user-data del contenedor.
+    ep_params = _row_engine_params(row)
+    if ep_params and spec.command:
+        try:
+            spec = ai_spec.apply_engine_params(spec, ep_params)
+        except Exception:
+            log.exception("AI endpoint %s: engine_params %r no aplicables; se usan los del manifiesto",
+                          endpoint_id, ep_params)
     artifact_url = _artifact_download_url(spec)
     return {
         "user_data": _ai_vm_user_data(spec, artifact_url, ip=ip, gw=gw, dns=dns),
@@ -1431,6 +1457,16 @@ async def _create_impl(body: EndpointCreate, client: dict):
     except ValueError as e:
         raise HTTPException(422, str(e))
 
+    # Parámetros de engine: se validan contra los limits del manifiesto antes
+    # de persistir; fuera de rango => 422 con mensaje accionable.
+    try:
+        engine_params = ai_spec.validate_engine_params(spec, body.engine_params)
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    if engine_params and not spec.command:
+        raise HTTPException(422,
+                            f"la imagen {spec.id!r} no define un command ajustable")
+
     autostop = body.autostop_minutes
     if autostop is None:
         autostop = spec.autostop_minutes or DEFAULT_AUTOSTOP_MINUTES
@@ -1450,13 +1486,14 @@ async def _create_impl(body: EndpointCreate, client: dict):
                 """INSERT INTO ai_endpoints
                    (id, client_id, name, image_id, image, engine, model, api, port,
                     cpu, ram_mb, disk_gb, gpu, gpu_model, api_key_hash, status,
-                    autostop_minutes, created_at, updated_at)
+                    autostop_minutes, created_at, updated_at, engine_params)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'provisioning',
-                           ?, ?, ?)""",
+                           ?, ?, ?, ?)""",
                 (endpoint_id, client["id"], name, spec.id, spec.image, spec.engine,
                  spec.model, spec.api, spec.port, spec.cpu, spec.ram_mb,
                  effective_disk,
-                 spec.gpu, spec.gpu_model, "", autostop, now, now),
+                 spec.gpu, spec.gpu_model, "", autostop, now, now,
+                 json.dumps(engine_params) if engine_params else ""),
             )
     except Exception as e:
         if "UNIQUE" in str(e):
@@ -1835,6 +1872,8 @@ def install(app_module) -> None:
             c.execute("ALTER TABLE ai_endpoints ADD COLUMN upstream_host TEXT NOT NULL DEFAULT ''")
         if "running_at" not in ai_cols:
             c.execute("ALTER TABLE ai_endpoints ADD COLUMN running_at REAL NOT NULL DEFAULT 0")
+        if "engine_params" not in ai_cols:
+            c.execute("ALTER TABLE ai_endpoints ADD COLUMN engine_params TEXT NOT NULL DEFAULT ''")
         c.execute("""
             CREATE INDEX IF NOT EXISTS idx_ai_endpoints_key
             ON ai_endpoints (client_id, api_key_hash, status)

@@ -115,5 +115,66 @@ class TestManifest(unittest.TestCase):
         self.assertLessEqual(len(generated), 42)
 
 
+class TestEngineParams(unittest.TestCase):
+    """limits del manifiesto + validate/apply de engine_params."""
+
+    def _spec(self, **over):
+        base = dict(id="img", name="img", image="nubecita/img:0.1",
+                    command=["--max-context", "131072", "--max-running", "2"],
+                    limits={"max_context": {"min": 8192, "max": 131072, "default": 131072},
+                            "max_running": {"min": 1, "max": 4, "default": 2}})
+        base.update(over)
+        return ae.ImageSpec(**base)
+
+    def test_validate_accepts_and_normalizes(self):
+        out = ae.validate_engine_params(self._spec(), {"max_context": 65536, "max_running": 3})
+        self.assertEqual(out, {"max_context": 65536, "max_running": 3})
+        self.assertEqual(ae.validate_engine_params(self._spec(), None), {})
+
+    def test_validate_rejects_out_of_range_unknown_and_floats(self):
+        with self.assertRaises(ValueError):
+            ae.validate_engine_params(self._spec(), {"max_context": 262144})
+        with self.assertRaises(ValueError):
+            ae.validate_engine_params(self._spec(), {"temperature": 0.5})
+        with self.assertRaises(ValueError):
+            ae.validate_engine_params(self._spec(), {"max_running": 1.5})
+
+    def test_validate_requires_limits_in_spec(self):
+        with self.assertRaises(ValueError):
+            ae.validate_engine_params(self._spec(limits={}), {"max_context": 4096})
+
+    def test_apply_replaces_and_appends_flags(self):
+        spec = self._spec()
+        out = ae.apply_engine_params(spec, {"max_context": 32768, "max_running": 1})
+        self.assertIn("32768", out.command)
+        self.assertNotIn("131072", out.command)
+        self.assertEqual(out.command.count("--max-context"), 1)
+        out2 = ae.apply_engine_params(spec, {"max_running": 4})
+        self.assertEqual(out2.command[-2:], ["--max-running", "4"])
+        # el spec original no se muta (frozen + copia)
+        self.assertIn("131072", spec.command)
+
+    def test_manifest_limits_parsing(self):
+        tmp = tempfile.TemporaryDirectory()
+        root = Path(tmp.name)
+        (root / "artifacts").mkdir()
+        data = dict(id="llama-cpp-qwen", image="nubecita/llama-cpp-qwen:0.1",
+                    limits={"max_context": {"min": 8192, "max": 131072, "default": 131072}})
+        (root / "manifest.json").write_text(json.dumps({"images": [data]}))
+        reg = ae.ImageRegistry.load(root)
+        self.assertEqual(reg.get("llama-cpp-qwen").limits["max_context"]["max"], 131072)
+        # límite desconocido => el manifiesto no carga (fail-fast)
+        data["limits"] = {"top_p": {"min": 1, "max": 100, "default": 10}}
+        (root / "manifest.json").write_text(json.dumps({"images": [data]}))
+        with self.assertRaises(ae.ManifestError):
+            ae.ImageRegistry.load(root)
+        # default fuera de rango => tampoco
+        data["limits"] = {"max_context": {"min": 8192, "max": 131072, "default": 999}}
+        (root / "manifest.json").write_text(json.dumps({"images": [data]}))
+        with self.assertRaises(ae.ManifestError):
+            ae.ImageRegistry.load(root)
+        tmp.cleanup()
+
+
 if __name__ == "__main__":
     unittest.main()

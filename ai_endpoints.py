@@ -40,6 +40,99 @@ class ManifestError(ValueError):
     """Error de validación del manifiesto de una imagen."""
 
 
+# Param -> flag del engine. Solo se aceptan parámetros Known; el manifiesto
+# no puede inventar flags que el backend no sepa validar/inyectar.
+ENGINE_PARAM_FLAGS = {
+    "max_context": "--max-context",
+    "max_running": "--max-running",
+}
+
+
+def _parse_limits(image_id: str, raw: Any) -> dict[str, dict[str, int]]:
+    """Valida el bloque `limits` del manifiesto.
+
+    Forma: {"max_context": {"min": 8192, "max": 131072, "default": 131072}}.
+    Solo parámetros en ENGINE_PARAM_FLAGS; min/max/default son enteros positivos
+    con min <= default <= max. Un bloque inválido rompe el catálogo (fail-fast):
+    mejor un manifiesto que no carga que límites silenciosamente mal.
+    """
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ManifestError(f"{image_id}: limits debe ser un objeto")
+    out: dict[str, dict[str, int]] = {}
+    for key, bound in raw.items():
+        if key not in ENGINE_PARAM_FLAGS:
+            raise ManifestError(
+                f"{image_id}: parámetro de engine desconocido en limits: {key!r} "
+                f"(válidos: {', '.join(sorted(ENGINE_PARAM_FLAGS))})"
+            )
+        if not isinstance(bound, dict):
+            raise ManifestError(f"{image_id}: limits.{key} debe ser un objeto")
+        try:
+            lo = int(bound["min"])
+            hi = int(bound["max"])
+            dflt = int(bound["default"])
+        except (KeyError, TypeError, ValueError):
+            raise ManifestError(f"{image_id}: limits.{key} necesita min/max/default enteros")
+        if lo < 1 or hi < lo or not (lo <= dflt <= hi):
+            raise ManifestError(
+                f"{image_id}: limits.{key} incoherente (min={lo} max={hi} default={dflt})"
+            )
+        out[key] = {"min": lo, "max": hi, "default": dflt}
+    return out
+
+
+def apply_engine_params(spec: "ImageSpec", params: dict[str, int]) -> "ImageSpec":
+    """Devuelve una copia de spec con sus flags de engine ajustados.
+
+    Reemplaza el valor del flag si ya está en command; si no, lo agrega al
+    final. Los keys deben venir ya validados (ver validate_engine_params).
+    """
+    import dataclasses
+    cmd = list(spec.command or [])
+    for key, value in params.items():
+        flag = ENGINE_PARAM_FLAGS[key]
+        for i, tok in enumerate(cmd):
+            if tok == flag and i + 1 < len(cmd):
+                cmd[i + 1] = str(value)
+                break
+        else:
+            cmd.extend([flag, str(value)])
+    return dataclasses.replace(spec, command=cmd)
+
+
+def validate_engine_params(spec: "ImageSpec", params: Any) -> dict[str, int]:
+    """Valida engine_params contra los limits del spec. Devuelve el dict
+    normalizado (vacío si no se pidió nada). Lanza ValueError con mensaje
+    accionable si algo está fuera de rango o no está permitido."""
+    if params in (None, {}, []):
+        return {}
+    if not isinstance(params, dict):
+        raise ValueError("engine_params debe ser un objeto con max_context/max_running")
+    if not spec.limits:
+        raise ValueError(f"la imagen {spec.id!r} no acepta parámetros de engine")
+    out: dict[str, int] = {}
+    for key, value in params.items():
+        if key not in ENGINE_PARAM_FLAGS:
+            raise ValueError(
+                f"parámetro desconocido: {key!r} (válidos: {', '.join(sorted(ENGINE_PARAM_FLAGS))})"
+            )
+        bound = spec.limits.get(key)
+        if not bound:
+            raise ValueError(f"el parámetro {key!r} no está disponible en esta imagen")
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or int(value) != value:
+            raise ValueError(f"{key} debe ser un entero")
+        value = int(value)
+        if value < bound["min"] or value > bound["max"]:
+            raise ValueError(
+                f"{key}={value} fuera de rango: se permiten {bound['min']}–{bound['max']}. "
+                "Valores más extremos degradan el rendimiento del modelo."
+            )
+        out[key] = value
+    return out
+
+
 def slug_endpoint_name(value: str) -> str:
     """Normaliza un nombre de endpoint para usarlo en DNS/path."""
     name = re.sub(r"[^a-z0-9-]+", "-", (value or "").lower()).strip("-")
@@ -91,6 +184,11 @@ class ImageSpec:
     sha256: Optional[str] = None
     env: dict[str, str] = field(default_factory=dict)
     command: Optional[list[str]] = None
+    # Parámetros de engine ajustables por el usuario al desplegar, con sus
+    # límites sanos: {"max_context": {"min": 8192, "max": 131072, "default": 131072}, ...}.
+    # Vacío = la imagen no acepta parámetros. El frontend lee esto para renderizar
+    # los controles; el backend valida contra los mismos límites.
+    limits: dict[str, dict[str, int]] = field(default_factory=dict)
     autostop_minutes: int = 0
     visibility: str = "public"
     description: str = ""
@@ -159,6 +257,8 @@ class ImageSpec:
             if not command:
                 command = None
 
+        limits = _parse_limits(image_id, data.get("limits"))
+
         artifact = data.get("artifact")
         if artifact is not None:
             artifact = str(artifact).strip()
@@ -204,6 +304,7 @@ class ImageSpec:
             sha256=sha256,
             env=env,
             command=command,
+            limits=limits,
             autostop_minutes=autostop,
             visibility=visibility,
             description=str(data.get("description") or ""),
@@ -239,6 +340,7 @@ class ImageSpec:
             "visibility": self.visibility,
             "image": self.image,
             "available": self.artifact is not None,
+            "limits": self.limits,
         }
 
 

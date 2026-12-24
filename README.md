@@ -171,12 +171,14 @@ Después: `ssh <host_id>@ssh.nubecita.lat` (también funciona `rsync -e ssh` y `
 
 El flujo es **repo primero**: nunca se edita el servidor de producción a mano.
 
-1. Sacá una rama, cambiá, commiteá y `git push`.
-2. El hook `pre-receive` corre `ci/check.py` sobre el árbol del push (`py_compile` de todos los
-   `.py`, `node --check` del JS inline y de los bundles, `bash -n` de los scripts del gateway).
-   Un commit roto **rechaza el push** y la rama no se mueve.
-3. El hook `post-receive` despliega el commit: backup del live → copia verificada por md5 →
-   restart → health check → **rollback automático** si la app no levanta.
+1. Sacá una rama, cambiá, commiteá y `git push`; el merge a `main` dispara el CI/CD.
+2. `app-deploy.yml` — job `gate`: corre `ci/check.py` (`py_compile` de todos los `.py`,
+   `node --check` del JS inline y de los bundles, `bash -n` de los scripts del gateway) y
+   `tests/test_tickets.py`. Un commit roto deja el workflow en rojo **antes** de desplegar.
+3. `app-deploy.yml` — job `deploy`: corre en el runner self-hosted del org y despliega al
+   servidor de producción con `deploy/app-deploy.sh`: backup del árbol vivo y de las SQLite →
+   checkout del commit → restart → health check → **rollback automático** si la app no levanta.
+4. La landing (`website/public/**`) se publica aparte: `website-deploy.yml` → Cloudflare Pages.
 
 Antes de pushear, corré el gate local:
 

@@ -377,6 +377,8 @@ def main():
         ("test_provisioning_resilience.py", "test_provisioning_resilience"),  # provisioning: wait_task/start fail-fast/liveness VM (caso 2026-12-18)
         ("test_ai_bake.py", "test_ai_bake"),  # AI: bake de plantillas + fetch condicional (fast path < 5 min)
         ("test_ai_warm_pool.py", "test_ai_warm_pool"),  # AI: warm pool GPU (adopcion/evict/backoff) — deploy < 5 min
+        ("test_hpc_backend.py", "test_hpc_backend"),  # HPC: clústeres Slurm por usuario (billing hold&refund, estado, API)
+        ("test_hpc_console_e2e.py", "test_hpc_console_e2e"),  # HPC: e2e desde la consola de usuario (pestaña Computo)
     ]
     for test_file, name in tests:
         try:

@@ -193,10 +193,12 @@ class UserConsoleJourneyTest(unittest.TestCase):
                           "WHERE kind='vm' AND ref_id=?", (str(vmid),))
             return {"vmid": int(vmid), "status": "deleted"}
 
+        async def fake_admin_vm_action(vmid, action, client_id=None):
+            return {"vmid": int(vmid), "status": action}
+
         app.create_vm = fake_create_vm
         app.delete_vm = fake_delete_vm
-        app._admin_vm_action = lambda vmid, action, client_id=None: {
-            "vmid": int(vmid), "status": action}
+        app._admin_vm_action = fake_admin_vm_action
 
     @classmethod
     def tearDownClass(cls):
@@ -326,6 +328,33 @@ class UserConsoleJourneyTest(unittest.TestCase):
         r = cli.get(f"/hpc/jobs/{jid}/logs")
         self.assertEqual(r.status_code, 410)
         self.assertIn("logs_gone", r.text)
+
+
+    def test_submit_wakes_stopped_cluster(self):
+        cli = self.client
+        r = cli.post("/hpc/clusters", json={
+            "name": "tibio", "compute_count": 1, "cpu": 2, "ram_gb": 4,
+            "disk_gb": 20, "gpu": 0})
+        cid = r.json()["id"]
+        vms = hpc_backend._cluster_vms(cid)
+        self.bridge.nodes_list = [{"name": v["name"], "state": "idle"}
+                                  for v in vms if v["role"] == "compute"]
+        _run(hpc_backend._advance_cluster(cid))
+        _run(hpc_backend._advance_cluster(cid))
+        # el usuario lo apaga (queda tibio)
+        self.assertEqual(cli.post(f"/hpc/clusters/{cid}/stop", json={})
+                         .status_code, 200)
+        # enviar un job lo despierta solo y queda en cola (no 409)
+        r = cli.post(f"/hpc/clusters/{cid}/jobs", json={
+            "command": "true", "walltime_s": 600})
+        self.assertEqual(r.status_code, 201, r.text)
+        self.assertTrue(r.json().get("waking"))
+        jid = r.json()["id"]
+        self.assertEqual(cli.get(f"/hpc/clusters/{cid}").json()["status"],
+                         "running")
+        _run(hpc_backend._dispatch_jobs(cid))
+        self.assertIn(cli.get(f"/hpc/jobs/{jid}").json()["state"],
+                      ("queued", "running"))
 
 
 if __name__ == "__main__":

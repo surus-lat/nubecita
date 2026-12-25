@@ -970,6 +970,7 @@ document.addEventListener("keydown",e=>{
      de admin sigue renderizándose en #app con app-admin.js sin cambios. */
 const _sw='viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"';
 const ICO={
+  flask:`<svg ${_sw}><path d="M8 2.3h4M9.2 2.3v4.4L4.9 14.4c-.7 1.4.3 2.9 1.8 2.9h6.6c1.5 0 2.5-1.5 1.8-2.9L10.8 6.7V2.3"/><path d="M6.6 12.6h6.8"/></svg>`,
   dash:`<svg ${_sw}><rect x="3" y="3" width="6" height="6" rx="1.5"/><rect x="11" y="3" width="6" height="6" rx="1.5"/><rect x="3" y="11" width="6" height="6" rx="1.5"/><rect x="11" y="11" width="6" height="6" rx="1.5"/></svg>`,
   vm:`<svg ${_sw}><rect x="3" y="4" width="14" height="5" rx="1.5"/><rect x="3" y="11" width="14" height="5" rx="1.5"/><path d="M6 6.5h.01M6 13.5h.01"/></svg>`,
   coin:`<svg ${_sw}><path d="M4 15.5V9M8 15.5V4.5M12 15.5v-5M16 15.5V7.5"/></svg>`,
@@ -1353,7 +1354,7 @@ function clientHtml(){
       <div id="svcs" data-err="svcs"></div>
 
       <div class="main-topbar" style="margin-top:24px">
-        <h2>Clústeres HPC (Slurm)</h2>
+        <h2 style="display:flex;align-items:center;gap:8px"><span style="color:var(--acc);display:inline-flex">${ICO.flask}</span>Clústeres HPC (Slurm)</h2>
         <div class="topbar-actions">
           <button class="ghost" onclick="hpcRender()" aria-label="Actualizar HPC">Actualizar</button>
           <button onclick="hpcOpenCreate()">+ Crear clúster</button>

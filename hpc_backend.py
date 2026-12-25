@@ -634,9 +634,17 @@ async def _nodes_impl(cluster_id: str, client: dict) -> dict:
 async def _submit_job_impl(cluster_id: str, body: JobCreate, client: dict) -> dict:
     m = _app()
     cluster = _get_cluster(cluster_id, client)
-    if cluster["status"] != "running":
-        raise HTTPException(409, f"el clúster está {cluster['status']}; "
-                                 f"los jobs sólo se aceptan en clústeres 'running'")
+    status = cluster["status"]
+    if status not in ("running", "stopped", "provisioning"):
+        raise HTTPException(409, f"el clúster está {status}; los jobs sólo se "
+                                 f"aceptan en clústeres activos")
+    if status == "stopped":
+        # Clúster tibio: el job despierta el clúster y queda en cola. El
+        # dispatcher lo envía a Slurm apenas el clúster vuelva a 'running'.
+        await _vm_action_impl(cluster_id, client, "start")
+        waking = True
+    else:
+        waking = False
     if body.cpus > cluster["cpu"] or body.mem_mb > cluster["ram_gb"] * 1024 \
             or body.gpus > cluster["gpu"]:
         raise HTTPException(422, "el job pide más recursos que la capacidad "
@@ -674,6 +682,11 @@ async def _submit_job_impl(cluster_id: str, body: JobCreate, client: dict) -> di
     d = _serialize_job(dict(job))
     d["estimate_credits"] = estimate
     d["gpu_model"] = cluster["gpu_model"]
+    if waking:
+        d["waking"] = True
+        d["next"] = {"action": "wait_cluster", "note":
+                     "el clúster estaba tibio (apagado): prendió solo y el "
+                     "job arranca cuando sus nodos respondan"}
     if body.interactive:
         d["access"] = {"mode": "interactive",
                        "note": ("Sesión interactiva: adjuntate por SSH a la "

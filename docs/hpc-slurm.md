@@ -45,8 +45,9 @@ POST /hpc/clusters {name, compute_count: N, cpu, ram_gb, disk_gb, gpu?, ...}
      `srun` en tmux), sondea estados (`scontrol`/archivos de exit) y
      **liquidates** terminales (cargo real + reembolso).
   3. **auto-stop**: clústeres idle `NUBECITA_HPC_IDLE_STOP_MIN` (default 120')
-     se apagan solos (los jobs y logs sobreviven en disco; prenden de nuevo
-     con start… salvo borrado).
+     se apagan solos ("quedan tibios": jobs y logs sobreviven en disco).
+  4. **tibios → calientes**: enviar un job a un clúster `stopped` lo **prende
+     solo** (`waking:true`) y el job queda en cola hasta que respondan los nodos.
 
 ## API (scope `hpc`)
 
@@ -57,7 +58,7 @@ POST /hpc/clusters {name, compute_count: N, cpu, ram_gb, disk_gb, gpu?, ...}
 | `POST /hpc/clusters/{id}/start` · `/stop` | Prender/apagar (409 si hay jobs activos al apagar) |
 | `DELETE /hpc/clusters/{id}` | Borrar: cancela jobs (reembolso parcial) y destruye VMs |
 | `GET /hpc/clusters/{id}/nodes` | `sinfo` a través del shim |
-| `POST /hpc/clusters/{id}/jobs` | Enviar job `{command, cpus, mem_mb, gpus, walltime_s, interactive}` (402 si no alcanza el saldo; 422 si excede lo por-nodo) |
+| `POST /hpc/clusters/{id}/jobs` | Enviar job `{command, cpus, mem_mb, gpus, walltime_s, interactive}`. Si el clúster está **tibio (stopped), lo despierta solo** (`waking:true`) y el job queda en cola hasta que respondan los nodos (402 si no alcanza el saldo; 422 si excede lo por-nodo) |
 | `GET /hpc/clusters/{id}/jobs?state=` | Listar jobs |
 | `GET /hpc/jobs/{id}` · `POST /hpc/jobs/{id}/cancel` | Detalle / cancelar (full refund si nunca arrancó) |
 | `GET /hpc/jobs/{id}/logs?tail=` | Logs del job (410 `logs_gone` si el clúster se borró) |
@@ -74,9 +75,9 @@ canceled | preempted`, con timestamps por etapa (`created_at`, `started_at`,
 ## Superficies
 
 - **Consola** (`web/index.html`, pestaña **Computo** — el mismo sector que
-  VMs y servicios): crear clúster, cards con estado, submit de jobs
-  batch/interactivos, tabla de jobs con créditos hold/cargo/reembolso,
-  cancel, y visor de logs. Poll 5s.
+  VMs y servicios — con icono de matraz 🧪 en la sección HPC): crear clúster,
+  cards con estado, submit de jobs batch/interactivos, tabla de jobs con
+  créditos hold/cargo/reembolso, cancel, y visor de logs. Poll 5s.
 - **CLI** (`cli/nubecita.py`): `nubecita hpc {clusters,create,status,submit,
   jobs,job,logs,cancel,delete,limits}` — p. ej.
   `nubecita hpc submit hc-abc123 --script train.py --gpus 1 --walltime 7200`.
@@ -102,7 +103,7 @@ canceled | preempted`, con timestamps por etapa (`created_at`, `started_at`,
 - La VM genérica `/vm/{id}` **no** opera VMs HPC (422 con puntero a
   `/hpc/clusters`); tampoco aparecen en `GET /vm`.
 - Tests: `tests/test_hpc_backend.py` (13 casos, `MemorySlurmBridge`) y
-  `tests/test_hpc_console_e2e.py` (8 casos: wiring de la pestaña Computo,
+  `tests/test_hpc_console_e2e.py` (9 casos: wiring de la pestaña Computo,
   JS puro con Node y el recorrido completo que hace la consola).
 
 ## Backlog (fase 2+)
@@ -113,8 +114,7 @@ canceled | preempted`, con timestamps por etapa (`created_at`, `started_at`,
 - Login node con `srun --pty` real / terminal web dentro del job interactivo.
 - Warm pool de nodos compute pre-baked (imagen con slurm+munge cocidos) para
   acortar el provisioning; hoy se instalan por cloud-init en cada alta.
-- Autostart del clúster al enviar el primer job estando `stopped`
-  (hoy: 409 y el usuario hace start explícito).
+  (El despertar por submit ya existe: ver "tibios → calientes" arriba.)
 - Accounting histórico por usuario (sacct) exportable; retención de logs
   fuera del clúster (object storage) para clústeres GPU caros.
 - Fan-out de datasets: submit del mismo job K veces con índices (shards).

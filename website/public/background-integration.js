@@ -41,11 +41,9 @@
     var style = document.createElement('style');
     style.id = 'ndg-background-integration';
     style.textContent = [
-      /* El contenido conserva su stacking context sobre la animación. */
       'x-dc,#dc-root{position:relative;z-index:1}',
       '.ndg-stage{z-index:0!important;opacity:.17;transition:opacity .25s ease}',
       '.ndg-stage>svg{width:100%;height:100%}',
-      /* Variante oscura conservadora: sólo tema, sin tocar estructura/copy. */
       'html[data-ndg-theme="dark"] body{background-color:#171221;background-image:radial-gradient(rgba(246,239,228,.10) 1px,transparent 1px)}',
       'html[data-ndg-theme="dark"] x-dc,html[data-ndg-theme="dark"] #dc-root{filter:invert(1) hue-rotate(180deg)}',
       'html[data-ndg-theme="dark"] x-dc img,html[data-ndg-theme="dark"] x-dc svg,html[data-ndg-theme="dark"] x-dc canvas,html[data-ndg-theme="dark"] #dc-root img,html[data-ndg-theme="dark"] #dc-root svg,html[data-ndg-theme="dark"] #dc-root canvas{filter:invert(1) hue-rotate(180deg)}',

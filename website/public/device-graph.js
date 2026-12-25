@@ -1,19 +1,3 @@
-/*
- * Nubecita Device Graph
- * Grafo isométrico programático, sin dependencias. Clara/oscura, SVG exportable
- * y construcción progresiva gobernada por scroll.
- *
- * API mínima:
- *   const graph = new NubecitaDeviceGraph(el, { theme: 'light' });
- *   graph.spawn({ id: 'r1', type: 'rack', x: 5, y: 1.7, h: 5.3 });
- *   graph.spawn({ id: 'l1', type: 'laptop', x: 1.3, y: 6.2 });
- *   graph.connect('r1', 'l1', { accent: 'teal' });
- *   graph.applyPlan(plan, scrollProgress);
-   *   graph.seek(plan, scrollProgress); // avance + rebobinado
-  *   graph.setZoom(scrollProgress);    // cámara: acerca/aleja
-  *   graph.setTheme('dark');
- *   const svg = graph.toSVG();
- */
 (function (global) {
   'use strict';
 
@@ -21,8 +5,6 @@
   var WORLD = { width: 40, depth: 22, height: 0.34 };
   var DEVICE_SCALE = 0.46;
   var PROJECTION = { ox: 560, oy: 115, sx: 48, sy: 24.5, sz: 50 };
-  /* Encuadre final de la red completa. La cámara abre alrededor de su centro
-     fijo; no hay piso: los equipos flotan sobre la grilla de la landing. */
   var FINAL_VIEW = { x: -500, y: -170, width: 3000, height: 1870 };
   var START_ZOOM = 1.35;
   var instanceCount = 0;
@@ -120,7 +102,6 @@
       '.ndg-link .ndg-link-glow{opacity:var(--ndg-link-glow)}',
       '.ndg-link .ndg-link-halo{opacity:var(--ndg-link-halo)}',
       '.ndg-link .ndg-link-core{opacity:var(--ndg-link-core)}',
-      /* Pulsos cortos y espaciados: una sola dirección de flujo por cable. */
       '.ndg-link .ndg-link-flow{stroke-dasharray:3 47;stroke-dashoffset:0;opacity:0;animation:ndg-flow 2.8s linear infinite;animation-play-state:paused;transition:none}',
       '.ndg-link.is-visible .ndg-link-flow{opacity:.72;animation-play-state:running}',
       '.ndg-static .ndg-link.is-visible .ndg-link-flow{animation:none;opacity:0}',
@@ -272,8 +253,6 @@
     this.setZoom(0);
   };
 
-  /* Cámara de scroll: arranca cerca y se aleja alrededor del MISMO centro,
-     descubriendo una red cada vez más grande sin desplazar el encuadre. */
   DeviceGraph.prototype.setZoom = function (progress) {
     var p = Math.max(0, Math.min(1, Number(progress) || 0));
     var eased = 1 - (1 - p) * (1 - p);
@@ -537,7 +516,6 @@
     this._screenContent(group, x, y + 0.03, w, 0.22, 1.56, accent, variant);
     this._circle3(group, [x + w / 2, y + 0.218, 1.70], 1.9, 'var(--ndg-teal)');
 
-    // Puerto sobre el piso y separado del borde frontal: nunca encima de la base.
     return {
       port: [x + w * 0.58, y + d + 0.60, 0.12],
       depth: x + y + w + d
@@ -579,9 +557,6 @@
     var w = 2.75;
     var accent = spec.accent || 'teal';
     var variant = spec.variant || 0;
-    /* Monitor y gabinete quedan lado a lado, con la misma línea de horizonte.
-       En proyección: dx-dy separa horizontalmente; dx+dy=0 los alinea
-       verticalmente. Así la torre nunca tapa la pantalla. */
     var towerDx = spec.towerDx === undefined ? 2.60 : spec.towerDx;
     var towerDy = spec.towerDy === undefined ? -2.60 : spec.towerDy;
 
@@ -638,8 +613,6 @@
       'data-device-type': spec.type
     }, this.deviceLayer);
 
-    /* El cuerpo se escala alrededor de su ancla de piso; el puerto se transforma
-       con la misma referencia para que cable y hardware sigan coincidiendo. */
     var scale = spec.scale === undefined ? DEVICE_SCALE : spec.scale;
     var anchor = project(spec.x, spec.y, 0);
     var body = svgNode('g', {
@@ -679,7 +652,6 @@
   };
 
   DeviceGraph.prototype._curve = function (from, to, targetType) {
-    // La laptop se aborda por el frente: el último tramo nunca cruza su base.
     var frontY = Math.min(Math.max(from[1], to[1] + 0.75), WORLD.depth - 0.60);
     var midY = targetType === 'laptop'
       ? frontY
@@ -738,7 +710,6 @@
       }, group);
     });
 
-    /* Capa de flujo separada: no altera el trazo/reveal de los tres cables base. */
     svgNode('path', {
       d: d,
       fill: 'none',
@@ -777,10 +748,6 @@
     return this;
   };
 
-  /*
-   * Avance y rebobinado por scroll. Al subir se retiran sólo los pasos cuyo
-   * umbral quedó atrás; los anteriores no se reconstruyen ni parpadean.
-   */
   DeviceGraph.prototype.seek = function (plan, progress) {
     var p = Math.max(0, Math.min(1, Number(progress) || 0));
     if (p + 0.0001 < this.progress) {
@@ -888,11 +855,7 @@
         return;
       }
       var p = progressNow();
-      // La cámara acompaña el mismo progreso: al bajar se aleja y revela más
-      // equipos; al subir revierte zoom y efectos en el mismo gesto.
       if (typeof graph.setZoom === 'function') graph.setZoom(p);
-      // seek mantiene la escena sincronizada en ambos sentidos; las transiciones
-      // CSS suavizan el alta y al subir sólo se retiran los pasos superados.
       if (typeof graph.seek === 'function') graph.seek(plan, p);
       else graph.applyPlan(plan, p);
     }

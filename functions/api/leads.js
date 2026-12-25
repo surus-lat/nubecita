@@ -1,7 +1,5 @@
-// POST /api/leads -> append to Google Sheet
 
 export async function onRequestPost(context) {
-  // CORS headers
   const corsHeaders = {
     "Access-Control-Allow-Origin": "*",
     "Content-Type": "application/json"
@@ -21,15 +19,14 @@ export async function onRequestPost(context) {
     const saJson = context.env.GOOGLE_SERVICE_ACCOUNT_JSON;
     const sheetId = context.env.LEADS_SHEET_ID;
 
-    // Debug: check what we have
     if (!saJson) {
-      return new Response(JSON.stringify({ 
+      return new Response(JSON.stringify({
         error: "missing GOOGLE_SERVICE_ACCOUNT_JSON",
         envKeys: Object.keys(context.env || {})
       }), { status: 500, headers: corsHeaders });
     }
     if (!sheetId) {
-      return new Response(JSON.stringify({ 
+      return new Response(JSON.stringify({
         error: "missing LEADS_SHEET_ID",
         envKeys: Object.keys(context.env || {})
       }), { status: 500, headers: corsHeaders });
@@ -39,21 +36,19 @@ export async function onRequestPost(context) {
     try {
       sa = JSON.parse(saJson);
     } catch (e) {
-      return new Response(JSON.stringify({ 
+      return new Response(JSON.stringify({
         error: "invalid JSON in GOOGLE_SERVICE_ACCOUNT_JSON",
         parseError: e.message
       }), { status: 500, headers: corsHeaders });
     }
 
-    // Get access token
     const token = await getAccessToken(sa);
 
-    // Append row to sheet
     const timestamp = new Date().toISOString();
     const values = [[timestamp, email, institution, notes || ""]];
 
     const appendUrl = `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/A:D:append?valueInputOption=USER_ENTERED`;
-    
+
     const res = await fetch(appendUrl, {
       method: "POST",
       headers: {
@@ -79,7 +74,6 @@ export async function onRequestPost(context) {
   }
 }
 
-// Handle CORS preflight
 export async function onRequestOptions() {
   return new Response(null, {
     headers: {
@@ -118,20 +112,19 @@ async function getAccessToken(sa) {
 
 async function signJwt(header, payload, privateKeyPem) {
   const b64url = (str) => btoa(str).replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
-  
+
   const b64Header = b64url(JSON.stringify(header));
   const b64Payload = b64url(JSON.stringify(payload));
   const signingInput = `${b64Header}.${b64Payload}`;
 
-  // Import private key
   const pemContents = privateKeyPem
     .replace("-----BEGIN PRIVATE KEY-----", "")
     .replace("-----END PRIVATE KEY-----", "")
     .replace(/\\n/g, "")
     .replace(/\s/g, "");
-  
+
   const binaryKey = Uint8Array.from(atob(pemContents), c => c.charCodeAt(0));
-  
+
   const key = await crypto.subtle.importKey(
     "pkcs8",
     binaryKey,

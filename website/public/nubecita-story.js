@@ -1,5 +1,3 @@
-/* Secuencia editorial: 30 máquinas distribuidas en una red de 40 × 22.
-   La cámara se abre desde el núcleo y el reveal avanza por anillos. */
 (function (global) {
   'use strict';
 
@@ -35,8 +33,6 @@
         if (type === 'rack') {
           spec.h = 3.4 + ((row * 2 + col) % 5) * 0.45;
         } else if (type === 'pc') {
-          /* La torre queda a la derecha; en la última columna se reserva
-             un poco más de margen sin comprimir la estación. */
           spec.x = col === 5 ? x - 0.75 : x;
           spec.towerDx = 2.60;
           spec.towerDy = -2.60;
@@ -90,7 +86,6 @@
     var plan = [];
     var connected = new Set();
 
-    /* Núcleo visible desde el primer frame. */
     plan.push({
       at: 0,
       run: function (graph) {
@@ -105,7 +100,6 @@
     });
     connected.add(order[0].id + '|' + order[1].id);
 
-    /* Cada máquina nueva se engancha a la más cercana ya revelada. */
     order.slice(2).forEach(function (spec, index) {
       var previous = order.slice(0, index + 2);
       var parent = previous.reduce(function (best, candidate) {
@@ -117,7 +111,6 @@
       connected.add([parent.id, spec.id].sort().join('|'));
     });
 
-    /* Algunos enlaces de malla evitan que el resultado sea sólo un árbol. */
     var candidates = [];
     for (var i = 0; i < order.length; i += 1) {
       for (var j = i + 1; j < order.length; j += 1) {

@@ -31,12 +31,12 @@
   --warn-dim: #f4e6c6;
   --bad: #ad3e29;
   --bad-dim: #f3ddd5;
-  
+
   /* Typography */
   --disp: "Archivo", system-ui, sans-serif;
   --body: "IBM Plex Sans", system-ui, sans-serif;
   --mono: "IBM Plex Mono", ui-monospace, monospace;
-  
+
   /* Effects */
   --shadow: 0 8px 24px rgba(36,26,58,.12);
   --shadow-sm: 0 2px 8px rgba(36,26,58,.08);
@@ -499,13 +499,7 @@ body {
   background: currentColor;
 }
 .pill.running { background: var(--ok-dim); color: var(--ok); }
-.pill.stopped { background: var(--warn-dim); color: var(--warn); }
-.pill.provisioning { 
-  background: var(--acc-dim); 
-  color: var(--acc);
-  animation: pulse 1.5s ease-in-out infinite;
-}
-.pill.scaling {
+.pill.stopped { background: var(--warn-dim); color: var(--warn); }.pill.provisioning, .pill.scaling {
   background: var(--acc-dim);
   color: var(--acc);
   animation: pulse 1.5s ease-in-out infinite;
@@ -1098,11 +1092,7 @@ body {
   }
   .sidebar {
     display: none;
-  }
-  .stats-row {
-    grid-template-columns: repeat(2, 1fr);
-  }
-  .presets-grid {
+  }.stats-row, .presets-grid {
     grid-template-columns: repeat(2, 1fr);
   }
   .metrics-grid {
@@ -1114,7 +1104,6 @@ body {
 <body>
 
 <div class="app">
-  <!-- Sidebar -->
   <aside class="sidebar">
     <div class="sidebar-brand">
       <svg width="28" height="28" viewBox="0 0 32 32" fill="none">
@@ -1126,7 +1115,7 @@ body {
         <div class="sub">Cluster SURUS</div>
       </div>
     </div>
-    
+
     <nav class="sidebar-nav">
       <div class="nav-section">Principal</div>
       <button class="nav-item active">
@@ -1145,7 +1134,7 @@ body {
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
         <span>AI Endpoints</span>
       </button>
-      
+
       <div class="nav-section">Monitoreo</div>
       <button class="nav-item">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3v18h18"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/></svg>
@@ -1155,7 +1144,7 @@ body {
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14,2 14,8 20,8"/></svg>
         <span>Logs</span>
       </button>
-      
+
       <div class="nav-section">Cuenta</div>
       <button class="nav-item">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42"/></svg>
@@ -1166,7 +1155,7 @@ body {
         <span>API & Tokens</span>
       </button>
     </nav>
-    
+
     <div class="sidebar-footer">
       <div class="user-badge">
         <div class="user-avatar">FH</div>
@@ -1177,8 +1166,7 @@ body {
       </div>
     </div>
   </aside>
-  
-  <!-- Main Content -->
+
   <main class="main">
     <header class="topbar">
       <h2>Dashboard</h2>
@@ -1193,9 +1181,8 @@ body {
         </button>
       </div>
     </header>
-    
+
     <div class="content">
-      <!-- Stats -->
       <div class="stats-row">
         <div class="stat-card">
           <div class="stat-label">VMs Activas</div>
@@ -1218,8 +1205,7 @@ body {
           <div class="stat-change down">↓ 12% vs ayer</div>
         </div>
       </div>
-      
-      <!-- Metrics -->
+
       <div class="metrics-grid">
         <div class="chart-card">
           <div class="chart-header">
@@ -1235,7 +1221,7 @@ body {
             <div class="chart-line"></div>
           </div>
         </div>
-        
+
         <div class="chart-card">
           <div class="chart-header">
             <h4>Actividad reciente</h4>
@@ -1271,13 +1257,12 @@ body {
           </div>
         </div>
       </div>
-      
-      <!-- Services -->
+
       <div class="section-header">
         <h3>Servicios</h3>
         <button class="btn btn-ghost">Ver todos →</button>
       </div>
-      
+
       <div class="resources-grid">
         <div class="resource-card">
           <div class="resource-header">
@@ -1287,7 +1272,7 @@ body {
             </div>
             <span class="pill running">Running</span>
           </div>
-          
+
           <div class="resource-metrics">
             <div class="metric">
               <div class="metric-label">CPU</div>
@@ -1304,21 +1289,21 @@ body {
               <div class="metric-value">847</div>
             </div>
           </div>
-          
+
           <div class="autoscale-badge">
             <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8l-7-4-7 4v8l7 4 7-4z"/></svg>
             <span class="range">Autoscale:</span>
             <span class="current">2 → 4 → 8</span>
             <span style="color: var(--ok); font-size: 11px; margin-left: auto;">● 70%</span>
           </div>
-          
+
           <div class="resource-actions">
             <button class="btn btn-ghost">Logs</button>
             <button class="btn btn-ghost">Escalar</button>
             <button class="btn btn-secondary" style="margin-left: auto;">Configurar</button>
           </div>
         </div>
-        
+
         <div class="resource-card">
           <div class="resource-header">
             <div class="resource-info">
@@ -1327,7 +1312,7 @@ body {
             </div>
             <span class="pill scaling">Scaling</span>
           </div>
-          
+
           <div class="resource-metrics">
             <div class="metric">
               <div class="metric-label">CPU</div>
@@ -1344,21 +1329,21 @@ body {
               <div class="metric-value">1.2k</div>
             </div>
           </div>
-          
+
           <div class="autoscale-badge">
             <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8l-7-4-7 4v8l7 4 7-4z"/></svg>
             <span class="range">Scale-to-zero:</span>
             <span class="current">0 → 1 → 3</span>
             <span style="color: var(--acc); font-size: 11px; margin-left: auto;">↑ escalando...</span>
           </div>
-          
+
           <div class="resource-actions">
             <button class="btn btn-ghost">Logs</button>
             <button class="btn btn-ghost">Escalar</button>
             <button class="btn btn-secondary" style="margin-left: auto;">Configurar</button>
           </div>
         </div>
-        
+
         <div class="resource-card">
           <div class="resource-header">
             <div class="resource-info">
@@ -1367,7 +1352,7 @@ body {
             </div>
             <span class="pill running">Running</span>
           </div>
-          
+
           <div class="resource-metrics">
             <div class="metric">
               <div class="metric-label">CPU</div>
@@ -1384,7 +1369,7 @@ body {
               <div class="metric-value">45k</div>
             </div>
           </div>
-          
+
           <div class="resource-actions">
             <button class="btn btn-ghost">Logs</button>
             <button class="btn btn-secondary" style="margin-left: auto;">Configurar</button>
@@ -1395,7 +1380,6 @@ body {
   </main>
 </div>
 
-<!-- Wizard Modal -->
 <div class="wizard-overlay" id="wizard" style="display: none;" onclick="if(event.target===this)this.style.display=none">
   <div class="wizard">
     <div class="wizard-header">
@@ -1404,14 +1388,14 @@ body {
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
       </button>
     </div>
-    
+
     <div class="wizard-steps">
       <div class="wizard-step done"><span class="num">✓</span><span>Tipo</span></div>
       <div class="wizard-step active"><span class="num">2</span><span>Configuración</span></div>
       <div class="wizard-step"><span class="num">3</span><span>Avanzado</span></div>
       <div class="wizard-step"><span class="num">4</span><span>Revisar</span></div>
     </div>
-    
+
     <div class="wizard-body">
       <div class="type-selector">
         <div class="type-option">
@@ -1423,7 +1407,7 @@ body {
           <p>Docker con autoscaling, scale-to-zero, rolling deploys.</p>
         </div>
       </div>
-      
+
       <div class="form-label">Elige un punto de partida</div>
       <div class="presets-grid">
         <div class="preset-card"><h5>Tiny</h5><div class="specs">1 CPU · 512 MB</div><div class="price">~0.15 cr/h</div></div>
@@ -1431,19 +1415,19 @@ body {
         <div class="preset-card"><h5>Medium</h5><div class="specs">4 CPU · 4 GB</div><div class="price">~1.20 cr/h</div></div>
         <div class="preset-card"><h5>Large</h5><div class="specs">8 CPU · 8 GB</div><div class="price">~2.80 cr/h</div></div>
       </div>
-      
+
       <div class="form-row">
         <div class="form-group"><label class="form-label">Nombre</label><input type="text" class="form-input" value="api-prod"></div>
         <div class="form-group"><label class="form-label">Imagen</label><input type="text" class="form-input" value="node:20-alpine"></div>
       </div>
-      
+
       <div class="form-row-4">
         <div class="form-group"><label class="form-label">CPU</label><input type="number" class="form-input" value="2"></div>
         <div class="form-group"><label class="form-label">RAM (MB)</label><input type="number" class="form-input" value="1024"></div>
         <div class="form-group"><label class="form-label">Réplicas</label><input type="number" class="form-input" value="2"></div>
         <div class="form-group"><label class="form-label">Puerto</label><input type="number" class="form-input" value="3000"></div>
       </div>
-      
+
       <div class="autoscale-config">
         <div class="autoscale-header">
           <h4><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8l-7-4-7 4v8l7 4 7-4z"/></svg> Autoscaling</h4>
@@ -1461,7 +1445,7 @@ body {
           <div class="form-group"><label class="form-label">Cooldown</label><input type="number" class="form-input" value="60"></div>
         </div>
       </div>
-      
+
       <div class="advanced-section">
         <button class="advanced-toggle" onclick="this.classList.toggle(open);this.nextElementSibling.classList.toggle(show)">
           <span>Configuración avanzada</span>
@@ -1475,7 +1459,7 @@ body {
           </div>
         </div>
       </div>
-      
+
       <div class="cost-card">
         <div class="cost-header"><h4>Costo estimado</h4><span style="color: var(--ok); font-size: 12px;">● Saldo OK</span></div>
         <div class="cost-value">0.45 <small>cr/hora</small></div>
@@ -1486,7 +1470,7 @@ body {
           <div class="cost-item" style="margin-left: auto;">≈ <b>2,770 h</b> con tu saldo</div>
         </div>
       </div>
-      
+
       <div class="preview-card">
         <div class="preview-header"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42"/></svg> Preview</div>
         <div class="preview-visual">
@@ -1498,7 +1482,7 @@ body {
         </div>
       </div>
     </div>
-    
+
     <div class="wizard-footer">
       <div class="left"><button class="btn btn-ghost">← Anterior</button></div>
       <div><button class="btn btn-secondary" onclick="document.getElementById(wizard).style.display=none">Cancelar</button> <button class="btn btn-primary">Crear servicio →</button></div>

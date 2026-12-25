@@ -117,7 +117,6 @@ tr.rowdead td:first-child b{font-weight:400;text-decoration:line-through}
 .preview-replicas{display:flex;gap:4px}
 .preview-replica{width:28px;height:28px;background:var(--ok-dim);border:1px solid var(--ok);border-radius:4px;display:flex;align-items:center;justify-content:center;font-size:9px;font-weight:600;color:var(--ok)}
 
-
 /* ═══════════════════════════════════════════════════════════════════════════
    NUEVO LAYOUT: Sidebar + Dashboard (estilo mockup)
    ═══════════════════════════════════════════════════════════════════════════ */
@@ -242,11 +241,8 @@ tr.rowdead td:first-child b{font-weight:400;text-decoration:line-through}
 .resource-actions{display:flex;gap:8px;margin-top:12px;padding-top:12px;border-top:1px solid var(--line2)}
 
 /* Colors that might be missing */
-:root{--ok-dim:#d9ebe6;--bad-dim:#f3ddd5;--warn-dim:#f4e6c6}
-
-/* Hide old layout elements when new layout is active */
-#clientRoot .statrow{display:none}
-#clientRoot #lowBal:empty{display:none}
+:root{--ok-dim:#d9ebe6;--bad-dim:#f3ddd5;--warn-dim:#f4e6c6}/* Hide old layout elements when new layout is active */
+#clientRoot .statrow, #clientRoot #lowBal:empty {display:none}
 
 .pill.t_open,.pill.t_in_progress{background:var(--panel3);color:var(--mut)}
 .pill.t_resolved{background:#d9ebe6;color:var(--ok)}
@@ -476,9 +472,7 @@ body.rail .navlbl{display:none}
 #railBtn .nico svg{width:20px;height:20px}
 body.rail #railBtn{justify-content:center;padding:8px 0}
 #burger{display:none}
-#sideOv{position:fixed;inset:0;background:rgba(0,12,14,.45);z-index:25;display:none}
-body.has-nav header{margin-left:var(--nav-w);transition:margin-left .18s ease}
-body.has-nav #contentWrap{margin-left:var(--nav-w);transition:margin-left .18s ease}
+#sideOv{position:fixed;inset:0;background:rgba(0,12,14,.45);z-index:25;display:none}body.has-nav header, body.has-nav #contentWrap {margin-left:var(--nav-w);transition:margin-left .18s ease}
 @media (max-width:900px){
   #sidebar{width:240px;transform:translateX(-104%);transition:transform .22s ease}
   body.nav-open #sidebar{transform:none;box-shadow:var(--shadow)}
@@ -680,9 +674,7 @@ body.has-nav #contentWrap{margin-left:var(--nav-w);transition:margin-left .18s e
 }
 @media(max-width:800px){
   .ai-hero{align-items:flex-start;flex-direction:column}
-  .ai-hero .ai-primary{width:100%;min-height:46px}
-  .ai-grid{grid-template-columns:1fr}
-  .ai-image-body{grid-template-columns:1fr}
+  .ai-hero .ai-primary{width:100%;min-height:46px}.ai-grid, .ai-image-body {grid-template-columns:1fr}
   .ai-image-body>.ai-chips{grid-column:1;grid-row:auto}
   .ai-image-name{font-size:13px}
   .ai-image-desc,.ai-field-help,.ai-deploy-note,.ai-key-warning{font-size:12px}
@@ -825,8 +817,8 @@ const _cache=new Map();
 async function cachedApi(path,ttl=15000,opts){
   const e=_cache.get(path);
   if(e){
-    if(e.p)return e.p;                              // dedupe: misma promesa en curso
-    if(Date.now()-e.at<e.ttl)return e.data;         // cache fresco
+    if(e.p)return e.p;
+    if(Date.now()-e.at<e.ttl)return e.data;
   }
   const entry={};
   entry.p=api(path,opts&&opts.method,opts&&opts.body,opts&&opts.role)
@@ -838,7 +830,6 @@ async function cachedApi(path,ttl=15000,opts){
 function cacheBust(prefix){for(const k of _cache.keys())if(k.startsWith(prefix))_cache.delete(k);}
 /* ═══ UI Kit Cloud — Web Components (light DOM: el CSS global .pill/.bar sigue aplicando) ═══ */
 const NC_STAT=["running","stopped","deleted","absent","provisioning","deleting","paused"];
-// W6.1: mapping de status a texto para la UI
 const STAT_TEXT={
   "paused":"Pausada: la máquina donde corre la está usando su dueño; vuelve sola"
 };
@@ -895,7 +886,6 @@ function busy(btn,label){if(!btn)return;if(!btn._lbl)btn._lbl=btn.innerHTML;
 function unbusy(btn){if(!btn)return;btn.disabled=false;if(btn._lbl)btn.innerHTML=btn._lbl;}
 function flash(el){if(!el)return;el.classList.add("pulse");setTimeout(()=>el.classList.remove("pulse"),900);}
 
-/* ── toasts ── */
 function toast(msg,type="info",ttl=4500){
   const box=$("#toasts");
   const t=document.createElement("div");
@@ -933,7 +923,6 @@ function tokenCopyToast(title,token){
   setTimeout(dismiss,30000);
 }
 
-/* ── confirm modal ── */
 let cfResolve=null;
 function askConfirm(title,text,yesLabel="Borrar"){
   $("#cfTitle").textContent=title;$("#cfText").textContent=text;
@@ -1021,15 +1010,12 @@ function prefillEmailFromHash(){
     const userInput = document.getElementById("user");
     if(userInput){
       userInput.value = email;
-      // Focus en password
       const passInput = document.getElementById("pass");
       if(passInput) passInput.focus();
     }
-    // Limpiar el hash para que no quede visible
     try{history.replaceState(null,"","#/");}catch(e){}
   }
 }
-// Ejecutar al cargar
 if(document.readyState==="loading"){
   document.addEventListener("DOMContentLoaded",prefillEmailFromHash);
 }else{
@@ -1069,7 +1055,6 @@ function closeMobileNav(){
 }
 (function initRail(){try{if(localStorage.getItem("nb.rail")==="1")document.body.classList.add("rail");}catch(e){}})();
 
-/* ══════════ LOGIN ══════════ */
 function togglePass(){const p=$("#pass");p.type=p.type==="password"?"text":"password";}
 async function doLogin(btn){
   const u=$("#user"),pw=$("#pass"),msg=$("#loginMsg");setMsg(msg,"");
@@ -1104,7 +1089,6 @@ $("#logoutBtn").onclick=()=>{
 };
 
 async function enterApp(){
-  // Preload common data for faster modal opening
   cachedApi("/me/rates",300000).catch(()=>{});
   cachedApi("/api/gpus",300000).catch(()=>{});
   $("#login").style.display="none";$("#app").style.display="";
@@ -1148,7 +1132,6 @@ function connectEvents(){
   ws.onclose=()=>{evWsAlive=false;evWs=null;setSyncDot();setTimeout(connectEvents,10000);};
   ws.onerror=()=>{try{ws.close()}catch(err){}};
 }
-// Activity feed for dashboard
 const activityLog=[];
 function addActivity(type,title,time){
   activityLog.unshift({type,title,time:time||new Date()});
@@ -1178,8 +1161,7 @@ function timeAgo(date){
 function applyResourceEvent(d){
   // kind del evento: 'vm' | 'svc' (ref = vmid o job_id)
   if(session.role==="client"){
-    if(d.client_id!==session.clientId)return; // solo mi rol
-    // Track activity
+    if(d.client_id!==session.clientId)return;
     const name=d.name||d.ref;
     const isVm=d.kind==="vm";
     if(d.status==="running"&&d.prev_status==="provisioning"){
@@ -1196,20 +1178,18 @@ function applyResourceEvent(d){
     if(d.kind==="vm"){
       const row=vmsCache.l.find(x=>String(x.ref_id)===String(d.ref));
       if(row)row.status=d.status;
-      drawVms(vmsCache.l); // re-dibuja solo la tabla de VMs
+      drawVms(vmsCache.l);
     }else{
       const row=svcsCache.l.find(x=>String(x.ref_id)===String(d.ref));
       if(row)row.status=d.status;
-      drawSvcs(svcsCache.l); // re-dibuja solo la tabla de servicios
+      drawSvcs(svcsCache.l);
     }
-    // Debounce resource cards update to avoid excessive re-renders
     clearTimeout(window._resCardsDebounce);
     window._resCardsDebounce=setTimeout(()=>{
       const resCards=$("#resourceCards");
       if(resCards&&clientTab==="res")clientData();
     },500);
   }else if(session.role==="admin"){
-    // admin: re-dibuja solo la pestaña de recursos si está visible
     if(adminBundleP&&adminTab==="resources"&&$("#resList"))renderResources();
   }
 }
@@ -1404,9 +1384,8 @@ function renderHealthCards(vms,svs,eps,q,cr){
 
 let clientDataLoaded=false;
 async function clientData(){
-  // Check if private key is loaded (for SSH button state)
   try{const pk=await cachedApi("/me/ssh-private-key",60000).catch(()=>({has:false}));hasPrivateKey=!!pk.has;}catch(e){hasPrivateKey=false;}
-  if(!clientDataLoaded){ // primera carga: skeletons mientras llegan los datos
+  if(!clientDataLoaded){
     const v=$("#vms"),s=$("#svcs");
     if(v)v.innerHTML=skelTable();
     if(s)s.innerHTML=skelTable();
@@ -1415,14 +1394,11 @@ async function clientData(){
   clientDataLoaded=true;
   const u=q.used,qu=q.quota;
   const pct=(a,b)=>b?Math.round(a/b*100)+"%":"—";
-  // Resumen: 3 health cards (AI nodes / VMs / Servicios) + línea de contexto.
   renderHealthCards(vms,svs,Array.isArray(eps)?eps:(eps?.endpoints||[]),q,cr);
   const metaEl=$("#dashMeta");
   if(metaEl)metaEl.innerHTML=cr
     ?`<span>Consumo ${fmtCr(cr.cost_per_hour||0)} cr/h${cr.hours_left?` · ~${Math.round(cr.hours_left)} h de saldo`:""}</span><span>CPU ${u.vm_cpu+u.c_cpu}/${qu.cpu} cores</span>`
     :"";
-  // Credits are shown in the stats grid now
-  // Resource cards
   const resCardsEl=$("#resourceCards");
   if(resCardsEl){
     const allRes=[...vms.map(v=>({...v,_type:"vm"})),...svs.map(s=>({...s,_type:"svc"}))].filter(r=>r.status!=="deleted");
@@ -1460,7 +1436,6 @@ async function clientData(){
       }).join("")+overflow;
     }
   }
-  // Update usage bars
   const setBar=(id,used,total)=>{
     const bar=$("#"+id+"Bar"),pct=$("#"+id+"Pct");
     if(!bar||!pct||!total)return;
@@ -1497,7 +1472,6 @@ async function clientData(){
   refreshFilt();
 }
 
-/* ── sección Costos y créditos: consumo diario + desglose por recurso ── */
 function renderCredits(){
   const cp=$("#clCreditsPane"); if(!cp)return;
   cp.innerHTML=`
@@ -1510,7 +1484,6 @@ function renderCredits(){
     </div>`;
   loadUsage();
 }
-/* ── sección Cuenta: conexión SSH + claves SSH (los tokens viven en "API y tokens") ── */
 function renderCfg(){
   const cp=$("#clCfgPane"); if(!cp)return;
   cp.innerHTML=`
@@ -1550,7 +1523,6 @@ function renderCfg(){
     </div>`;
   loadCfgData();
 }
-// consumo de créditos: tabla por día (delta con color ok/bad + mini barra) + desglose por VM
 async function loadUsage(){
   const host=$("#usageDaily"); if(!host)return;
   let d; try{d=await api("/me/usage?days=30");}
@@ -1754,7 +1726,6 @@ function drawSvcs(svs){
   </table></div>`;
 }
 
-/* ── modal de creación ── */
 /* Espeja _sanitename del backend: lowercase, [^a-z0-9-]→'-', colapso, max 20 */
 function sanitizedName(name,fallback){
   const s=String(name||"").toLowerCase().trim().replace(/[^a-z0-9-]/g,"-").replace(/-+/g,"-").replace(/^-|-$/g,"").slice(0,20);
@@ -1787,7 +1758,6 @@ function pickPreset(name,btn){
   }
   const gpu=m.querySelector("#cGpu");
   if(gpu&&name==="gpu"&&[...gpu.options].every(o=>o.value!==p.gpu))gpu.value=gpu.options[1]?gpu.options[1].value:p.gpu;
-  // re-disparar el estimador de costo
   ["cCpu","cRam","cDisk","cRep"].forEach(id=>{
     const el=m.querySelector("#"+id); if(el)el.dispatchEvent(new Event("input"));
   });
@@ -1874,10 +1844,8 @@ function openCreate(kind){
     </div></div>`;
   m.addEventListener("click",e=>{if(e.target===m)closeCreate();});
   document.body.appendChild(m);
-  // Focus immediately, load data async without blocking render
   requestAnimationFrame(()=>{
     const f=m.querySelector("#cName");if(f)f.focus();
-    // Load GPU options and cost estimator in background
     if(isVm)populateGpuOptions(m);
     attachCostEstimator(m,kind);
   });
@@ -1889,7 +1857,7 @@ async function attachCostEstimator(m,kind){
     // /me/rates devuelve {rates_per_hour:{...}} (app.py my_rates); 'rates' solo
     // existe como fallback histórico. Sin esto el box quedaba oculto siempre.
     rates=(r&&(r.rates_per_hour||r.rates))||null;credits=(c&&typeof c.credits==="number")?c.credits:null;}catch(e){}
-  if(!rates){box.style.display="none";return;} // sin tasas: ocultar sin romper el modal
+  if(!rates){box.style.display="none";return;}
   const num=el=>Math.max(0,parseFloat(el&&el.value)||0);
   const previewBox=m.querySelector("#cPreview");
   const previewReps=m.querySelector("#cPreviewReps");
@@ -1904,7 +1872,6 @@ async function attachCostEstimator(m,kind){
       const cpu=num(m.querySelector("#cCpu")),ram=num(m.querySelector("#cRam")),rep=num(m.querySelector("#cRep"));
       const minRep=num(m.querySelector("#cMinRep")),maxRep=num(m.querySelector("#cMaxRep"));
       cost=(cpu*(rates.cpu||0)+ram/1024*(rates.ram_gb||0))*rep;
-      // Update preview
       if(previewBox&&previewReps){
         previewBox.style.display="";
         const n=Math.min(rep||1,8);
@@ -2035,7 +2002,6 @@ async function submitCreate(kind,btn){
   }catch(e){errT(e.message);}
   finally{unbusy(btn);}
 }
-/* ── drawer de detalle de VM (clic en el nombre) ── */
 let ratesCache=null;
 async function openVmDetail(refId){
   const row=vmsCache.l.find(x=>String(x.ref_id)===String(refId));
@@ -2146,7 +2112,7 @@ async function openSvLogs(j,n){
     const r=await api("/service/job/logs?job_id="+encodeURIComponent(j));
     pre.textContent=r.logs?r.logs:"(sin logs)";
   }catch(e){pre.textContent="Error: "+e.message;return;}
-  pre.scrollTop=pre.scrollHeight; // auto-scroll al final
+  pre.scrollTop=pre.scrollHeight;
 }
 function svScale(j,n,btn){
   const cur=prompt(`Servicio «${n||j}»: ¿cuántas replicas?`,
@@ -2164,7 +2130,6 @@ async function refreshKeys(v,n){
   try{await api("/vm/"+v+"/ssh-keys","PUT");okT(`Claves reinyectadas en «${n}»`);}
   catch(e){errT(e.message);}
 }
-/* Banner superior: visible sólo si el cliente no tiene claves públicas. */
 async function refreshKeyBanner(){
   const el=$("#keyBanner"); if(!el)return;
   try{
@@ -2892,7 +2857,6 @@ async function aiStart(id,name,btn){
   }catch(e){errT(e.message);unbusy(btn);}
 }
 /* AI_TESTABLE_END */
-/* ── pestaña Documentación API ── */
 function apiRow(m,path,desc){
   return `<tr><td style="white-space:nowrap"><span class="mb mb-${m.toLowerCase()}">${m}</span></td><td class="mono" style="font-size:12px">${esc(path)}</td><td>${esc(desc)}</td></tr>`;
 }
@@ -2998,7 +2962,6 @@ function renderApi(){
   </details>`;
   loadTokens();
 }
-/* ── SSH navegador ── */
 let sshWs=null,sshTerm=null,sshFit=null;
 async function openSsh(vmid,name){
   try{
@@ -3034,8 +2997,6 @@ function closeSsh(){
   $("#sshModal").classList.remove("show");
 }
 
-
-/* ══════════ Soporte (cliente): reportes de bugs ══════════ */
 const TICKET_CAT=[["bug","Bug"],["cuenta","Cuenta / acceso"],["recursos","Recursos"],["facturacion","Facturación / créditos"],["otro","Otro"]];
 const TICKET_ST={open:"Abierto",in_progress:"En progreso",resolved:"Resuelto",closed:"Cerrado"};
 function ticketPill(st){return `<span class="pill t_${st}">${TICKET_ST[st]||esc(st)}</span>`;}
@@ -3137,7 +3098,6 @@ async function sendBugReply(tid,btn){
   }catch(e){errT(e.message);}
   finally{if(btn)unbusy(btn);}
 }
-/* ── boot ── */
 (async()=>{
   try{const b=await fetch("/api/brand");const d=await b.json();if(d&&d.domain)brand=d;}catch(e){}
   const _ci=document.getElementById("commitid");if(_ci&&brand.commit_id)_ci.textContent="#"+String(brand.commit_id).slice(0,7);

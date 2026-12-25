@@ -103,29 +103,22 @@ class FakeDriver:
         self._vms[vmid] = vm
         return {"vmid": vmid, "status": "running"}
 
-    async def start(self, vmid: int, kind: str = "") -> dict:
-        self.calls.append(("start", vmid, kind))
+    async def _set_status(self, op: str, vmid: int, kind: str, status: str) -> dict:
+        self.calls.append((op, vmid, kind))
         vm = self._vms.get(vmid)
         if not vm:
             raise DriverError(404, f"VM {vmid} no existe")
-        vm.status = "running"
-        return {"vmid": vmid, "status": "running"}
+        vm.status = status
+        return {"vmid": vmid, "status": status}
+
+    async def start(self, vmid: int, kind: str = "") -> dict:
+        return await self._set_status("start", vmid, kind, "running")
 
     async def stop(self, vmid: int, kind: str = "") -> dict:
-        self.calls.append(("stop", vmid, kind))
-        vm = self._vms.get(vmid)
-        if not vm:
-            raise DriverError(404, f"VM {vmid} no existe")
-        vm.status = "stopped"
-        return {"vmid": vmid, "status": "stopped"}
+        return await self._set_status("stop", vmid, kind, "stopped")
 
     async def restart(self, vmid: int, kind: str = "") -> dict:
-        self.calls.append(("restart", vmid, kind))
-        vm = self._vms.get(vmid)
-        if not vm:
-            raise DriverError(404, f"VM {vmid} no existe")
-        vm.status = "running"
-        return {"vmid": vmid, "status": "running"}
+        return await self._set_status("restart", vmid, kind, "running")
 
     async def destroy(self, vmid: int, kind: str = "") -> None:
         self.calls.append(("destroy", vmid, kind))

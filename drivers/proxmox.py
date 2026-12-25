@@ -504,7 +504,6 @@ class ProxmoxDriver:
         free = self._gpu_pick_order([g for g in inv if g["in_use_by"] is None and g["addr"] not in avoid], prefer_model)
         if not free:
             raise DriverError(409, "no hay GPUs disponibles en el cluster")
-        last_err = None
         for g in free:
             map_id = f"{GPU_MAP_PREFIX}-{g['addr'].replace(':', '-').replace('.', '-')}"
             device = (g.get("device") or "").removeprefix("0x")
@@ -533,7 +532,6 @@ class ProxmoxDriver:
                         await self._delete(f"/cluster/mapping/pci/{map_id}")
                         continue
                     return {"gpu": g, "mapping_id": map_id}
-                last_err = e
                 continue
             maps = await self._pci_mappings()
             if maps.get(map_id, {}).get("addr") != g["addr"]:
@@ -825,8 +823,3 @@ class ProxmoxDriver:
         if upid:
             await self.wait_task(upid, timeout=300)
         return {"vmid": vmid, "format": "vzdump-zst", "storage": storage, "upid": upid or ""}
-
-
-# Compatibilidad: API anterior para app.py durante la migración
-def create_proxmox_driver(node_row: dict) -> ProxmoxDriver:
-    return ProxmoxDriver(node_row)

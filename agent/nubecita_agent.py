@@ -13,7 +13,6 @@ El agente se comunica SOLO hacia afuera (pull + túnel saliente WSS). No expone 
 """
 import argparse
 import base64
-import hashlib
 import json
 import os
 import platform
@@ -30,7 +29,7 @@ import threading
 import time
 import urllib.error
 import urllib.parse
-from urllib.request import Request as _URLRequest, urlopen as _urlopen
+import urllib.request
 from pathlib import Path
 from typing import Optional, Protocol, Dict, Tuple
 
@@ -123,6 +122,19 @@ def _read_sysfs_value(path: Path, default: str = "") -> str:
         return default
 
 
+def _iter_pci_devices(sysfs_root: Optional[Path] = None):
+    root = sysfs_root or NUBECITA_SYSFS_ROOT
+    try:
+        devices = sorted((root / "bus" / "pci" / "devices").iterdir())
+    except Exception:
+        return
+    for dev in devices:
+        try:
+            yield dev, int(_read_sysfs_value(dev / "class"), 16) >> 16
+        except ValueError:
+            continue
+
+
 def _lspci_gpu_model(addr: str) -> str:
     lspci = shutil.which("lspci")
     if not lspci:
@@ -181,7 +193,6 @@ def _gpu_passthrough_state(addr: str, driver: str, group: str,
         return False, "grupo IOMMU no accesible"
     for member in members:
         vendor = _read_sysfs_value(member / "vendor")
-        pci_class = _read_sysfs_value(member / "class")
         if vendor == "0x10de" and _pci_driver_name(member) != "vfio-pci":
             return False, f"función {member.name} no está en vfio-pci"
     return True, ""
@@ -229,21 +240,11 @@ def _gpu_drives_active_display(addr: str, sysfs_root: Optional[Path] = None) -> 
 
 def _detect_gpus_sysfs(sysfs_root: Optional[Path] = None) -> list[dict]:
     root = sysfs_root or NUBECITA_SYSFS_ROOT
-    devices_dir = root / "bus" / "pci" / "devices"
-    try:
-        devices = sorted(devices_dir.iterdir())
-    except Exception:
-        return []
     gpus = []
-    for dev in devices:
-        vendor = _read_sysfs_value(dev / "vendor")
-        pci_class = _read_sysfs_value(dev / "class")
-        if vendor != "0x10de":
+    for dev, base_class in _iter_pci_devices(root):
+        if base_class != 0x03:
             continue
-        try:
-            if (int(pci_class, 16) >> 16) != 0x03:
-                continue
-        except ValueError:
+        if _read_sysfs_value(dev / "vendor") != "0x10de":
             continue
         device_id = _read_sysfs_value(dev / "device", "0x0000").replace("0x", "")
         addr = _normalize_pci_addr(dev.name)
@@ -565,23 +566,20 @@ class FakeRuntime:
 
         return {"vmid": vmid, "status": "running"}
 
-    def start(self, vmid: int) -> dict:
+    def _transition(self, vmid: int, state: str) -> dict:
         if vmid not in self._vms:
             return {"vmid": vmid, "error": "not found"}
-        self._vms[vmid] = "running"
-        return {"vmid": vmid, "status": "running"}
+        self._vms[vmid] = state
+        return {"vmid": vmid, "status": state}
+
+    def start(self, vmid: int) -> dict:
+        return self._transition(vmid, "running")
 
     def stop(self, vmid: int) -> dict:
-        if vmid not in self._vms:
-            return {"vmid": vmid, "error": "not found"}
-        self._vms[vmid] = "stopped"
-        return {"vmid": vmid, "status": "stopped"}
+        return self._transition(vmid, "stopped")
 
     def restart(self, vmid: int) -> dict:
-        if vmid not in self._vms:
-            return {"vmid": vmid, "error": "not found"}
-        self._vms[vmid] = "running"
-        return {"vmid": vmid, "status": "running"}
+        return self._transition(vmid, "running")
 
     def suspend(self, vmid: int) -> dict:
         if vmid not in self._vms:
@@ -966,12 +964,10 @@ class QemuRuntime:
         disk_free_gb = _detect_disk_free_gb(self._vm_dir)
 
         used_cpu = 0
-        used_ram_mb = 0
         for vid_str, st in self.inventory().items():
             if st in ("running", "paused"):
                 spec = self._load_spec(int(vid_str))
                 used_cpu += int(spec.get("cpu", 1))
-                used_ram_mb += int(spec.get("ram_mb", 0))
 
         gpus = detect_gpus()
         for g in gpus:
@@ -1279,45 +1275,6 @@ def ai_container_name(endpoint_id: str) -> str:
     return f"nb-ai-{endpoint_id}"
 
 
-def _ai_allocate_host_port() -> int:
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
-    finally:
-        s.close()
-
-
-def _ai_sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1024 * 1024), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def _ai_download_artifact(server: str, artifact_url: str, credential: str,
-                          sha256: str = "") -> Path:
-    url = server.rstrip("/") + "/" + artifact_url.lstrip("/")
-    fd, tmp_name = tempfile.mkstemp(prefix="nubecita-ai-", suffix=".tar")
-    os.close(fd)
-    tmp = Path(tmp_name)
-    try:
-        req = _URLRequest(url, headers={"Authorization": f"Bearer {credential}"})
-        with _urlopen(req, timeout=300) as resp:
-            with open(tmp, "wb") as out:
-                shutil.copyfileobj(resp, out)
-        if sha256 and _ai_sha256_file(tmp) != sha256.lower():
-            raise RuntimeError("sha256 del artefacto no coincide")
-        return tmp
-    except Exception:
-        try:
-            tmp.unlink()
-        except OSError:
-            pass
-        raise
-
-
 def _ai_docker(args: list, timeout: int = 180) -> str:
     try:
         proc = subprocess.run(["docker"] + [str(a) for a in args],
@@ -1337,30 +1294,6 @@ def _ai_docker_ignore(args: list, timeout: int = 120) -> str:
         return _ai_docker(args, timeout)
     except Exception:
         return ""
-
-
-def _ai_wait_http_health(host_port: int, health_path: str,
-                         timeout_s: Optional[int] = None) -> None:
-    if timeout_s is None:
-        timeout_s = int(os.environ.get("NUBECITA_AI_STARTUP_TIMEOUT", "240"))
-    if timeout_s <= 0:
-        return
-    path = health_path if health_path.startswith("/") else "/" + health_path
-    url = f"http://127.0.0.1:{int(host_port)}{path}"
-    deadline = time.monotonic() + timeout_s
-    last = "sin respuesta"
-    while time.monotonic() < deadline:
-        try:
-            with _urlopen(_URLRequest(url, method="GET"), timeout=5) as resp:
-                if 200 <= int(resp.status) < 400:
-                    return
-                last = f"HTTP {resp.status}"
-        except Exception as e:
-            last = str(e)
-        time.sleep(2)
-    raise RuntimeError(
-        f"el motor no pasó el health check {path} en {timeout_s}s: {last}"
-    )
 
 
 class Agent:
@@ -1746,18 +1679,8 @@ def _cpu_vendor() -> str:
 
 def _nvidia_pci_functions() -> list[dict]:
     out = []
-    devices_dir = NUBECITA_SYSFS_ROOT / "bus" / "pci" / "devices"
-    try:
-        devices = sorted(devices_dir.iterdir())
-    except Exception:
-        return out
-    for dev in devices:
+    for dev, base_class in _iter_pci_devices():
         if _read_sysfs_value(dev / "vendor") != "0x10de":
-            continue
-        pci_class = _read_sysfs_value(dev / "class")
-        try:
-            base_class = int(pci_class, 16) >> 16
-        except ValueError:
             continue
         if base_class not in (0x03, 0x04):
             continue
@@ -1775,19 +1698,8 @@ def _nvidia_pci_functions() -> list[dict]:
 
 
 def _pci_display_functions(sysfs_root: Optional[Path] = None) -> list[dict]:
-    root = sysfs_root or NUBECITA_SYSFS_ROOT
-    devices_dir = root / "bus" / "pci" / "devices"
     out = []
-    try:
-        devices = sorted(devices_dir.iterdir())
-    except Exception:
-        return out
-    for dev in devices:
-        pci_class = _read_sysfs_value(dev / "class")
-        try:
-            base_class = int(pci_class, 16) >> 16
-        except ValueError:
-            continue
+    for dev, base_class in _iter_pci_devices(sysfs_root):
         if base_class != 0x03:
             continue
         vendor = _read_sysfs_value(dev / "vendor")

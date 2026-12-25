@@ -85,6 +85,12 @@ class AgentDriver:
 
         raise DriverError(504, f"timeout waiting for agent ack (cmd={command_id})")
 
+    async def _run(self, op: str, args: dict, timeout: float = None) -> dict:
+        cmd_id = self._enqueue_command(op, args)
+        if timeout is None:
+            return await self._wait_ack(cmd_id)
+        return await self._wait_ack(cmd_id, timeout=timeout)
+
     def _get_last_heartbeat(self) -> Optional[dict]:
         db = self._get_db()
         with db() as c:
@@ -137,38 +143,25 @@ class AgentDriver:
         return fallback or "ninguno"
 
     async def create_vm(self, spec: dict) -> dict:
-        cmd_id = self._enqueue_command("create_vm", spec)
-        result = await self._wait_ack(cmd_id)
-        return result
+        return await self._run("create_vm", spec)
 
     async def start(self, vmid: int, kind: str = "") -> dict:
-        cmd_id = self._enqueue_command("start", {"vmid": vmid})
-        result = await self._wait_ack(cmd_id)
-        return result
+        return await self._run("start", {"vmid": vmid})
 
     async def stop(self, vmid: int, kind: str = "") -> dict:
-        cmd_id = self._enqueue_command("stop", {"vmid": vmid})
-        result = await self._wait_ack(cmd_id)
-        return result
+        return await self._run("stop", {"vmid": vmid})
 
     async def restart(self, vmid: int, kind: str = "") -> dict:
-        cmd_id = self._enqueue_command("restart", {"vmid": vmid})
-        result = await self._wait_ack(cmd_id)
-        return result
+        return await self._run("restart", {"vmid": vmid})
 
     async def suspend(self, vmid: int, kind: str = "") -> dict:
-        cmd_id = self._enqueue_command("suspend", {"vmid": vmid})
-        result = await self._wait_ack(cmd_id)
-        return result
+        return await self._run("suspend", {"vmid": vmid})
 
     async def resume(self, vmid: int, kind: str = "") -> dict:
-        cmd_id = self._enqueue_command("resume", {"vmid": vmid})
-        result = await self._wait_ack(cmd_id)
-        return result
+        return await self._run("resume", {"vmid": vmid})
 
     async def destroy(self, vmid: int, kind: str = "") -> None:
-        cmd_id = self._enqueue_command("delete", {"vmid": vmid})
-        await self._wait_ack(cmd_id)
+        await self._run("delete", {"vmid": vmid})
 
     async def ensure_gone(self, vmid: int, kind: str = "") -> None:
         """Si hubo al menos un heartbeat, enviar siempre el delete: el agente
@@ -177,8 +170,7 @@ class AgentDriver:
         if not self._get_last_heartbeat():
             return
 
-        cmd_id = self._enqueue_command("delete", {"vmid": vmid})
-        await self._wait_ack(cmd_id)
+        await self._run("delete", {"vmid": vmid})
 
     async def free_gpus(self) -> list[dict]:
         hb = self._get_last_heartbeat()
@@ -208,13 +200,10 @@ class AgentDriver:
         return out
 
     async def claim_gpu(self, prefer_model: str = "") -> dict:
-        cmd_id = self._enqueue_command("claim_gpu", {"prefer_model": prefer_model})
-        result = await self._wait_ack(cmd_id)
-        return result
+        return await self._run("claim_gpu", {"prefer_model": prefer_model})
 
     async def release_gpu(self, mapping_id: str) -> None:
-        cmd_id = self._enqueue_command("release_gpu", {"mapping_id": mapping_id})
-        await self._wait_ack(cmd_id)
+        await self._run("release_gpu", {"mapping_id": mapping_id})
 
     async def probe(self) -> dict:
         age = self._heartbeat_age()
@@ -245,13 +234,10 @@ class AgentDriver:
 
     async def inject_ssh(self, vmid: int, keys: str) -> dict:
         key_list = [k.strip() for k in (keys or "").splitlines() if k.strip()]
-        cmd_id = self._enqueue_command("update_ssh_keys", {"vmid": vmid, "ssh_keys": key_list})
-        return await self._wait_ack(cmd_id)
+        return await self._run("update_ssh_keys", {"vmid": vmid, "ssh_keys": key_list})
 
     async def exec_command(self, vmid: int, cmd: str) -> dict:
-        cmd_id = self._enqueue_command("exec", {"vmid": vmid, "cmd": cmd})
-        result = await self._wait_ack(cmd_id)
-        return result
+        return await self._run("exec", {"vmid": vmid, "cmd": cmd})
 
     # Sin equivalente en este backend: el user-data cloud-init lo aplica el
     # agente en create(); los tmpfs del host y la salud eléctrica no aplican.
@@ -268,5 +254,4 @@ class AgentDriver:
 
     async def export_vm(self, vmid: int, kind: str = "", dest_path: Optional[str] = None) -> dict:
         """Solicita al agente exportar el disco qcow2 de la VM (tested exit capability)."""
-        cmd_id = self._enqueue_command("export_vm", {"vmid": vmid, "dest_path": dest_path or ""})
-        return await self._wait_ack(cmd_id, timeout=180)
+        return await self._run("export_vm", {"vmid": vmid, "dest_path": dest_path or ""}, 180)

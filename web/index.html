@@ -983,6 +983,7 @@ const ICO={
 const CLIENT_NAV=[
   {k:"res",lbl:"Resumen",icon:"dash",hint:"Salud y uso de tus unidades"},
   {k:"ai",lbl:"AI nodes",icon:"ai",hint:"Modelos publicados como API"},
+  {k:"hpc",lbl:"HPC",icon:"vm",hint:"Clústeres Slurm: training, RL, datasets"},
   {k:"vms",lbl:"VMs y servicios",icon:"vm",hint:"Creá y gestioná tus recursos"},
   {k:"credits",lbl:"Costos y créditos",icon:"coin",hint:"Consumo de los últimos 30 días"},
   {k:"api",lbl:"API y tokens",icon:"api",hint:"Integración y credenciales"},
@@ -1259,13 +1260,14 @@ async function renderClient(){
    La navegación vive en el sidebar (#navList, módulo NAV); clientTab elige
    el pane visible y dispara el render lazy de cada sección. */
 let clientTab="res";
-const CLIENT_PANES=[["res","#clResPane"],["vms","#clVmsPane"],["ai","#clAiPane"],
+const CLIENT_PANES=[["res","#clResPane"],["vms","#clVmsPane"],["ai","#clAiPane"],["hpc","#clHpcPane"],
                     ["credits","#clCreditsPane"],
                     ["cfg","#clCfgPane"],["api","#clApiPane"],["bugs","#clBugsPane"]];
 function setClientTab(t){
   clientTab=t;
   for(const [k,sel] of CLIENT_PANES){const el=$(sel);if(el)el.style.display=k===t?"":"none";}
   if(t==="ai"){aiRender();aiStartStatusPoll();}else{aiStopStatusPoll();}
+  if(t==="hpc"){hpcRender();hpcStartPoll();}else{hpcStopPoll();hpcSel=null;const _d=$("#hpcDetail");if(_d)_d.style.display="none";}
   if(t==="credits")renderCredits();
   if(t==="cfg")renderCfg();
   if(t==="api")renderApi();
@@ -1362,6 +1364,19 @@ function clientHtml(){
       <div id="aiRoot" aria-live="polite" aria-busy="true">
         <div class="ai-load-error">Cargando modelos y endpoints…</div>
       </div>
+    </div>
+    <div id="clHpcPane" style="display:none">
+      <div class="main-topbar">
+        <h2>Clústeres HPC (Slurm)</h2>
+        <div class="topbar-actions">
+          <button class="ghost" onclick="hpcRender()" aria-label="Actualizar HPC">Actualizar</button>
+          <button onclick="hpcOpenCreate()">+ Crear clúster</button>
+        </div>
+      </div>
+      <p class="muted" style="margin:0 12px 4px;font-size:12px">Tu propio clúster Slurm: enviás jobs batch o interactivos por API/consola, sin usar la CLI de Slurm. Facturación por job (se reserva el walltime y se reembolsa lo no usado). ⚠ Los logs viven dentro del clúster y desaparecen al borrarlo.</p>
+      <div id="hpcCreateWrap" style="display:none;margin:0 12px"></div>
+      <div id="hpcRoot" aria-live="polite" style="margin:0 12px"><div class="card">Cargando clústeres…</div></div>
+      <div id="hpcDetail" style="display:none;margin:0 12px"></div>
     </div>
     <div id="clCreditsPane" style="display:none"></div>
     <div id="clCfgPane" style="display:none"></div>
@@ -3136,6 +3151,151 @@ async function sendBugReply(tid,btn){
     if(clientTab==="bugs")renderBugs();
   }catch(e){errT(e.message);}
   finally{if(btn)unbusy(btn);}
+}
+/* ═══ HPC (clústeres Slurm por usuario) ═══
+   Consola sobre la API REST /hpc/* — el usuario nunca toca la CLI de Slurm.
+   Estados: queued→provisioning→running→succeeded|failed|canceled|preempted */
+const HPC_PILL={provisioning:"provisioning",running:"running",stopped:"stopped",
+                failed:"deleted",deleting:"provisioning",deleted:"other",
+                queued:"provisioning",succeeded:"running",canceled:"other",
+                preempted:"stopped"};
+let hpcSel=null,hpcTimer=null;
+function hpcPill(st){return `<span class="pill ${HPC_PILL[st]||"other"}">${esc(st||"")}</span>`;}
+function hpcStopPoll(){if(hpcTimer){clearInterval(hpcTimer);hpcTimer=null;}}
+function hpcStartPoll(){hpcStopPoll();hpcTimer=setInterval(()=>{if(clientTab==="hpc")hpcRender(true);},5000);}
+async function hpcRender(quiet){
+  const root=$("#hpcRoot");if(!root)return;
+  try{
+    const d=await api("/hpc/clusters");
+    const cls=d.clusters||[];
+    if(hpcSel&&!cls.some(c=>c.id===hpcSel)){hpcSel=null;const w=$("#hpcDetail");if(w)w.style.display="none";}
+    root.innerHTML=cls.length?cls.map(hpcClusterCard).join(""):
+      `<div class="card"><p class="muted" style="margin:0">Todavía no tenés clústeres. Creá uno (1 controladora + N nodos compute) y enviá jobs batch o interactivos — nubecita maneja Slurm por vos.</p></div>`;
+    if(hpcSel)await hpcRenderCluster(hpcSel);
+  }catch(e){if(!quiet)root.innerHTML=`<div class="card"><p class="muted" style="margin:0">HPC: ${esc(e.message)}</p></div>`;}
+}
+function hpcClusterCard(c){
+  const sel=c.id===hpcSel;
+  const gpu=c.gpu>0?` · ${c.gpu}×GPU ${esc(c.gpu_model||"")}`:"";
+  return `<div class="card" style="cursor:pointer;${sel?"outline:2px solid var(--acc)":""};margin-bottom:10px" onclick="hpcSelect('${esc(c.id)}')">
+    <div style="display:flex;justify-content:space-between;gap:8px;align-items:center">
+      <b>${esc(c.name)}</b>${hpcPill(c.status)}</div>
+    <p class="muted" style="margin:6px 0 0;font-size:12px">${c.compute_count} nodo(s) × ${c.cpu} vCPU · ${c.ram_gb}GB${gpu} · <code>${esc(c.id)}</code></p>
+    ${c.error?`<p style="color:var(--bad);font-size:12px;margin:4px 0 0">${esc(c.error)}</p>`:""}
+    <div style="margin-top:8px;display:flex;gap:6px" onclick="event.stopPropagation()">
+      ${c.status==="stopped"?`<button class="ghost" onclick="hpcAction('${esc(c.id)}','start',this)">Prender</button>`:""}
+      ${c.status==="running"?`<button class="ghost" onclick="hpcAction('${esc(c.id)}','stop',this)">Apagar</button>`:""}
+      <button class="ghost" style="color:var(--bad)" onclick="hpcDelete('${esc(c.id)}')">Borrar</button>
+    </div></div>`;
+}
+function hpcSelect(id){hpcSel=(hpcSel===id)?null:id;hpcRender();}
+async function hpcAction(id,action,btn){
+  if(btn)busy(btn,"...");
+  try{await api(`/hpc/clusters/${id}/${action}`,"POST",{});cacheBust("/hpc");await hpcRender(true);}
+  catch(e){errT(e.message);}
+  finally{if(btn)unbusy(btn);}
+}
+async function hpcDelete(id){
+  if(!confirm("¿Borrar el clúster? Los jobs y sus logs se descartan."))return;
+  try{await api(`/hpc/clusters/${id}`,"DELETE");cacheBust("/hpc");hpcSel=null;await hpcRender(true);}
+  catch(e){errT(e.message);}
+}
+function hpcOpenCreate(){
+  const w=$("#hpcCreateWrap");if(!w)return;
+  w.style.display="";
+  w.innerHTML=`<div class="card"><h2>Crear clúster HPC</h2>
+    <p class="muted" style="font-size:12px;margin:0 0 8px">Cada clúster es tuyo: 1 VM de control + N VMs compute idénticas, todas interrumpibles (más baratas). Se prenden al crear y se apagan solas tras ${""}idle.</p>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px">
+      <label>Nombre<br><input id="hpcCName" placeholder="mi-cluster" style="width:100%"></label>
+      <label>Nodos compute<br><input id="hpcCCount" type="number" value="2" min="1" max="16" style="width:100%"></label>
+      <label>vCPU por nodo<br><input id="hpcCCpu" type="number" value="4" min="1" max="64" style="width:100%"></label>
+      <label>RAM GB por nodo<br><input id="hpcCRam" type="number" value="8" min="1" style="width:100%"></label>
+      <label>Disco GB por nodo<br><input id="hpcCDisk" type="number" value="20" min="8" style="width:100%"></label>
+      <label>GPU por nodo<br><input id="hpcCGpu" type="number" value="0" min="0" max="8" style="width:100%"></label>
+      <label>Modelo GPU<br><input id="hpcCGpuModel" placeholder="rtx-4090" style="width:100%"></label>
+    </div>
+    <div style="margin-top:10px;display:flex;gap:8px">
+      <button onclick="hpcCreate(this)">Crear</button>
+      <button class="ghost" onclick="document.getElementById('hpcCreateWrap').style.display='none'">Cancelar</button>
+    </div><div id="hpcCreateErr" style="color:var(--bad);font-size:12px;margin-top:6px"></div></div>`;
+}
+async function hpcCreate(btn){
+  if(btn)busy(btn,"Creando…");
+  const $v=id=>document.getElementById(id);
+  try{
+    const d=await api("/hpc/clusters","POST",{
+      name:$v("hpcCName").value.trim(),
+      compute_count:parseInt($v("hpcCCount").value,10)||2,
+      cpu:parseInt($v("hpcCCpu").value,10)||4,
+      ram_gb:parseInt($v("hpcCRam").value,10)||8,
+      disk_gb:parseInt($v("hpcCDisk").value,10)||20,
+      gpu:parseInt($v("hpcCGpu").value,10)||0,
+      gpu_model:$v("hpcCGpuModel").value.trim()});
+    $v("hpcCreateWrap").style.display="none";
+    cacheBust("/hpc");hpcSel=d.id;await hpcRender();
+  }catch(e){const el=$("#hpcCreateErr");if(el)el.textContent=e.message;}
+  finally{if(btn)unbusy(btn);}
+}
+async function hpcRenderCluster(id){
+  const wrap=$("#hpcDetail");if(!wrap)return;
+  wrap.style.display="";
+  let jobs=[];
+  try{jobs=(await api(`/hpc/clusters/${id}/jobs`)).jobs||[];}catch(e){}
+  wrap.innerHTML=`<div class="card"><h2>Jobs del clúster <code style="font-size:12px">${esc(id)}</code></h2>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:8px">
+      <label style="grid-column:1/-1">Comando<br><input id="hpcJCmd" placeholder="python train.py --epochs 3" style="width:100%"></label>
+      <label>vCPU<br><input id="hpcJCPUs" type="number" value="1" min="1" style="width:100%"></label>
+      <label>Mem MB<br><input id="hpcJMem" type="number" value="512" min="64" style="width:100%"></label>
+      <label>GPUs<br><input id="hpcJGpus" type="number" value="0" min="0" style="width:100%"></label>
+      <label>Walltime s<br><input id="hpcJWT" type="number" value="3600" min="60" style="width:100%"></label>
+      <label style="display:flex;align-items:end;gap:6px"><input id="hpcJInt" type="checkbox" style="width:auto"> interactivo</label>
+    </div>
+    <div style="margin-top:8px"><button onclick="hpcSubmit('${esc(id)}',this)">Enviar job</button>
+      <span class="muted" style="font-size:12px">se retiene walltime×tasa interrumpible; al terminar se cobra lo real y se reembolsa el resto</span></div>
+    <div id="hpcJobs" style="margin-top:10px">${hpcJobsTable(jobs)}</div>
+    <div id="hpcLogs"></div></div>`;
+}
+function hpcJobsTable(jobs){
+  if(!jobs.length)return `<p class="muted" style="font-size:12px;margin:0">Sin jobs todavía.</p>`;
+  return `<table style="width:100%;font-size:12px;border-collapse:collapse">
+    <tr style="text-align:left;border-bottom:1px solid var(--panel3)"><th>job</th><th>tipo</th><th>estado</th><th>recursos</th><th>créditos (hold/cargo/reemb)</th><th></th></tr>
+    ${jobs.map(j=>`<tr style="border-bottom:1px solid var(--panel3)">
+      <td class="mono">${esc(j.id)}<br><span class="muted">${esc(j.name||"")}</span></td>
+      <td>${esc(j.kind)}</td>
+      <td>${hpcPill(j.state)}${j.reason?`<br><span class="muted">${esc(j.reason)}</span>`:""}</td>
+      <td>${j.cpus} vCPU · ${j.mem_mb}MB${j.gpus>0?` · ${j.gpus}×GPU`:""}<br><span class="muted">${j.walltime_s}s</span></td>
+      <td class="mono">${(j.credits_held||0).toFixed(3)} / ${(j.credits_charged||0).toFixed(3)} / ${(j.credits_refunded||0).toFixed(3)}</td>
+      <td style="white-space:nowrap">
+        ${["queued","provisioning","running"].includes(j.state)?`<button class="ghost" onclick="hpcCancel('${esc(j.id)}')">Cancelar</button>`:""}
+        <button class="ghost" onclick="hpcShowLogs('${esc(j.id)}')">Logs</button></td>
+    </tr>`).join("")}</table>`;
+}
+async function hpcSubmit(cid,btn){
+  if(btn)busy(btn,"Enviando…");
+  const $v=id=>document.getElementById(id);
+  try{
+    await api(`/hpc/clusters/${cid}/jobs`,"POST",{
+      command:$v("hpcJCmd").value,
+      cpus:parseInt($v("hpcJCPUs").value,10)||1,
+      mem_mb:parseInt($v("hpcJMem").value,10)||512,
+      gpus:parseInt($v("hpcJGpus").value,10)||0,
+      walltime_s:parseInt($v("hpcJWT").value,10)||3600,
+      interactive:$v("hpcJInt").checked});
+    cacheBust("/hpc");await hpcRenderCluster(cid);await hpcRender(true);
+  }catch(e){errT(e.message);}
+  finally{if(btn)unbusy(btn);}
+}
+async function hpcCancel(jid){
+  try{await api(`/hpc/jobs/${jid}/cancel`,"POST",{});cacheBust("/hpc");if(hpcSel)await hpcRenderCluster(hpcSel);}
+  catch(e){errT(e.message);}
+}
+async function hpcShowLogs(jid){
+  const box=$("#hpcLogs");if(!box)return;
+  box.innerHTML=`<p class="muted" style="font-size:12px;margin:8px 0 0">cargando logs…</p>`;
+  try{
+    const d=await api(`/hpc/jobs/${jid}/logs?tail=400`);
+    box.innerHTML=`<pre class="codebox" style="max-height:260px;overflow:auto;margin-top:8px">${esc(d.text||"(vacío)")}</pre>`;
+  }catch(e){box.innerHTML=`<p style="color:var(--bad);font-size:12px">${esc(e.message)}</p>`;}
 }
 /* ── boot ── */
 (async()=>{

@@ -460,7 +460,7 @@
   }
   function compileTemplate(html, host) {
     const tpl = document.createElement("template");
-    //! nosemgrep: direct-inner-html-assignment
+    
     tpl.innerHTML = encodeCase(html);
     let tplN = 0;
     (function stamp(node) {
@@ -831,7 +831,7 @@
     }
   };
   function evalDcLogic(src) {
-    //! nosemgrep: eval-and-function-constructor
+    
     const fn = new Function(
       "DCLogic",
       "StreamableLogic",
@@ -1179,7 +1179,7 @@
         }).code : src;
         const module = { exports: {} };
         const before = new Set(Object.keys(window));
-        //! nosemgrep: eval-and-function-constructor
+        
         new Function("React", "module", "exports", "require", code)(
           getReact(),
           module,
@@ -1779,7 +1779,7 @@
   }
   function loadScript(src, integrity) {
     return new Promise((resolve2, reject) => {
-      //! nosemgrep: create-script-element
+      
       const s = document.createElement("script");
       s.src = src;
       if (integrity) {

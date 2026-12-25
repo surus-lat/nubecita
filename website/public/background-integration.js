@@ -1,4 +1,4 @@
-/* Integración aditiva: no altera copy, layout ni secciones de la landing. */
+
 (function () {
   'use strict';
 
@@ -72,8 +72,6 @@
     var plan = window.NubecitaDeviceStory.createPlan();
     controller = window.NubecitaDeviceGraph.bindScroll(graph, plan, { start: 0 });
     applyTheme(theme);
-
-    /* La landing hidrata después del bootstrap: recalcular cuando cambia el alto. */
     function refreshProgress() {
       if (controller) controller.update();
     }

@@ -57,7 +57,6 @@ log = logging.getLogger(__name__)
 DB = os.environ.get("CLOUDAPI_DB", "/opt/cloudapi/cloud.db")
 PVE_HOST = os.environ.get("PVE_HOST", "https://pve.example:8006")
 PVE_NODE = "proxmox"
-PVE_USER = "root@pam"
 PVE_TOKEN_VAL = os.environ.get("PVE_TOKEN_VAL", "")
 NOMAD_HOST = os.environ.get("NOMAD_HOST", "http://nomad.example:4646")
 CONTAINER_BACKEND = os.environ.get(
@@ -79,11 +78,14 @@ def _driver_for_vmid(vmid: int):
         node_id = ""
     return _driver_for_node(node_id or "pve-1")
 
-async def inject_ssh(vmid: int, ssh_key: str):
-    keys = [l for l in (ssh_key or "").splitlines() if l.strip()]
+def _add_service_key(keys: list):
     sp = service_key_pub()
     if sp and sp not in keys:
         keys.append(sp)
+
+async def inject_ssh(vmid: int, ssh_key: str):
+    keys = [l for l in (ssh_key or "").splitlines() if l.strip()]
+    _add_service_key(keys)
     if not keys:
         return
     drv = _driver_for_vmid(vmid)
@@ -116,7 +118,6 @@ NOMAD_TOKEN = os.environ.get("NOMAD_TOKEN", "")
 VM_ID_BASE = 6100
 SERVICE_KEY_PUB_FILE = os.environ.get("SERVICE_KEY_PUB_FILE", "/opt/sshgw/service.pub")
 GPU_VENDOR = "0x10de"
-GPU_DISK_STORAGE = os.environ.get("GPU_DISK_STORAGE", "INTELSSD0")
 GPU_TEMPLATE_VID = int(os.environ.get("GPU_TEMPLATE_VID", "9100"))
 GPU_MAP_PREFIX = "cloud-gpu"
 
@@ -145,7 +146,6 @@ SSH_DOMAIN = os.environ.get("SSH_DOMAIN", "ssh.nubecita.lat")
 SSH_LEGACY_DOMAIN = os.environ.get("SSH_LEGACY_DOMAIN", "ssh.surus.lat")
 GATEWAY_IP = os.environ.get("GATEWAY_IP", "10.20.0.20")
 VM_NET_PREFIX = os.environ.get("VM_NET_PREFIX", "10.20.1")
-CLOUD_NET = os.environ.get("CLOUD_NET", f"{VM_NET_PREFIX}.0/24")
 CLOUD_GW = os.environ.get("CLOUD_GW", f"{VM_NET_PREFIX}.1")
 
 app = FastAPI(title="Cloud API", version="1.0")
@@ -420,10 +420,6 @@ def _sanitename(name: str, fallback: str) -> str:
 def _lxc_hostname(name: str) -> str:
     h = name[:15].strip("-")
     return h or _sanitename("vm", "vm")[:15]
-
-def _set_user_credits(username: str, amount: float) -> None:
-    with db() as c:
-        c.execute("UPDATE users SET credits=? WHERE username=?", (amount, username))
 
 def credit_drift(username: str = None) -> dict:
     with db() as c:
@@ -855,10 +851,7 @@ async def _cleanup_orphaned_delegations(log):
             await drv._request("POST", f"/fed/v1/delegations/{delegation_id}/delete", {})
 
             with db() as c:
-                c.execute(
-                    "UPDATE fed_delegations SET status='deleted', updated_at=datetime('now') WHERE delegation_id=?",
-                    (delegation_id,)
-                )
+                _fed_mark_deleted(c, delegation_id)
                 c.execute(
                     "UPDATE nodes SET status='online', health='peer_online' WHERE id=? AND health='peer_dead'",
                     (f"federated-{peer_id}",)
@@ -1710,22 +1703,6 @@ def _driver_for_resource(res_row) -> "drivers.NodeDriver":
     node_id = _row_node_id(res_row)
     return _driver_for_node(node_id)
 
-async def _online_drivers() -> list:
-    with db() as c:
-        rows = c.execute("SELECT * FROM nodes WHERE status='online'").fetchall()
-    out = []
-    for r in rows:
-        row = dict(r)
-        cls = _PROVIDER_KINDS.get(row.get("kind", "pve"))
-        if cls is None or not getattr(cls, "IMPLEMENTED", True):
-            continue
-        try:
-            drv = drivers.driver_for(row)
-            out.append(drv)
-        except ValueError:
-            pass
-    return out
-
 def provider_of(node_id: str):
     row = _node_row(node_id) or _node_row("pve-1")
     if row is None:
@@ -1849,26 +1826,25 @@ def nomad_headers():
         h["Authorization"] = f"Bearer {NOMAD_TOKEN}"
     return h
 
-async def nomad_get(path: str) -> dict:
-    async with httpx.AsyncClient(verify=False, timeout=30) as c:
-        r = await c.get(f"{NOMAD_HOST}/v1{path}", headers=nomad_headers())
+def _nomad_resp(r):
     if r.status_code >= 400:
         raise HTTPException(502, f"Nomad error {r.status_code}: {r.text[:200]}")
     return r.json()
+
+async def nomad_get(path: str) -> dict:
+    async with httpx.AsyncClient(verify=False, timeout=30) as c:
+        r = await c.get(f"{NOMAD_HOST}/v1{path}", headers=nomad_headers())
+    return _nomad_resp(r)
 
 async def nomad_post(path: str, body) -> dict:
     async with httpx.AsyncClient(verify=False, timeout=60) as c:
         r = await c.post(f"{NOMAD_HOST}/v1{path}", headers=nomad_headers(), json=body)
-    if r.status_code >= 400:
-        raise HTTPException(502, f"Nomad error {r.status_code}: {r.text[:200]}")
-    return r.json()
+    return _nomad_resp(r)
 
 async def nomad_delete(path: str) -> dict:
     async with httpx.AsyncClient(verify=False, timeout=60) as c:
         r = await c.delete(f"{NOMAD_HOST}/v1{path}", headers=nomad_headers())
-    if r.status_code >= 400:
-        raise HTTPException(502, f"Nomad error {r.status_code}: {r.text[:200]}")
-    return r.json()
+    return _nomad_resp(r)
 
 async def _nomad_job_exists(job_id: str) -> bool:
     try:
@@ -3057,12 +3033,16 @@ def list_users(role: Optional[str] = None, full: bool = False):
 def legacy_delete_client(client_id: str):
     return admin_delete_user(client_id)
 
+def _user_row_or_404(c, username: str):
+    r = c.execute("SELECT role FROM users WHERE username=?", (username,)).fetchone()
+    if not r:
+        raise HTTPException(404, "usuario no existe")
+    return r
+
 @app.delete("/admin/users/{username}", dependencies=[Depends(admin_auth)])
 def admin_delete_user(username: str):
     with db() as c:
-        r = c.execute("SELECT role FROM users WHERE username=?", (username,)).fetchone()
-        if not r:
-            raise HTTPException(404, "usuario no existe")
+        r = _user_row_or_404(c, username)
         if r["role"] == "admin":
             raise HTTPException(400, "no se puede borrar un admin desde acá")
         c.execute("DELETE FROM users WHERE username=?", (username,))
@@ -3073,9 +3053,7 @@ def admin_delete_user(username: str):
 def admin_list_tokens(username: str):
     """Lista los tokens API de un usuario (admin). El id es el token_hash (nunca el token)."""
     with db() as c:
-        r = c.execute("SELECT role FROM users WHERE username=?", (username,)).fetchone()
-        if not r:
-            raise HTTPException(404, "usuario no existe")
+        r = _user_row_or_404(c, username)
         rows = c.execute(
             "SELECT token_hash, label, created_at, last_used_at FROM user_tokens "
             "WHERE username=? ORDER BY created_at DESC", (username,)).fetchall()
@@ -3675,6 +3653,11 @@ class NodePatch(BaseModel):
     net_prefix: Optional[str] = None
     labels: Optional[dict] = None
 
+def _set_field_if_present(body, field: str, sets: list, vals: list):
+    v = getattr(body, field, None)
+    if v is not None:
+        sets.append(f"{field}=?"); vals.append(v)
+
 @app.put("/admin/nodes/{node_id}", dependencies=[Depends(admin_auth)])
 def admin_update_node(node_id: str, body: NodePatch):
     """Actualiza configuración de un nodo.
@@ -3690,9 +3673,7 @@ def admin_update_node(node_id: str, body: NodePatch):
     sets, vals = [], []
     for f in ("status", "capacity_cpu", "capacity_ram_mb", "capacity_disk_gb", "gpus",
               "net_bridge", "net_gw", "net_prefix"):
-        v = getattr(body, f, None)
-        if v is not None:
-            sets.append(f"{f}=?"); vals.append(v)
+        _set_field_if_present(body, f, sets, vals)
     if body.labels is not None:
         sets.append("labels_json=?")
         vals.append(json.dumps(body.labels))
@@ -5040,9 +5021,7 @@ async def _create_qemu_gpu_vm(vmid: int, client: dict, body: VMCreate,
         pass
     if jump and jump not in keys:
         keys.append(jump)
-    sp = service_key_pub()
-    if sp and sp not in keys:
-        keys.append(sp)
+    _add_service_key(keys)
     if keys:
         net_data["sshkeys"] = urllib.parse.quote("\n".join(keys), safe="")
     try:
@@ -5486,27 +5465,18 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
                                 elif remote_status == "failed":
                                     observed = "failed"
                                     with db() as c:
-                                        c.execute(
-                                            "UPDATE fed_delegations SET status='failed' WHERE delegation_id=?",
-                                            (delegation_id,)
-                                        )
+                                        _fed_mark_failed(c, delegation_id)
                                     break
                             except drivers.DriverError:
                                 pass
                         else:
                             observed = "failed"
                             with db() as c:
-                                c.execute(
-                                    "UPDATE fed_delegations SET status='failed' WHERE delegation_id=?",
-                                    (delegation_id,)
-                                )
+                                _fed_mark_failed(c, delegation_id)
 
                 except drivers.DriverError as e:
                     with db() as c:
-                        c.execute(
-                            "UPDATE fed_delegations SET status='failed' WHERE delegation_id=?",
-                            (delegation_id,)
-                        )
+                        _fed_mark_failed(c, delegation_id)
                     raise HTTPException(e.status_code, e.detail)
 
             elif getattr(drv, "kind", "") == "agent" or getattr(drv, "kind", "") == "incus":
@@ -6128,9 +6098,7 @@ async def _nomad_set_count(job_id: str, count: int) -> dict:
     groups[0]["Count"] = count
     async with httpx.AsyncClient(verify=False, timeout=60) as c:
         r = await c.put(f"{NOMAD_HOST}/v1/job/{job_id}", headers=nomad_headers(), json={"Job": j})
-    if r.status_code >= 400:
-        raise HTTPException(502, f"Nomad error {r.status_code}: {r.text[:200]}")
-    return r.json()
+    return _nomad_resp(r)
 
 @app.get("/service/job/logs")
 async def service_job_logs(job_id: str, client: dict = Depends(current_client)):
@@ -6257,6 +6225,15 @@ def get_service_metrics(job_id: str, limit: int = 100, client: dict = Depends(cu
 class ServiceScale(BaseModel):
     replicas: int
 
+async def _resync_service_proxy(job_id: str):
+    if CONTAINER_BACKEND == "docker":
+        try:
+            new_ports = await docker_driver.service_ports(job_id)
+            upstreams = [f"http://127.0.0.1:{p}" for p in new_ports]
+            await proxy.sync_service_to_proxy(job_id, upstreams, "/")
+        except Exception as e:
+            log.warning(f"No se pudo actualizar {job_id} en proxy: {e}")
+
 @app.post("/service/job/{job_id}/scale")
 async def service_job_scale(job_id: str, body: ServiceScale, client: dict = Depends(current_client)):
     """Cambia la cantidad de réplicas del servicio y actualiza el ledger."""
@@ -6282,13 +6259,7 @@ async def service_job_scale(job_id: str, body: ServiceScale, client: dict = Depe
         with db() as c:
             lifecycle.container_set(c, client_id=client["id"], ref_id=job_id, status=row["status"],
                                     cpu=per_cpu * body.replicas, ram_mb=per_ram * body.replicas)
-        if CONTAINER_BACKEND == "docker":
-            try:
-                new_ports = await docker_driver.service_ports(job_id)
-                upstreams = [f"http://127.0.0.1:{p}" for p in new_ports]
-                await proxy.sync_service_to_proxy(job_id, upstreams, "/")
-            except Exception as e:
-                log.warning(f"No se pudo actualizar {job_id} en proxy: {e}")
+        await _resync_service_proxy(job_id)
         return {"job_id": job_id, "replicas": body.replicas, "status": row["status"]}
     cur = await _nomad_job_status(job_id)
     if cur is None:
@@ -6296,13 +6267,7 @@ async def service_job_scale(job_id: str, body: ServiceScale, client: dict = Depe
     spec = await nomad_get(f"/job/{job_id}")
     cur_count = (_nomad_spec_of(spec).get("TaskGroups") or [{}])[0].get("Count", 1)
     if cur_count == body.replicas:
-        if CONTAINER_BACKEND == "docker":
-            try:
-                new_ports = await docker_driver.service_ports(job_id)
-                upstreams = [f"http://127.0.0.1:{p}" for p in new_ports]
-                await proxy.sync_service_to_proxy(job_id, upstreams, "/")
-            except Exception as e:
-                log.warning(f"No se pudo actualizar {job_id} en proxy: {e}")
+        await _resync_service_proxy(job_id)
         return {"job_id": job_id, "replicas": body.replicas, "status": row["status"]}
     if body.replicas > cur_count:
         per_cpu = int(row["cpu"] or 0) // max(cur_count, 1) or 1
@@ -6324,13 +6289,7 @@ async def service_job_scale(job_id: str, body: ServiceScale, client: dict = Depe
     with db() as c:
         lifecycle.container_set(c, client_id=client["id"], ref_id=job_id, status=new_status,
                                 cpu=per_cpu * body.replicas, ram_mb=per_ram * body.replicas)
-    if CONTAINER_BACKEND == "docker":
-        try:
-            new_ports = await docker_driver.service_ports(job_id)
-            upstreams = [f"http://127.0.0.1:{p}" for p in new_ports]
-            await proxy.sync_service_to_proxy(job_id, upstreams, "/")
-        except Exception as e:
-            log.warning(f"No se pudo actualizar {job_id} en proxy: {e}")
+    await _resync_service_proxy(job_id)
     return {"job_id": job_id, "replicas": body.replicas, "status": new_status}
 
 class ServiceUpdate(BaseModel):
@@ -6451,9 +6410,7 @@ def admin_topup_credits(username: str, body: CreditsTopUp):
     if body.amount <= 0:
         raise HTTPException(400, "amount debe ser > 0")
     with db() as c:
-        r = c.execute("SELECT role FROM users WHERE username=?", (username,)).fetchone()
-        if not r:
-            raise HTTPException(404, "usuario no existe")
+        r = _user_row_or_404(c, username)
         if r["role"] != "client":
             raise HTTPException(400, "solo clientes tienen créditos")
         cur = c.execute(
@@ -6740,9 +6697,7 @@ async def refresh_vm_ssh_keys(vmid: int, client: dict = Depends(current_client))
         if st.get("status") == "running":
             raise HTTPException(409, "pará la VM para actualizar las claves SSH (QEMU)")
         keys = [l for l in (r2["ssh_key"] or "").splitlines() if l.strip()]
-        sp = service_key_pub()
-        if sp and sp not in keys:
-            keys.append(sp)
+        _add_service_key(keys)
         data = {}
         if keys:
             data["sshkeys"] = urllib.parse.quote("\n".join(keys), safe="")
@@ -7390,6 +7345,12 @@ def _load_ticket(c, ticket_id: int, owner: str | None = None) -> dict:
     ]
     return t
 
+def _ticket_or_404(c, tid: int):
+    t = _load_ticket(c, tid)
+    if not t:
+        raise HTTPException(404, "ticket no encontrado")
+    return t
+
 @app.post("/tickets")
 def create_ticket(body: TicketCreate, client: dict = Depends(current_client)):
     title = body.title.strip()
@@ -7491,9 +7452,7 @@ def admin_list_tickets(status: str = "", category: str = "", username: str = "")
 @app.get("/admin/tickets/{tid}", dependencies=[Depends(admin_auth)])
 def admin_get_ticket(tid: int):
     with db() as c:
-        t = _load_ticket(c, tid)
-    if not t:
-        raise HTTPException(404, "ticket no encontrado")
+        t = _ticket_or_404(c, tid)
     return t
 
 @app.put("/admin/tickets/{tid}", dependencies=[Depends(admin_auth)])
@@ -7502,9 +7461,7 @@ def admin_update_ticket(tid: int, body: TicketUpdate):
     if body.status is not None and body.status not in TICKET_STATUSES:
         raise HTTPException(400, f"status inválido (esperado: {', '.join(TICKET_STATUSES)})")
     with db() as c:
-        t = _load_ticket(c, tid)
-        if not t:
-            raise HTTPException(404, "ticket no encontrado")
+        t = _ticket_or_404(c, tid)
         sets, args = [], []
         if body.status is not None:
             sets.append("status=?"); args.append(body.status)
@@ -7525,9 +7482,7 @@ def admin_reply_ticket(tid: int, body: TicketReplyBody):
     if len(text) > 8000:
         raise HTTPException(400, "máximo 8000 caracteres")
     with db() as c:
-        t = _load_ticket(c, tid)
-        if not t:
-            raise HTTPException(404, "ticket no encontrado")
+        t = _ticket_or_404(c, tid)
         c.execute("INSERT INTO ticket_replies (ticket_id, username, body) VALUES (?,?,?)",
                   (tid, "admin", text))
         c.execute("UPDATE tickets SET updated_at=datetime('now') WHERE id=?", (tid,))
@@ -7537,9 +7492,7 @@ def admin_reply_ticket(tid: int, body: TicketReplyBody):
 @app.delete("/admin/tickets/{tid}", dependencies=[Depends(admin_auth)])
 def admin_delete_ticket(tid: int):
     with db() as c:
-        t = _load_ticket(c, tid)
-        if not t:
-            raise HTTPException(404, "ticket no encontrado")
+        t = _ticket_or_404(c, tid)
         c.execute("DELETE FROM ticket_replies WHERE ticket_id=?", (tid,))
         c.execute("DELETE FROM tickets WHERE id=?", (tid,))
     return {"ok": True, "deleted": tid}
@@ -7548,6 +7501,41 @@ def _fed_has_peers() -> bool:
     with db() as c:
         row = c.execute("SELECT 1 FROM fed_peers LIMIT 1").fetchone()
     return row is not None
+
+async def _fed_gate(request: Request) -> dict:
+    if not _fed_has_peers():
+        raise HTTPException(404, "federación no habilitada")
+    auth = _fed_auth(request)
+    await _fed_verify_signature(request, auth["peer_row"])
+    return auth
+
+def _fed_delegation_row(delegation_id: str, peer_id: str):
+    with db() as c:
+        row = c.execute(
+            "SELECT * FROM fed_delegations WHERE delegation_id=? AND peer_id=?",
+            (delegation_id, peer_id)
+        ).fetchone()
+    if not row:
+        raise HTTPException(404, "delegación no encontrada")
+    return row
+
+def _fed_mark_deleted(c, delegation_id: str):
+    c.execute(
+        "UPDATE fed_delegations SET status='deleted', updated_at=datetime('now') WHERE delegation_id=?",
+        (delegation_id,)
+    )
+
+def _fed_mark_failed(c, delegation_id: str):
+    c.execute(
+        "UPDATE fed_delegations SET status='failed' WHERE delegation_id=?",
+        (delegation_id,)
+    )
+
+def _fed_peer_row(c, peer_id: str):
+    row = c.execute("SELECT * FROM fed_peers WHERE peer_id=?", (peer_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "peer no existe")
+    return row
 
 def _fed_auth(request: Request) -> dict:
     instance = request.headers.get("X-Fed-Instance", "")
@@ -7703,18 +7691,14 @@ def admin_create_fed_peer(body: FedPeerCreate):
 def admin_get_fed_peer(peer_id: str):
     """Obtiene un peer de federación."""
     with db() as c:
-        row = c.execute("SELECT * FROM fed_peers WHERE peer_id=?", (peer_id,)).fetchone()
-    if not row:
-        raise HTTPException(404, "peer no existe")
+        row = _fed_peer_row(c, peer_id)
     return dict(row)
 
 @app.patch("/admin/federation/peers/{peer_id}", dependencies=[Depends(admin_auth)])
 def admin_update_fed_peer(peer_id: str, body: FedPeerUpdate):
     """Actualiza un peer de federación."""
     with db() as c:
-        row = c.execute("SELECT * FROM fed_peers WHERE peer_id=?", (peer_id,)).fetchone()
-    if not row:
-        raise HTTPException(404, "peer no existe")
+        row = _fed_peer_row(c, peer_id)
 
     if body.endpoint is not None:
         try:
@@ -7727,17 +7711,13 @@ def admin_update_fed_peer(peer_id: str, body: FedPeerUpdate):
 
     sets, vals = [], []
     for f in ("endpoint", "public_key", "role", "window"):
-        v = getattr(body, f, None)
-        if v is not None:
-            sets.append(f"{f}=?"); vals.append(v)
+        _set_field_if_present(body, f, sets, vals)
     if body.enabled is not None:
         sets.append("enabled=?"); vals.append(int(body.enabled))
     if body.share_enabled is not None:
         sets.append("share_enabled=?"); vals.append(int(body.share_enabled))
     for f in ("max_cpu", "max_ram_mb", "credit_rate", "max_debt_credits"):
-        v = getattr(body, f, None)
-        if v is not None:
-            sets.append(f"{f}=?"); vals.append(v)
+        _set_field_if_present(body, f, sets, vals)
 
     if sets:
         sets.append("updated_at=datetime('now')")
@@ -7753,9 +7733,7 @@ def admin_update_fed_peer(peer_id: str, body: FedPeerUpdate):
 def admin_fed_peer_balance(peer_id: str):
     """Balance del ledger bilateral con un peer."""
     with db() as c:
-        row = c.execute("SELECT * FROM fed_peers WHERE peer_id=?", (peer_id,)).fetchone()
-    if not row:
-        raise HTTPException(404, "peer no existe")
+        row = _fed_peer_row(c, peer_id)
 
     with db() as c:
         return federation.get_peer_balance(c, peer_id)
@@ -7838,11 +7816,7 @@ def _sanitize_ssh_keys(keys: list) -> list:
 @app.get("/fed/v1/advertisement")
 async def fed_get_advertisement(request: Request):
     """Devuelve el advertisement de esta instancia."""
-    if not _fed_has_peers():
-        raise HTTPException(404, "federación no habilitada")
-
-    auth = _fed_auth(request)
-    await _fed_verify_signature(request, auth["peer_row"])
+    auth = await _fed_gate(request)
 
     with db() as c:
         nodes = c.execute(
@@ -7897,11 +7871,7 @@ async def fed_create_delegation(request: Request, body: DelegationCreate):
     - Worker ejecuta _provision_vm_bg con el driver del nodo elegido
     - Responde 'provisioning'; consumer consulta GET /fed/v1/delegations/{id}
     """
-    if not _fed_has_peers():
-        raise HTTPException(404, "federación no habilitada")
-
-    auth = _fed_auth(request)
-    await _fed_verify_signature(request, auth["peer_row"])
+    auth = await _fed_gate(request)
     peer_row = auth["peer_row"]
     peer_id = auth["peer_id"]
 
@@ -8047,11 +8017,7 @@ async def fed_create_delegation(request: Request, body: DelegationCreate):
 @app.get("/fed/v1/delegations/{delegation_id}")
 async def fed_get_delegation(delegation_id: str, request: Request):
     """Estado de una delegación (W7.1: respuesta firmada)."""
-    if not _fed_has_peers():
-        raise HTTPException(404, "federación no habilitada")
-
-    auth = _fed_auth(request)
-    await _fed_verify_signature(request, auth["peer_row"])
+    auth = await _fed_gate(request)
     peer_id = auth["peer_id"]
 
     with db() as c:
@@ -8094,21 +8060,10 @@ async def fed_get_delegation(delegation_id: str, request: Request):
 @app.post("/fed/v1/delegations/{delegation_id}/start")
 async def fed_start_delegation(delegation_id: str, request: Request):
     """Start de una delegación (W7.1: respuesta firmada)."""
-    if not _fed_has_peers():
-        raise HTTPException(404, "federación no habilitada")
-
-    auth = _fed_auth(request)
-    await _fed_verify_signature(request, auth["peer_row"])
+    auth = await _fed_gate(request)
     peer_id = auth["peer_id"]
 
-    with db() as c:
-        row = c.execute(
-            "SELECT * FROM fed_delegations WHERE delegation_id=? AND peer_id=?",
-            (delegation_id, peer_id)
-        ).fetchone()
-
-    if not row:
-        raise HTTPException(404, "delegación no encontrada")
+    row = _fed_delegation_row(delegation_id, peer_id)
 
     vmid = int(row["local_vmid"])
     tech_user = f"fed:{peer_id}"
@@ -8126,21 +8081,10 @@ async def fed_start_delegation(delegation_id: str, request: Request):
 @app.post("/fed/v1/delegations/{delegation_id}/stop")
 async def fed_stop_delegation(delegation_id: str, request: Request):
     """Stop de una delegación (W7.1: respuesta firmada)."""
-    if not _fed_has_peers():
-        raise HTTPException(404, "federación no habilitada")
-
-    auth = _fed_auth(request)
-    await _fed_verify_signature(request, auth["peer_row"])
+    auth = await _fed_gate(request)
     peer_id = auth["peer_id"]
 
-    with db() as c:
-        row = c.execute(
-            "SELECT * FROM fed_delegations WHERE delegation_id=? AND peer_id=?",
-            (delegation_id, peer_id)
-        ).fetchone()
-
-    if not row:
-        raise HTTPException(404, "delegación no encontrada")
+    row = _fed_delegation_row(delegation_id, peer_id)
 
     vmid = int(row["local_vmid"])
     tech_user = f"fed:{peer_id}"
@@ -8158,21 +8102,10 @@ async def fed_stop_delegation(delegation_id: str, request: Request):
 @app.post("/fed/v1/delegations/{delegation_id}/delete")
 async def fed_delete_delegation(delegation_id: str, request: Request):
     """Delete de una delegación (W7.1: respuesta firmada)."""
-    if not _fed_has_peers():
-        raise HTTPException(404, "federación no habilitada")
-
-    auth = _fed_auth(request)
-    await _fed_verify_signature(request, auth["peer_row"])
+    auth = await _fed_gate(request)
     peer_id = auth["peer_id"]
 
-    with db() as c:
-        row = c.execute(
-            "SELECT * FROM fed_delegations WHERE delegation_id=? AND peer_id=?",
-            (delegation_id, peer_id)
-        ).fetchone()
-
-    if not row:
-        raise HTTPException(404, "delegación no encontrada")
+    row = _fed_delegation_row(delegation_id, peer_id)
 
     vmid = int(row["local_vmid"])
     tech_user = f"fed:{peer_id}"
@@ -8183,10 +8116,7 @@ async def fed_delete_delegation(delegation_id: str, request: Request):
         pass
 
     with db() as c:
-        c.execute(
-            "UPDATE fed_delegations SET status='deleted', updated_at=datetime('now') WHERE delegation_id=?",
-            (delegation_id,)
-        )
+        _fed_mark_deleted(c, delegation_id)
 
     return _fed_signed_response({"delegation_id": delegation_id, "status": "deleted"}, request)
 
@@ -8218,11 +8148,7 @@ async def fed_receive_usage_report(request: Request, body: UsageReportBody):
     - Si es inflado: status='disputed', sin contra-firma, 409
     - Rechaza período futuro o solapado
     """
-    if not _fed_has_peers():
-        raise HTTPException(404, "federación no habilitada")
-
-    auth = _fed_auth(request)
-    await _fed_verify_signature(request, auth["peer_row"])
+    auth = await _fed_gate(request)
     peer_id = auth["peer_id"]
     peer_row = auth["peer_row"]
 
@@ -8535,10 +8461,7 @@ async def _cleanup_abandoned_delegations(log):
             pass
 
         with db() as c:
-            c.execute(
-                "UPDATE fed_delegations SET status='deleted', updated_at=datetime('now') WHERE delegation_id=?",
-                (delegation_id,)
-            )
+            _fed_mark_deleted(c, delegation_id)
 
 class FederationRequestCreate(BaseModel):
     email_domain: str

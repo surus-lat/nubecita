@@ -1,5 +1,0 @@
-{
-   "exitcode" : 0,
-   "exited" : 1,
-   "out-data" : "name, memory.total [MiB], memory.used [MiB], memory.free [MiB]\nNVIDIA RTX A5000, 23028 MiB, 20936 MiB, 1663 MiB\n===\nnubecita-ai-engine nubecita/basalt-qwen4-35b:0.2 Up 11 minutes \n===\nnubecita/basalt-qwen4-35b:0.2 35.5GB e00e944cd45f\n"
-}

@@ -1,7 +1,3 @@
-"""
-Proxy HTTP para backends federados.
-Reenvía requests completos (headers, body, query params) al backend remoto.
-"""
 import httpx
 from fastapi import Request, Response
 from typing import Optional
@@ -10,6 +6,7 @@ import logging
 log = logging.getLogger(__name__)
 
 _client: Optional[httpx.AsyncClient] = None
+
 
 def _get_client() -> httpx.AsyncClient:
     global _client
@@ -23,26 +20,25 @@ def _get_client() -> httpx.AsyncClient:
 
 
 async def proxy_request(request: Request, backend_url: str) -> Response:
-    """Proxea un request completo al backend federado."""
     client = _get_client()
-    
+
     path = request.url.path
     query = str(request.url.query) if request.url.query else ""
     target_url = backend_url.rstrip("/") + path
     if query:
         target_url += "?" + query
-    
-    skip_headers = {"host", "connection", "keep-alive", "transfer-encoding", 
+
+    skip_headers = {"host", "connection", "keep-alive", "transfer-encoding",
                     "te", "trailers", "upgrade"}
-    headers = {k: v for k, v in request.headers.items() 
+    headers = {k: v for k, v in request.headers.items()
                if k.lower() not in skip_headers}
-    
+
     headers["X-Forwarded-For"] = request.client.host if request.client else "unknown"
     headers["X-Forwarded-Proto"] = request.url.scheme
     headers["X-Nubecita-Proxy"] = "1"
-    
+
     body = await request.body()
-    
+
     try:
         log.debug("Proxying %s %s -> %s", request.method, path, target_url)
         resp = await client.request(
@@ -51,17 +47,17 @@ async def proxy_request(request: Request, backend_url: str) -> Response:
             headers=headers,
             content=body,
         )
-        
+
         resp_headers = {k: v for k, v in resp.headers.items()
                        if k.lower() not in skip_headers}
-        
+
         return Response(
             content=resp.content,
             status_code=resp.status_code,
             headers=resp_headers,
             media_type=resp.headers.get("content-type")
         )
-        
+
     except httpx.ConnectError as e:
         log.error("Federation proxy connect error to %s: %s", backend_url, e)
         return Response(
@@ -79,10 +75,9 @@ async def proxy_request(request: Request, backend_url: str) -> Response:
 
 
 async def proxy_login(backend_url: str, username: str, password: str) -> dict:
-    """Proxea específicamente el login al backend federado."""
     client = _get_client()
     target_url = backend_url.rstrip("/") + "/api/login"
-    
+
     try:
         resp = await client.post(
             target_url,

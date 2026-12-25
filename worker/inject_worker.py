@@ -1,29 +1,15 @@
 #!/usr/bin/env python3
-"""Worker de inyección de claves SSH en contenedores LXC (corre en el host PVE).
-
-El backend cloud-api no puede escribir archivos dentro de un LXC via la API
-REST (no existe /files para lxc). Este worker acepta {ct, key} autenticado y
-ejecuta `pct push` localmente como root.
-
-Tambien acepta {ct} en /tmpfs: inyecta un service systemd (tmpfs-limits.service)
-que remonta /dev/shm y /run/user/0 a tamanios proporcionales a la RAM asignada
-al container (lee /proc/meminfo, que en un LXC reporta la RAM del container).
-/run y /run/lock no se pueden remontar desde el LXC unprivileged (PVE los
-monta desde el host) y quedan host-sized: es solo techo visual, el cgroup
-memory.max ya limita la RAM real.
-"""
+"""Worker de inyección SSH/snippets/tmpfs en LXCs del host PVE (root, vía pct).
+Expone /inject, /snippet, /tmpfs y /gpu_health con Bearer INJECT_TOKEN."""
 import http.server, json, os, re, subprocess, sys
 
 TOKEN = os.environ.get("INJECT_TOKEN")
 HOST = os.environ.get("INJECT_BIND", "10.20.0.1")   # vmbr-cloud
 PORT = 8090
 
-# --- snippets cloud-init (F-048) ---
-# PVE 8.4 NO tiene la opción 'cloudinit' en /qemu/{vmid}/config (400
-# 'Unknown option'): el user-data custom se pasa como archivo snippet en un
-# storage con content=snippets + cicustom=user=<storage>:snippets/<archivo>.
-# El cloudapi (CT 6003) no puede escribir en el storage del host → lo hace
-# este worker (root en el host), igual que con /tmpfs.
+# F-048: PVE 8.4 no tiene 'cloudinit' en /qemu/{vmid}/config (400 'Unknown
+# option'): user-data custom via snippet en storage content=snippets +
+# cicustom=user=<storage>:snippets/<archivo>. El worker lo escribe como root.
 SNIPPET_STORAGE = os.environ.get("INJECT_SNIPPET_STORAGE", "INTELSSD0")
 SNIPPET_DIR = os.environ.get("INJECT_SNIPPET_DIR",
                              f"/mnt/pve/{SNIPPET_STORAGE}/snippets")
@@ -31,7 +17,6 @@ SNIPPET_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 def write_snippet(name: str, content: str) -> str:
-    """Escribe un snippet cloud-init en el storage del host. Devuelve el volid."""
     if not name or not SNIPPET_NAME_RE.match(name):
         raise ValueError("nombre de snippet inválido")
     os.makedirs(SNIPPET_DIR, exist_ok=True)
@@ -42,7 +27,6 @@ def write_snippet(name: str, content: str) -> str:
     os.replace(tmp, path)
     return f"{SNIPPET_STORAGE}:snippets/{name}"
 
-# --- tmpfs-limits: script + service que se inyectan a cada LXC nuevo ---
 TMPFS_SCRIPT = """#!/bin/bash
 # Acota los tmpfs estaticos a la RAM asignada al container (nubecita).
 # /proc/meminfo en un LXC PVE reporta la RAM del container (mem=), no la del host.
@@ -77,13 +61,9 @@ WantedBy=multi-user.target
 
 
 def gpu_health():
-    """Estado electrico de cada GPU NVIDIA del host: addr -> {alive, power}.
-
-    Senal univoca de GPU MUERTA (colgada a nivel PCIe, p.ej. tras un crash
-    del driver bajo vfio passthrough): el config space lee todo ff. Un device
-    sano responde su vendor/device id reales aunque este en D3hot/D3cold o
-    atado a vfio-pci. No requiere driver ni nvidia-smi: solo sysfs.
-    """
+    """addr -> {alive, power} para cada GPU NVIDIA del host. Señal unívoca de
+    GPU muerta (colgada a nivel PCIe): el config space lee todo ff; un device
+    sano responde vendor/device id reales (solo sysfs, sin nvidia-smi)."""
     base = "/sys/bus/pci/devices"
     out = {}
     try:
@@ -111,7 +91,6 @@ def gpu_health():
 
 
 def inject_tmpfs(vmid):
-    """Empuja script+service al LXC y los habilita. Devuelve (ok, msg)."""
     base = f"/tmp/.cloud_tmpfs_{vmid}_{os.getpid()}"
     with open(base + ".sh", "w") as f:
         f.write(TMPFS_SCRIPT)
@@ -166,9 +145,7 @@ def main():
             if self.headers.get("Authorization") != f"Bearer {TOKEN}":
                 return self._json(401, {"error": "bad token"})
             if self.path == "/gpu_health":
-                # Interno: solo el cloudapi (CT 6003 en vmbr-cloud) o el propio
-                # host pueden consultar el estado de GPUs. El worker escucha en
-                # 10.20.0.1:8090, accesible desde cualquier VM del pool cloud.
+                # Interno: solo el cloudapi (CT 6003 en vmbr-cloud) o el host
                 if self.client_address[0] not in (os.environ.get("INJECT_ALLOW_API", "10.20.0.20"), os.environ.get("INJECT_ALLOW_HOST", "10.20.0.1")):
                     return self._json(403, {"error": "gpu_health interno"})
                 return self._json(200, gpu_health())
@@ -185,8 +162,6 @@ def main():
                 return self._json(200 if ok else 500, {"ok": ok, "ct": vmid, "msg": msg})
 
             if self.path == "/snippet":
-                # F-048: escribir user-data cloud-init como snippet en storage
-                # del host (lo referencia cicustom=user=<storage>:snippets/<file>).
                 name = str(body.get("name", "")).strip()
                 content = body.get("content")
                 if not isinstance(content, str) or not content:

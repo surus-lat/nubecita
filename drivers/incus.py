@@ -1,12 +1,5 @@
-"""Driver Incus 7.0 LTS (Apache-2.0, sin CLA) para nubecita.
-
-Implementa NodeDriver contra la REST API de Incus (`/1.0/...`):
-  - Soporta VMs (`type=virtual-machine`) y contenedores OCI/sistema (`type=container`).
-  - Multi-tenancy por `project` (`?project=<name>`, configurable en `caps_json.project`).
-  - MTLS opcional (cert/key) o socket Unix (`unix:///var/lib/incus/unix.socket`).
-  - Export de instancia (`export_vm`) via `/1.0/instances/{name}/backups` (principio SCS
-    tested exit capability).
-"""
+"""Driver Incus 7.0 LTS (Apache-2.0, sin CLA): NodeDriver contra la REST API
+/1.0/... — VMs y contenedores, multi-tenancy por project, MTLS o unix socket."""
 from __future__ import annotations
 
 import asyncio
@@ -44,8 +37,6 @@ def _parse_caps(node_row: dict) -> dict:
 
 
 class IncusDriver:
-    """Driver para nodos Incus (Perfil 1: 1-5 nodos, Apache-2.0)."""
-
     IMPLEMENTED = True
     kind = "incus"
 
@@ -390,9 +381,8 @@ class IncusDriver:
         )
         return await self.exec_command(vmid, cmd)
 
-    # ─── Operaciones de host: sin equivalente en este backend ─────────────
-    # Incus aplica cloud-init vía su propia config de instancia; los tmpfs y
-    # el sysfs de GPUs del host no aplican.
+    # Operaciones de host sin equivalente en este backend (501): Incus aplica
+    # cloud-init vía su propia config de instancia.
 
     async def write_cloudinit_snippet(self, vmid: int, content: str) -> str:
         raise DriverError(501, "write_cloudinit_snippet: incus aplica user-data en la config de la instancia; el snippet es mecanismo del worker PVE")
@@ -451,7 +441,6 @@ class IncusDriver:
             "size_bytes": os.path.getsize(out_path),
         }
 
-    # Métodos W2.5 adicionales
     async def create_lxc(self, data: dict) -> dict:
         spec = dict(data)
         spec["kind"] = "container"

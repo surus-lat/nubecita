@@ -28,30 +28,25 @@ import tempfile
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 from urllib.request import Request as _URLRequest, urlopen as _urlopen
 from pathlib import Path
-from typing import Optional, Protocol, Dict, Any, Tuple
+from typing import Optional, Protocol, Dict, Tuple
 
 # User-Agent por defecto: Cloudflare bloquea (403/1010) a Python-urllib
 AGENT_USER_AGENT = "nubecita-agent/1.0"
 
-# Config dir para credenciales
 CONFIG_DIR = Path(os.environ.get("NUBECITA_CONFIG_DIR", "~/.config/nubecita-agent")).expanduser()
 CONFIG_FILE = CONFIG_DIR / "config.json"
 
-# Intervalo de heartbeat (segundos)
 HEARTBEAT_INTERVAL = int(os.environ.get("NUBECITA_HEARTBEAT_INTERVAL", "30"))
-# Timeout de poll (segundos)
 POLL_TIMEOUT = int(os.environ.get("NUBECITA_POLL_TIMEOUT", "25"))
-# Base VMID para calcular puertos locales SSH
 VM_SSH_BASE_PORT = 2200
 VM_ID_BASE = 6100
+_QMP_CMDS = ("stop", "cont", "query-status")
 
 
-# ═══════════════════════════════════════════════════════════════════════════
-# Preflight & Hardware Discovery (stdlib only)
-# ═══════════════════════════════════════════════════════════════════════════
 
 def _detect_cpu_count() -> int:
     return os.cpu_count() or 1
@@ -99,14 +94,12 @@ def _detect_disk_free_gb(path: Optional[Path] = None) -> int:
 
 NUBECITA_SYSFS_ROOT = Path(os.environ.get("NUBECITA_SYSFS_ROOT", "/sys"))
 
-# Modelos que aparecen en hardware viejo donde lspci no siempre está instalado.
 _PCI_MODEL_FALLBACK = {
     "10de:0de3": "GeForce GT 635M",
 }
 
 
 def _normalize_pci_addr(addr: str) -> str:
-    """Normaliza `00000000:01:00.0` / `01:00.0` a `0000:01:00.0`."""
     m = re.match(
         r"^(?:([0-9a-fA-F]+):)?([0-9a-fA-F]{2}):([0-9a-fA-F]{2})\.([0-7])$",
         str(addr or "").strip(),
@@ -131,7 +124,6 @@ def _read_sysfs_value(path: Path, default: str = "") -> str:
 
 
 def _lspci_gpu_model(addr: str) -> str:
-    """Obtiene el nombre comercial desde lspci, si está disponible."""
     lspci = shutil.which("lspci")
     if not lspci:
         return ""
@@ -177,11 +169,6 @@ def _iommu_group(dev_path: Path) -> str:
 
 def _gpu_passthrough_state(addr: str, driver: str, group: str,
                            sysfs_root: Optional[Path] = None) -> tuple[bool, str]:
-    """True sólo si QEMU/VFIO puede tomar la GPU completa.
-
-    No alcanza con verla por PCI: la función de video y el audio hermano
-    deben estar ligados a vfio-pci y pertenecer a un grupo IOMMU.
-    """
     root = sysfs_root or NUBECITA_SYSFS_ROOT
     if not group:
         return False, "sin grupo IOMMU (activá VT-d/IOMMU en BIOS y kernel)"
@@ -202,7 +189,6 @@ def _gpu_passthrough_state(addr: str, driver: str, group: str,
 
 def _display_outputs_for_addr(addr: str,
                               sysfs_root: Optional[Path] = None) -> list[dict]:
-    """Salidas DRM de una PCI, con estado de conector y uso actual."""
     root = sysfs_root or NUBECITA_SYSFS_ROOT
     drm = root / "class" / "drm"
     target = _normalize_pci_addr(addr)
@@ -235,12 +221,6 @@ def _display_outputs_for_addr(addr: str,
 
 
 def _gpu_drives_active_display(addr: str, sysfs_root: Optional[Path] = None) -> bool:
-    """True si la GPU maneja (o puede volver a manejar) una salida local.
-
-    ``status`` puede variar por hotplug y ``enabled`` por DPMS. Cualquiera de
-    las dos señales alcanza para no arriesgar una desconexión en caliente o un
-    reboot sin video.
-    """
     return any(
         o["status"] == "connected" or o["enabled"] == "enabled"
         for o in _display_outputs_for_addr(addr, sysfs_root)
@@ -248,12 +228,6 @@ def _gpu_drives_active_display(addr: str, sysfs_root: Optional[Path] = None) -> 
 
 
 def _detect_gpus_sysfs(sysfs_root: Optional[Path] = None) -> list[dict]:
-    """Detecta GPUs NVIDIA presentes en PCI aunque no haya nvidia-smi.
-
-    Esto cubre drivers legacy, GPU ligada a nouveau/vfio-pci y hosts donde
-    el operador sólo necesita passthrough. La GPU se anuncia con su estado
-    real; el scheduler sólo la toma si `passthrough_ready=True`.
-    """
     root = sysfs_root or NUBECITA_SYSFS_ROOT
     devices_dir = root / "bus" / "pci" / "devices"
     try:
@@ -296,12 +270,6 @@ def _detect_gpus_sysfs(sysfs_root: Optional[Path] = None) -> list[dict]:
 
 
 def detect_gpus() -> list[dict]:
-    """Detecta GPUs NVIDIA por nvidia-smi y, si no hay métricas, por sysfs.
-
-    nvidia-smi enriquece la detección (VRAM/UUID/telemetría), pero no es un
-    requisito: una GPU visible por PCI y preparada para VFIO también debe
-    aparecer en el inventario de nubecita.
-    """
     smi = shutil.which("nvidia-smi")
     gpus: list[dict] = []
     if smi:
@@ -362,7 +330,6 @@ def detect_gpus() -> list[dict]:
 
 
 def collect_gpu_metrics() -> list[dict]:
-    """Muestrea telemetría viva de GPUs vía nvidia-smi (DCGM-compatible)."""
     smi = shutil.which("nvidia-smi")
     if not smi:
         return []
@@ -405,7 +372,6 @@ def collect_gpu_metrics() -> list[dict]:
 
 
 def run_gpu_burn_in(run_stress: bool = False) -> dict:
-    """Verifica salud térmica, link PCIe y compute capability al enrolar."""
     metrics = collect_gpu_metrics()
     pci_gpus = detect_gpus()
     if not metrics:
@@ -448,7 +414,6 @@ def _find_iso_tool() -> Optional[str]:
 
 
 def run_preflight(vm_dir: Optional[str] = None, base_image: Optional[str] = None) -> dict:
-    """Inspecciona capacidades reales del host antes de enrolar o correr VMs."""
     system = platform.system().lower()
     arch = platform.machine()
     cpu = _detect_cpu_count()
@@ -553,13 +518,8 @@ def run_preflight(vm_dir: Optional[str] = None, base_image: Optional[str] = None
     }
 
 
-# ═══════════════════════════════════════════════════════════════════════════
-# Runtime interface
-# ═══════════════════════════════════════════════════════════════════════════
 
 class Runtime(Protocol):
-    """Interfaz para runtimes de VMs (KVM, Hyper-V, Lima, Fake)."""
-
     def create(self, vmid: int, spec: dict) -> dict:
         ...
 
@@ -583,22 +543,11 @@ class Runtime(Protocol):
 
 
 class FakeRuntime:
-    """Runtime fake en memoria para tests."""
-
     def __init__(self):
-        self._vms: Dict[int, str] = {}  # vmid -> status
+        self._vms: Dict[int, str] = {}
         self._specs: Dict[int, dict] = {}
-        self._capacity = {
-            "cpu_total": 8,
-            "ram_total_mb": 16384,
-            "disk_total_gb": 500,
-            "gpus": []
-        }
-        self._allocated = {
-            "cpu": 0,
-            "ram_mb": 0,
-            "disk_gb": 0
-        }
+        self._capacity = {"cpu_total": 8, "ram_total_mb": 16384, "disk_total_gb": 500, "gpus": []}
+        self._allocated = {"cpu": 0, "ram_mb": 0, "disk_gb": 0}
 
     def ssh_port_for_vm(self, vmid: int) -> int:
         return VM_SSH_BASE_PORT + (int(vmid) - VM_ID_BASE)
@@ -635,7 +584,6 @@ class FakeRuntime:
         return {"vmid": vmid, "status": "running"}
 
     def suspend(self, vmid: int) -> dict:
-        """W6: Suspende (pausa) una VM running."""
         if vmid not in self._vms:
             return {"vmid": vmid, "error": "not found"}
         if self._vms[vmid] != "running":
@@ -644,7 +592,6 @@ class FakeRuntime:
         return {"vmid": vmid, "status": "paused"}
 
     def resume(self, vmid: int) -> dict:
-        """W6: Reanuda una VM pausada."""
         if vmid not in self._vms:
             return {"vmid": vmid, "error": "not found"}
         if self._vms[vmid] != "paused":
@@ -705,30 +652,18 @@ class FakeRuntime:
 
 
 class QemuRuntime:
-    """Runtime para Linux con KVM/QEMU.
-
-    Crea VMs con qemu-system-x86_64 usando discos qcow2 overlay sobre
-    una imagen base cloud-init, persiste spec.json para reinicios y recupera
-    PIDs si el agente se reinicia.
-    """
-
     def __init__(self, base_image: str = None, vm_dir: str = None):
-        self._base_image = base_image or os.environ.get(
-            "NUBECITA_BASE_IMAGE", "/var/lib/nubecita/images/ubuntu-24.04.qcow2"
-        )
-        self._vm_dir = Path(vm_dir or os.environ.get(
-            "NUBECITA_VM_DIR", "/var/lib/nubecita/vms"
-        ))
+        self._base_image = base_image or os.environ.get("NUBECITA_BASE_IMAGE", "/var/lib/nubecita/images/ubuntu-24.04.qcow2")
+        self._vm_dir = Path(vm_dir or os.environ.get("NUBECITA_VM_DIR", "/var/lib/nubecita/vms"))
         self._vm_dir.mkdir(parents=True, exist_ok=True)
         self._pids: Dict[int, int] = {}
         self._paused: Dict[int, bool] = {}
-        self._gpu_claims: Dict[str, str] = {}  # mapping_id -> "claimed" or vmid
+        self._gpu_claims: Dict[str, str] = {}
 
     def ssh_port_for_vm(self, vmid: int) -> int:
         return VM_SSH_BASE_PORT + (int(vmid) - VM_ID_BASE)
 
     def engine_host_port_for_vm(self, vmid: int) -> int:
-        """Puerto loopback del host donde QEMU publica el Engine de la VM."""
         return int(self._load_spec(vmid).get("engine_host_port") or 0)
 
     def _vm_path(self, vmid: int) -> Path:
@@ -747,7 +682,6 @@ class QemuRuntime:
         return self._vm_path(vmid) / "spec.json"
 
     def _qmp_socket(self, vmid: int) -> Path:
-        """Path del socket QMP de una VM."""
         return self._vm_path(vmid) / "qmp.sock"
 
     def _load_spec(self, vmid: int) -> dict:
@@ -777,7 +711,6 @@ class QemuRuntime:
         return None
 
     def _qemu_argv(self, vmid: int, spec: dict) -> list:
-        """Genera el argv de qemu-system-x86_64."""
         cpu = spec.get("cpu", 1)
         ram_mb = spec.get("ram_mb", 1024)
         disk_path = str(self._disk_path(vmid))
@@ -815,7 +748,6 @@ class QemuRuntime:
         return argv
 
     def _create_overlay_disk(self, vmid: int, size_gb: int):
-        """Crea un disco qcow2 overlay sobre la imagen base."""
         disk_path = self._disk_path(vmid)
         subprocess.run([
             "qemu-img", "create", "-f", "qcow2",
@@ -824,7 +756,6 @@ class QemuRuntime:
         ], check=True, capture_output=True)
 
     def _create_cloudinit_iso(self, vmid: int, spec: dict):
-        """Crea el ISO de cloud-init con las SSH keys."""
         vm_path = self._vm_path(vmid)
         meta_data = vm_path / "meta-data"
         user_data = vm_path / "user-data"
@@ -849,44 +780,38 @@ class QemuRuntime:
         iso_path = self._cloudinit_path(vmid)
         tool = _find_iso_tool() or "genisoimage"
         if tool == "cloud-localds":
-            subprocess.run([tool, str(iso_path), str(user_data), str(meta_data)],
-                           check=True, capture_output=True)
+            argv = [tool, str(iso_path), str(user_data), str(meta_data)]
         elif tool == "xorriso":
-            subprocess.run([
-                tool, "-as", "mkisofs", "-output", str(iso_path),
-                "-volid", "cidata", "-joliet", "-rock",
-                str(meta_data), str(user_data)
-            ], check=True, capture_output=True)
+            argv = [tool, "-as", "mkisofs", "-output", str(iso_path),
+                    "-volid", "cidata", "-joliet", "-rock",
+                    str(meta_data), str(user_data)]
         else:
-            subprocess.run([
-                tool, "-output", str(iso_path),
-                "-volid", "cidata", "-joliet", "-rock",
-                str(meta_data), str(user_data)
-            ], check=True, capture_output=True)
-
-    def create(self, vmid: int, spec: dict) -> dict:
-        """Crea y arranca una VM QEMU."""
-        vm_path = self._vm_path(vmid)
-        vm_path.mkdir(parents=True, exist_ok=True)
-        self._save_spec(vmid, spec)
-
-        self._create_overlay_disk(vmid, spec.get("disk_gb", 10))
-        self._create_cloudinit_iso(vmid, spec)
-
-        argv = self._qemu_argv(vmid, spec)
+            argv = [tool, "-output", str(iso_path),
+                    "-volid", "cidata", "-joliet", "-rock",
+                    str(meta_data), str(user_data)]
         subprocess.run(argv, check=True, capture_output=True)
 
+    def _spawn(self, vmid: int, spec: dict) -> dict:
+        argv = self._qemu_argv(vmid, spec)
+        subprocess.run(argv, check=True, capture_output=True)
         pid_file = self._pid_file(vmid)
         if pid_file.exists():
             self._pids[vmid] = int(pid_file.read_text().strip())
         self._paused[vmid] = False
-        if spec.get("mapping_id"):
-            self._gpu_claims[str(spec["mapping_id"])] = str(vmid)
-
         return {"vmid": vmid, "status": "running", "ssh_port": self.ssh_port_for_vm(vmid)}
 
+    def create(self, vmid: int, spec: dict) -> dict:
+        vm_path = self._vm_path(vmid)
+        vm_path.mkdir(parents=True, exist_ok=True)
+        self._save_spec(vmid, spec)
+        self._create_overlay_disk(vmid, spec.get("disk_gb", 10))
+        self._create_cloudinit_iso(vmid, spec)
+        result = self._spawn(vmid, spec)
+        if spec.get("mapping_id"):
+            self._gpu_claims[str(spec["mapping_id"])] = str(vmid)
+        return result
+
     def start(self, vmid: int) -> dict:
-        """Arranca una VM detenida desde su disco + cloud-init existentes."""
         st = self.status(vmid)
         if st == "absent":
             return {"vmid": vmid, "error": "not found"}
@@ -894,20 +819,12 @@ class QemuRuntime:
             return {"vmid": vmid, "status": "running"}
         if st == "paused":
             return self.resume(vmid)
-
         spec = self._load_spec(vmid)
         if not self._disk_path(vmid).exists():
             return {"vmid": vmid, "error": "disk missing"}
-        argv = self._qemu_argv(vmid, spec)
-        subprocess.run(argv, check=True, capture_output=True)
-        pid_file = self._pid_file(vmid)
-        if pid_file.exists():
-            self._pids[vmid] = int(pid_file.read_text().strip())
-        self._paused[vmid] = False
-        return {"vmid": vmid, "status": "running", "ssh_port": self.ssh_port_for_vm(vmid)}
+        return self._spawn(vmid, spec)
 
     def stop(self, vmid: int) -> dict:
-        """Detiene una VM (SIGTERM al proceso QEMU y limpia QMP)."""
         pid = self._load_pid(vmid)
         if pid:
             try:
@@ -925,15 +842,13 @@ class QemuRuntime:
         return {"vmid": vmid, "status": "stopped"}
 
     def restart(self, vmid: int) -> dict:
-        """Reinicia una VM (stop + start)."""
         if self.status(vmid) == "absent":
             return {"vmid": vmid, "error": "not found"}
         self.stop(vmid)
         return self.start(vmid)
 
     def export_vm(self, vmid: int, dest_path: str = "") -> dict:
-        """Exporta el disco qcow2 de la VM (tested exit capability)."""
-        disk = self._vm_path(vmid) / "disk.qcow2"
+        disk = self._disk_path(vmid)
         if not disk.exists():
             return {"vmid": vmid, "error": "disk not found"}
         out = dest_path or os.path.join(tempfile.gettempdir(), f"nubecita-agent-vm-{vmid}.qcow2")
@@ -941,7 +856,6 @@ class QemuRuntime:
         return {"vmid": vmid, "format": "qcow2", "path": out, "size_bytes": os.path.getsize(out)}
 
     def update_ssh_keys(self, vmid: int, keys: list[str]) -> dict:
-        """Actualiza el ISO cloud-init con las nuevas SSH keys."""
         if not self._vm_path(vmid).exists():
             return {"vmid": vmid, "error": "not found"}
         spec = self._load_spec(vmid)
@@ -967,7 +881,6 @@ class QemuRuntime:
         return {"ok": True}
 
     def delete(self, vmid: int) -> dict:
-        """Elimina una VM y sus archivos."""
         spec = self._load_spec(vmid)
         if spec.get("mapping_id"):
             self._gpu_claims.pop(str(spec["mapping_id"]), None)
@@ -978,7 +891,6 @@ class QemuRuntime:
         return {"vmid": vmid, "status": "deleted"}
 
     def _qmp(self, vmid: int, cmd: str) -> dict:
-        """Envía un comando QMP a una VM y devuelve la respuesta."""
         qmp_sock = self._qmp_socket(vmid)
         if not qmp_sock.exists():
             return {"error": f"QMP socket not found: {qmp_sock}"}
@@ -991,15 +903,10 @@ class QemuRuntime:
             sock.sendall(b'{"execute": "qmp_capabilities"}\n')
             sock.recv(4096)
 
-            if cmd == "stop":
-                sock.sendall(b'{"execute": "stop"}\n')
-            elif cmd == "cont":
-                sock.sendall(b'{"execute": "cont"}\n')
-            elif cmd == "query-status":
-                sock.sendall(b'{"execute": "query-status"}\n')
-            else:
+            if cmd not in _QMP_CMDS:
                 sock.close()
                 return {"error": f"unknown QMP command: {cmd}"}
+            sock.sendall(('{"execute": "%s"}\n' % cmd).encode())
 
             resp = sock.recv(4096)
             sock.close()
@@ -1008,7 +915,6 @@ class QemuRuntime:
             return {"error": str(e)}
 
     def suspend(self, vmid: int) -> dict:
-        """W6.1: Suspende (pausa) una VM running usando QMP."""
         result = self._qmp(vmid, "stop")
         if "error" not in result:
             if not hasattr(self, "_paused"):
@@ -1017,7 +923,6 @@ class QemuRuntime:
         return result
 
     def resume(self, vmid: int) -> dict:
-        """W6.1: Reanuda una VM pausada usando QMP."""
         result = self._qmp(vmid, "cont")
         if "error" not in result:
             if not hasattr(self, "_paused"):
@@ -1026,7 +931,6 @@ class QemuRuntime:
         return result
 
     def status(self, vmid: int) -> str:
-        """Estado de una VM (recuperando PID desde disco si hace falta)."""
         pid = self._load_pid(vmid)
         if pid:
             try:
@@ -1044,7 +948,6 @@ class QemuRuntime:
         return "absent"
 
     def inventory(self) -> Dict[str, str]:
-        """Inventario de VMs."""
         result = {}
         if not self._vm_dir.exists():
             return result
@@ -1058,7 +961,6 @@ class QemuRuntime:
         return result
 
     def free_capacity(self) -> dict:
-        """Capacidad libre descontando VMs activas y detectando GPUs reales."""
         cpu_total = _detect_cpu_count()
         ram_avail_mb = _detect_ram_free_mb()
         disk_free_gb = _detect_disk_free_gb(self._vm_dir)
@@ -1085,24 +987,18 @@ class QemuRuntime:
         }
 
 
-# ═══════════════════════════════════════════════════════════════════════════
-# W6.1: Owner Policy classes
-# ═══════════════════════════════════════════════════════════════════════════
 
 class OwnerPolicy(Protocol):
-    """Protocolo para detectar si el dueño de la máquina está activo."""
     def state(self) -> Tuple[bool, str]:
         ...
 
 
 class IdleOwnerPolicy:
-    """Policy por defecto: siempre devuelve inactivo."""
     def state(self) -> Tuple[bool, str]:
         return (False, "idle_off")
 
 
 class ManualFlag:
-    """Policy basada en un archivo flag: pause-now lo crea, resume-now lo borra."""
     def __init__(self, flag_path: Path = None):
         self._flag = flag_path or (CONFIG_DIR / "owner_active.flag")
 
@@ -1121,7 +1017,6 @@ class ManualFlag:
 
 
 class Schedule:
-    """Policy basada en ventanas horarias configurables [(hora_inicio, hora_fin)]."""
     def __init__(self, windows: list = None):
         self._windows = windows or []
 
@@ -1141,7 +1036,6 @@ class Schedule:
 
 
 class LinuxIdle:
-    """Policy que detecta actividad via loginctl / X11 / /proc."""
     def __init__(self, idle_seconds: int = 300):
         self._idle_seconds = idle_seconds
 
@@ -1168,7 +1062,6 @@ class LinuxIdle:
 
 
 class Combined:
-    """Combina múltiples policies: cualquiera activo => activo."""
     def __init__(self, policies: list):
         self._policies = policies
 
@@ -1181,7 +1074,6 @@ class Combined:
 
 
 def parse_schedule_windows(spec: str) -> list[tuple[int, int]]:
-    """Convierte '9-18,20-22' en [(9, 18), (20, 22)]."""
     windows = []
     for part in (spec or "").split(","):
         part = part.strip()
@@ -1195,13 +1087,8 @@ def parse_schedule_windows(spec: str) -> list[tuple[int, int]]:
     return windows
 
 
-# ═══════════════════════════════════════════════════════════════════════════
-# Stdlib RFC 6455 WebSocket Client (for Reverse SSH Tunnel)
-# ═══════════════════════════════════════════════════════════════════════════
 
 class _WsClient:
-    """Cliente WebSocket RFC 6455 mínimo en stdlib (soporta ws:// y wss://)."""
-
     def __init__(self, sock: socket.socket):
         self.sock = sock
         self._send_lock = threading.Lock()
@@ -1306,12 +1193,12 @@ class _WsClient:
             if mask_key:
                 payload = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
 
-            if opcode == 0x8:  # close
+            if opcode == 0x8:
                 return None
-            if opcode == 0x9:  # ping
+            if opcode == 0x9:
                 self.send_pong(payload)
                 continue
-            if opcode == 0xA:  # pong
+            if opcode == 0xA:
                 continue
             chunks.append(payload)
             if fin:
@@ -1328,16 +1215,9 @@ class _WsClient:
             pass
 
 
-# ═══════════════════════════════════════════════════════════════════════════
-# HTTP Client (stdlib only)
-# ═══════════════════════════════════════════════════════════════════════════
 
 def _http_request(method: str, url: str, headers: dict = None, body: dict = None,
                   timeout: int = 30) -> dict:
-    """HTTP request usando urllib (stdlib). Devuelve JSON."""
-    import urllib.request
-    import urllib.error
-
     headers = dict(headers or {})
     headers.setdefault("User-Agent", AGENT_USER_AGENT)
     headers.setdefault("Accept", "application/json")
@@ -1354,9 +1234,6 @@ def _http_request(method: str, url: str, headers: dict = None, body: dict = None
         raise Exception(f"HTTP {e.code}: {error_body}")
 
 
-# ═══════════════════════════════════════════════════════════════════════════
-# Agent core
-# ═══════════════════════════════════════════════════════════════════════════
 
 def ai_state_dir() -> Path:
     return Path(os.environ.get(
@@ -1421,11 +1298,6 @@ def _ai_sha256_file(path: Path) -> str:
 
 def _ai_download_artifact(server: str, artifact_url: str, credential: str,
                           sha256: str = "") -> Path:
-    """Descarga el artefacto autorizado desde el servidor nubecita.
-
-    Es una URL relativa al servidor (nunca una URL elegida por el usuario), así
-    que no abre un vector SSRF desde la API pública.
-    """
     url = server.rstrip("/") + "/" + artifact_url.lstrip("/")
     fd, tmp_name = tempfile.mkstemp(prefix="nubecita-ai-", suffix=".tar")
     os.close(fd)
@@ -1447,7 +1319,6 @@ def _ai_download_artifact(server: str, artifact_url: str, credential: str,
 
 
 def _ai_docker(args: list, timeout: int = 180) -> str:
-    """Ejecuta Docker sin shell y devuelve stdout.  Tests lo reemplazan."""
     try:
         proc = subprocess.run(["docker"] + [str(a) for a in args],
                               capture_output=True, text=True, timeout=timeout)
@@ -1470,11 +1341,6 @@ def _ai_docker_ignore(args: list, timeout: int = 120) -> str:
 
 def _ai_wait_http_health(host_port: int, health_path: str,
                          timeout_s: Optional[int] = None) -> None:
-    """Espera a que el motor responda HTTP antes de declarar el endpoint running.
-
-    Cargar un modelo puede tardar minutos; marcar running apenas termina
-    ``docker run`` expondría una API que todavía no acepta conexiones.
-    """
     if timeout_s is None:
         timeout_s = int(os.environ.get("NUBECITA_AI_STARTUP_TIMEOUT", "240"))
     if timeout_s <= 0:
@@ -1498,8 +1364,6 @@ def _ai_wait_http_health(host_port: int, health_path: str,
 
 
 class Agent:
-    """Agente nubecita que se comunica con el servidor."""
-
     def __init__(self, server: str, node_id: str, credential: str, runtime: Runtime,
                  advertise_host: str = None, owner_policy=None, tunnel_enabled: bool = False):
         self.server = server.rstrip("/")
@@ -1541,7 +1405,6 @@ class Agent:
             return "0.0.0.0"
 
     def _allowed_tunnel_ports(self) -> set[int]:
-        """Solo permite abrir túneles hacia puertos SSH de VMs vivas de ESTE runtime."""
         ports = set()
         port_fn = getattr(self.runtime, "ssh_port_for_vm", None)
         for vmid_str, st in self.runtime.inventory().items():
@@ -1582,7 +1445,6 @@ class Agent:
         return ports
 
     def _get_ssh_reach(self, inv: Optional[Dict[str, str]] = None) -> dict:
-        """W5.1/F2: Genera ssh_reach con la IP de salida real + puerto por VM."""
         host = self._advertise_host or self._detect_outbound_ip()
         reach: dict[str, dict] = {"default": {"host": host, "port": 22}}
         inv = inv if inv is not None else self.runtime.inventory()
@@ -1598,7 +1460,6 @@ class Agent:
         return reach
 
     def _run_tunnel_once(self) -> None:
-        """Conecta /agent/tunnel y atiende flujos TCP salientes hacia VMs locales."""
         ws = _WsClient.connect(self._ws_tunnel_url(), headers=self._headers(), timeout=15.0)
         streams: Dict[int, socket.socket] = {}
         streams_lock = threading.Lock()
@@ -1712,7 +1573,6 @@ class Agent:
         self._tunnel_thread.start()
 
     def heartbeat(self) -> dict:
-        """Envía heartbeat al servidor."""
         inv = self.runtime.inventory()
         cap = self.runtime.free_capacity()
         gpus = cap.get("gpus", [])
@@ -1748,7 +1608,6 @@ class Agent:
                             headers=self._headers(), body=body)
 
     def poll(self) -> Optional[dict]:
-        """Poll para comandos pendientes (long-poll)."""
         try:
             resp = _http_request("POST", self._url("/agent/poll"),
                                 headers=self._headers(), timeout=POLL_TIMEOUT + 5)
@@ -1760,7 +1619,6 @@ class Agent:
             return None
 
     def ack(self, command_id: int, ok: bool, result: dict = None) -> dict:
-        """Envía ack de un comando completado."""
         body = {
             "command_id": command_id,
             "ok": ok,
@@ -1800,73 +1658,45 @@ class Agent:
         return {"ok": True, "status": "deleted"}
 
     def execute_command(self, cmd: dict) -> tuple[bool, dict]:
-        """Ejecuta un comando y devuelve (ok, result)."""
         op = cmd.get("op")
         args = cmd.get("args", {})
-
         try:
             if op == "ai_endpoint_stop":
                 return True, self.ai_endpoint_stop(**args)
-            elif op == "ai_endpoint_delete":
+            if op == "ai_endpoint_delete":
                 return True, self.ai_endpoint_delete(**args)
-            elif op == "create_vm":
+            if op == "create_vm":
                 result = self.runtime.create(args.get("vmid"), args)
                 return ("error" not in result), result
-            elif op == "start":
-                result = self.runtime.start(args.get("vmid"))
+            if op in ("start", "stop", "suspend", "resume"):
+                result = getattr(self.runtime, op)(args.get("vmid"))
                 return ("error" not in result), result
-            elif op == "stop":
-                result = self.runtime.stop(args.get("vmid"))
-                return ("error" not in result), result
-            elif op == "restart":
-                fn = getattr(self.runtime, "restart", None)
+            if op in ("restart", "update_ssh_keys", "claim_gpu", "release_gpu", "export_vm"):
+                fn = getattr(self.runtime, op, None)
                 if not callable(fn):
-                    return False, {"error": "restart not supported"}
-                result = fn(args.get("vmid"))
+                    return False, {"error": f"{op} not supported"}
+                if op == "update_ssh_keys":
+                    result = fn(args.get("vmid"), args.get("ssh_keys", []))
+                elif op == "claim_gpu":
+                    result = fn(args.get("prefer_model", ""))
+                elif op == "release_gpu":
+                    result = fn(args.get("mapping_id", ""))
+                elif op == "export_vm":
+                    result = fn(args.get("vmid"), args.get("dest_path", ""))
+                else:
+                    result = fn(args.get("vmid"))
                 return ("error" not in result), result
-            elif op == "suspend":
-                result = self.runtime.suspend(args.get("vmid"))
-                return ("error" not in result), result
-            elif op == "resume":
-                result = self.runtime.resume(args.get("vmid"))
-                return ("error" not in result), result
-            elif op == "delete":
+            if op == "delete":
                 result = self.runtime.delete(args.get("vmid"))
                 return True, result
-            elif op == "status":
+            if op == "status":
                 status = self.runtime.status(args.get("vmid"))
                 return True, {"status": status}
-            elif op == "update_ssh_keys":
-                fn = getattr(self.runtime, "update_ssh_keys", None)
-                if not callable(fn):
-                    return False, {"error": "update_ssh_keys not supported"}
-                result = fn(args.get("vmid"), args.get("ssh_keys", []))
-                return ("error" not in result), result
-            elif op == "claim_gpu":
-                fn = getattr(self.runtime, "claim_gpu", None)
-                if not callable(fn):
-                    return False, {"error": "claim_gpu not supported"}
-                result = fn(args.get("prefer_model", ""))
-                return ("error" not in result), result
-            elif op == "release_gpu":
-                fn = getattr(self.runtime, "release_gpu", None)
-                if not callable(fn):
-                    return False, {"error": "release_gpu not supported"}
-                result = fn(args.get("mapping_id", ""))
-                return ("error" not in result), result
-            elif op == "export_vm":
-                fn = getattr(self.runtime, "export_vm", None)
-                if not callable(fn):
-                    return False, {"error": "export_vm not supported"}
-                result = fn(args.get("vmid"), args.get("dest_path", ""))
-                return ("error" not in result), result
-            else:
-                return False, {"error": f"unknown op: {op}"}
+            return False, {"error": f"unknown op: {op}"}
         except Exception as e:
             return False, {"error": str(e)}
 
     def run(self):
-        """Loop principal: túnel saliente + heartbeat + poll + exec + ack."""
         self._running = True
         last_heartbeat = 0
 
@@ -1899,13 +1729,9 @@ class Agent:
                     print(f"[ack] error: {e}", file=sys.stderr)
 
     def stop(self):
-        """Detiene el loop."""
         self._running = False
 
 
-# ═══════════════════════════════════════════════════════════════════════════
-# GPU passthrough: integración de GPU presente aunque no haya nvidia-smi
-# ═══════════════════════════════════════════════════════════════════════════
 
 
 def _cpu_vendor() -> str:
@@ -1919,7 +1745,6 @@ def _cpu_vendor() -> str:
 
 
 def _nvidia_pci_functions() -> list[dict]:
-    """Funciones NVIDIA de video y audio candidatas a VFIO."""
     out = []
     devices_dir = NUBECITA_SYSFS_ROOT / "bus" / "pci" / "devices"
     try:
@@ -1950,7 +1775,6 @@ def _nvidia_pci_functions() -> list[dict]:
 
 
 def _pci_display_functions(sysfs_root: Optional[Path] = None) -> list[dict]:
-    """Todas las controladoras de video PCI (para elegir video de respaldo)."""
     root = sysfs_root or NUBECITA_SYSFS_ROOT
     devices_dir = root / "bus" / "pci" / "devices"
     out = []
@@ -1982,13 +1806,6 @@ def _pci_display_functions(sysfs_root: Optional[Path] = None) -> list[dict]:
 
 
 def _video_fallback(sysfs_root: Optional[Path] = None) -> Optional[dict]:
-    """GPU no-NVIDIA con salida conectada para conservar el video local.
-
-    En una laptop Optimus buscamos la iGPU Intel/AMD y un conector conectado
-    (LVDS/eDP/HDMI). Al reservar la NVIDIA para VFIO, el escritorio queda en
-    esta GPU. Si no hay respaldo, el onboarding debe pedir modo headless en
-    vez de dejar el equipo sin salida de video.
-    """
     for f in _pci_display_functions(sysfs_root):
         if f["vendor"] == "0x10de":
             continue
@@ -2027,7 +1844,6 @@ def _kernel_cmdline() -> str:
 
 
 def gpu_setup_status() -> dict:
-    """Estado observable de la GPU sin modificar el host."""
     gpus = detect_gpus()
     return {
         "gpus": gpus,
@@ -2072,11 +1888,6 @@ def _run_root_step(args: list[str], timeout: int = 180) -> tuple[int, str]:
 
 def configure_gpu_passthrough(apply: bool = False,
                               allow_active_display: bool = False) -> dict:
-    """Configura IOMMU/VFIO para las GPUs NVIDIA detectadas.
-
-    Con `apply=False` sólo reporta. Con `apply=True` requiere root y escribe
-    configuración persistente; el cambio de driver se completa al reiniciar.
-    """
     functions = _nvidia_pci_functions()
     status = gpu_setup_status()
     status["changes"] = []
@@ -2240,7 +2051,6 @@ def configure_gpu_passthrough(apply: bool = False,
 
 
 def cmd_setup_gpu(args):
-    """Detecta/configura GPU passthrough para VMs."""
     report = configure_gpu_passthrough(
         apply=bool(getattr(args, "apply", False)),
         allow_active_display=bool(getattr(args, "force_active_display", False)),
@@ -2269,12 +2079,8 @@ def cmd_setup_gpu(args):
     return 0 if report.get("ok") else 1
 
 
-# ═══════════════════════════════════════════════════════════════════════════
-# CLI
-# ═══════════════════════════════════════════════════════════════════════════
 
 def cmd_preflight(args):
-    """Muestra diagnóstico de hardware y prerequisitos del nodo."""
     report = run_preflight()
     if getattr(args, "json", False):
         print(json.dumps(report, indent=2))
@@ -2293,7 +2099,6 @@ def cmd_preflight(args):
 
 
 def cmd_enroll(args):
-    """Enrola el agente con un token de un solo uso."""
     server = args.server
     token = args.token
     hostname = socket.gethostname()
@@ -2354,7 +2159,6 @@ def _build_owner_policy(node_class: str, schedule_spec: str, idle_seconds: int) 
 
 
 def cmd_run(args):
-    """Ejecuta el loop del agente."""
     if not CONFIG_FILE.exists():
         print(f"Error: no config found at {CONFIG_FILE}", file=sys.stderr)
         print("Run 'nubecita-agent enroll' first.", file=sys.stderr)
@@ -2415,14 +2219,12 @@ def cmd_run(args):
 
 
 def cmd_pause_now(args):
-    """W6.1: Marca que el dueño está usando la máquina."""
     flag = ManualFlag()
     flag.pause()
     print("Owner flag activado — el agente reportará owner_active=True")
 
 
 def cmd_resume_now(args):
-    """W6.1: Marca que el dueño dejó de usar la máquina."""
     flag = ManualFlag()
     flag.resume()
     print("Owner flag desactivado — el agente reportará owner_active=False")
@@ -2433,11 +2235,9 @@ def main():
                                      description="Agente para nubecita")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    # preflight
     p_pre = subparsers.add_parser("preflight", help="Verificar capacidades del host")
     p_pre.add_argument("--json", action="store_true", help="Salida JSON")
 
-    # setup-gpu
     p_gpu = subparsers.add_parser(
         "setup-gpu", help="Detectar y preparar GPUs NVIDIA para VMs (IOMMU/VFIO)"
     )
@@ -2449,7 +2249,6 @@ def main():
         help="Aplicar aunque la NVIDIA maneje el monitor (el equipo puede quedar sin video local)",
     )
 
-    # enroll
     p_enroll = subparsers.add_parser("enroll", help="Enrolar el agente")
     p_enroll.add_argument("--server", required=True, help="URL del servidor nubecita")
     p_enroll.add_argument("--token", required=True, help="Token de enrolamiento")
@@ -2464,7 +2263,6 @@ def main():
                           help="Segundos de inactividad antes de habilitar VMs en modo shared")
     p_enroll.add_argument("--no-tunnel", action="store_true", help="Desactivar túnel SSH saliente")
 
-    # run
     p_run = subparsers.add_parser("run", help="Ejecutar el agente")
     p_run.add_argument("--server", help="URL del servidor (override de config)")
     p_run.add_argument("--runtime", choices=["auto", "fake", "qemu"], help="Runtime a usar")
@@ -2477,24 +2275,18 @@ def main():
                        help="Override idle seconds")
     p_run.add_argument("--no-tunnel", action="store_true", help="Desactivar túnel SSH saliente")
 
-    # W6.1: pause-now / resume-now
     subparsers.add_parser("pause-now", help="Indicar que el dueño está usando la máquina")
     subparsers.add_parser("resume-now", help="Indicar que el dueño dejó de usar la máquina")
 
     args = parser.parse_args()
 
-    if args.command == "preflight":
-        cmd_preflight(args)
+    handlers = {"preflight": cmd_preflight, "enroll": cmd_enroll, "run": cmd_run,
+                "pause-now": cmd_pause_now, "resume-now": cmd_resume_now}
+    fn = handlers.get(args.command)
+    if fn:
+        fn(args)
     elif args.command == "setup-gpu":
         sys.exit(cmd_setup_gpu(args))
-    elif args.command == "enroll":
-        cmd_enroll(args)
-    elif args.command == "run":
-        cmd_run(args)
-    elif args.command == "pause-now":
-        cmd_pause_now(args)
-    elif args.command == "resume-now":
-        cmd_resume_now(args)
 
 
 if __name__ == "__main__":

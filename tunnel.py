@@ -1,10 +1,3 @@
-"""Reverse TCP-over-WebSocket tunnel manager for nubecita agents (F2 NAT traversal).
-
-Allows an enrolled agent behind NAT/CGNAT to open a single outbound WebSocket
-connection to `/agent/tunnel` (zero open ports on the agent machine). The
-control plane binds ephemeral loopback ports on `127.0.0.1` per `(node_id,
-remote_port)` and multiplexes SSH/TCP streams over the WebSocket.
-"""
 from __future__ import annotations
 
 import asyncio
@@ -18,8 +11,6 @@ log = logging.getLogger("nubecita.tunnel")
 
 
 class TunnelSession:
-    """Multiplexed reverse tunnel session for one authenticated agent node."""
-
     def __init__(self, node_id: str, ws: Any, loop: asyncio.AbstractEventLoop):
         self.node_id = node_id
         self.ws = ws
@@ -94,7 +85,7 @@ class TunnelSession:
                     break
                 b64 = base64.b64encode(chunk).decode("ascii")
                 await self._send({"t": "data", "s": sid, "b": b64})
-            # Wait for remote half-close / close so server-to-client responses finish draining
+            # Esperar cierre medio/remoto para que drenen las respuestas
             if not self._closed:
                 try:
                     await asyncio.wait_for(done_ev.wait(), timeout=30.0)
@@ -205,8 +196,6 @@ class TunnelSession:
 
 
 class TunnelManager:
-    """Registry of active agent reverse tunnels on the control plane."""
-
     def __init__(self):
         self._sessions: dict[str, TunnelSession] = {}
         self._loop: Optional[asyncio.AbstractEventLoop] = None
@@ -250,7 +239,7 @@ class TunnelManager:
         if self._loop is None or self._loop.is_closed():
             return None
         if threading.get_ident() == self._loop_thread_id:
-            # Should not block the event loop thread; callers on loop should await ensure_forward()
+            # No bloquear el hilo del event loop; los llamadores del loop deben await ensure_forward()
             return None
         fut = asyncio.run_coroutine_threadsafe(sess.ensure_forward(remote_port), self._loop)
         return fut.result(timeout=5.0)

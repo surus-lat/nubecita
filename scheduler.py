@@ -1,29 +1,9 @@
-"""Scheduler de placement de nubecita.
-
-Principio de UX: el usuario pide recursos (cpu, ram, disco, gpu opcional) y
-nunca elige nodo. Este modulo decide DONDE nace el recurso.
-
-Modulo puro: no toca DB, red ni FastAPI. app.py arma los candidatos (filas de
-`nodes` + asignado del ledger) y llama a `schedule()`. Asi se testea sin
-levantar la app (test_scheduler.py).
-
-Dos etapas:
-  1. Filtros duros: el nodo PUEDE alojar el pedido.
-  2. Score: entre los que pueden, el MEJOR (menor tupla gana).
-
-Labels por nodo (nodes.labels_json, todas opcionales):
-  class  = dedicated (default) | shared   -> shared = PC con duenio (aula,
-           workstation); solo recibe pedidos interrumpibles.
-  origin = local (default) | federated    -> federated = capacidad de otra
-           nubecita; se usa solo si no hay lugar local.
-"""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Iterable, Optional
 
-# Ratio de ocupacion asumido para nodos sin capacidad declarada (legacy pve-1
-# con capacity_* NULL). Neutro: ni gana siempre ni pierde siempre.
+# Ocupacion asumida para nodos sin capacidad declarada (legacy pve-1 NULL)
 UNKNOWN_CAPACITY_RATIO = 0.5
 
 
@@ -47,9 +27,9 @@ def _parse_cc(val: str) -> tuple[int, ...]:
 
 @dataclass
 class Candidate:
-    node: dict                       # fila de `nodes` (dict)
-    assigned: dict                   # {"cpu","ram_mb","disk_gb"} del ledger
-    implemented: bool = True         # el provider del kind esta operativo
+    node: dict
+    assigned: dict
+    implemented: bool = True
     free_gpus: Optional[int] = None  # None = desconocido (lo resuelve el claim)
     labels: dict = field(default_factory=dict)
 
@@ -57,13 +37,12 @@ class Candidate:
 @dataclass
 class Decision:
     node: Optional[dict]
-    rejected: list                   # [(node_id, motivo)] para debug/admin
+    rejected: list  # [(node_id, motivo)] para debug/admin
     score: Optional[tuple] = None
 
 
 class NoNodeAvailable(Exception):
-    """status_code: 503 si no hay nodos operativos, 409 si los hay pero
-    ninguno tiene lugar para el pedido."""
+    """503 si no hay nodos operativos; 409 si los hay pero ninguno tiene lugar."""
 
     def __init__(self, status_code: int, detail: str, rejected: list):
         super().__init__(detail)
@@ -88,7 +67,6 @@ def hard_filter(c: Candidate, req: Request) -> Optional[str]:
         return f"status {n.get('status')}"
     if not c.implemented:
         return f"provider {n.get('kind')} no operativo"
-    # W7: nodos federados (origin=federated) solo reciben pedidos interrumpibles
     if c.labels.get("origin") == "federated" and not req.interruptible:
         return "nodo federado: solo pedidos interrumpibles"
     if c.labels.get("class", "dedicated") == "shared" and not req.interruptible:
@@ -108,7 +86,6 @@ def hard_filter(c: Candidate, req: Request) -> Optional[str]:
 
 
 def _ratio(c: Candidate, req: Request) -> float:
-    """Ocupacion maxima (cpu/ram/disco) que tendria el nodo tras el pedido."""
     ratios = []
     for key, cap_col, _ in _CAP_FIELDS:
         cap = c.node.get(cap_col)
@@ -118,13 +95,7 @@ def _ratio(c: Candidate, req: Request) -> float:
 
 
 def score(c: Candidate, req: Request) -> tuple:
-    """Menor es mejor. Orden de prioridad:
-      1. capacidad propia antes que federada
-      2. nodo dedicado antes que compartido (no interrumpir al pedido)
-      3. si NO pide GPU, preferir nodos sin GPU (no gastar GPUs en CPU-only)
-      4. menor ocupacion tras el placement (balanceo)
-      5. id (desempate estable)
-    """
+    """Menor es mejor: (federada, compartido, desperdicia GPU, ocupacion, id)."""
     federated = c.labels.get("origin", "local") == "federated"
     shared = c.labels.get("class", "dedicated") == "shared"
     has_gpu = bool(c.node.get("gpus")) or bool(c.free_gpus)
@@ -147,8 +118,7 @@ def schedule(cands: Iterable[Candidate], req: Request) -> Decision:
                        if c.node.get("status") == "online" and c.implemented]
         if not operational:
             raise NoNodeAvailable(503, "no hay nodos operativos en el cloud", rejected)
-        # Mismo mensaje que el _capacity_check historico cuando hay un solo
-        # nodo: el front ya muestra ese texto.
+        # Mismo mensaje que el _capacity_check historico cuando hay un solo nodo
         detail = rejected[0][1] if len(rejected) == 1 else (
             "ningun nodo tiene lugar para este pedido: "
             + "; ".join(f"{nid}: {why}" for nid, why in rejected))

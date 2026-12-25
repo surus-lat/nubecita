@@ -673,6 +673,11 @@ async def credit_billing_loop():
             with db() as c:
                 rows = c.execute("SELECT * FROM resources WHERE kind IN ('vm','container','ai_endpoint') AND status='running'").fetchall()
             for r in rows:
+                managed_hpc = str(r["managed_by"]) if "managed_by" in r.keys() else ""
+                if r["kind"] == "vm" and managed_hpc.startswith("hpc:"):
+                    # Clústeres HPC: se factura POR JOB (hold+refund en
+                    # hpc_backend), no por uptime de la VM soporte.
+                    continue
                 ref_key = f"{r['kind']}:{r['ref_id']}"
                 with db() as c:
                     last = c.execute("SELECT last_billed_at FROM credit_billing WHERE ref_key=?", (ref_key,)).fetchone()
@@ -5783,7 +5788,8 @@ async def _provision_vm_from_job(job: dict, payload: dict, owner: str = None):
     result = await _provision_vm_bg(client_id, vmid, name, ip, host_id, is_gpu, mapping_id, BodyProxy(),
                           {"id": node_id}, can_commit=can_commit,
                           ai_endpoint_id=payload.get("ai_endpoint_id", ""),
-                          managed_by=payload.get("managed_by", ""))
+                          managed_by=payload.get("managed_by", ""),
+                          hpc_user_data=payload.get("hpc_user_data", ""))
     if result.get("status") == "failed":
         raise RuntimeError(
             f"provisioning falló (vmid {vmid}): el worker cerró el ciclo en "
@@ -6448,8 +6454,9 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
         raise HTTPException(422, _SSH_KEY_ERR)
     is_gpu = bool(body.gpu)
     is_managed_ai = _managed_by_from_context().startswith("ai:")
-    # Los AI endpoints siempre corren en QEMU (aunque su imagen no pida GPU).
-    is_qemu_vm = is_gpu or is_managed_ai
+    is_managed_hpc = _managed_by_from_context().startswith("hpc:")
+    # Los AI endpoints y las VMs de clústeres HPC siempre corren en QEMU.
+    is_qemu_vm = is_gpu or is_managed_ai or is_managed_hpc
     # GPU y AI usan el template QEMU de 8G: no se puede achicar el disco.
     if is_qemu_vm and body.disk_gb < 8:
         raise HTTPException(400, "las VMs con GPU o AI endpoints arrancan desde un template de 8GB "
@@ -6641,6 +6648,7 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
                                 "ssh_keys": _normalize_ssh_keys(getattr(body, "ssh_keys", None)),
                                 "managed_by": _managed_by_from_context(),
                                 "ai_endpoint_id": (AI_VM_CONTEXT.get() or {}).get("ai_endpoint_id", ""),
+                                "hpc_user_data": (AI_VM_CONTEXT.get() or {}).get("hpc_user_data", ""),
                             }
                         )
                         inserted = True
@@ -6697,7 +6705,8 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
 async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
                            host_id: str, is_gpu: bool, mapping_id: str, body: VMCreate,
                            node: dict = None, can_commit: callable = None,
-                           ai_endpoint_id: str = "", managed_by: str = ""):
+                           ai_endpoint_id: str = "", managed_by: str = "",
+                           hpc_user_data: str = ""):
     """Trabajo real de la creación (background). Actualiza status en el ledger:
     'provisioning' → 'running' | 'failed'. W2.5: recibe el nodo.
 
@@ -6711,6 +6720,13 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
     with db() as c:
         row = c.execute("SELECT ssh_key FROM users WHERE username=?", (client_id,)).fetchone()
     client = {"id": client_id, "ssh_key": row[0] if row else None}
+    if str(managed_by or "").startswith("hpc:"):
+        # Clúster HPC: registrar la IP para que el worker aplique slurm.conf.
+        try:
+            import hpc_backend as _hpcb
+            _hpcb.note_vm_ip(vmid, ip)
+        except Exception:
+            log.exception("hpc: no se pudo registrar IP de VM %s", vmid)
     # W2.5: si no se pasó node, leer del ledger
     if node is None:
         with db() as c:
@@ -6743,6 +6759,7 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
                 node_id=node["id"],
                 template_vid=int((ai_bootstrap or {}).get("template_vmid", 0) or 0),
                 user_data=((ai_bootstrap or {}).get("user_data", "")
+                           or hpc_user_data
                            or ("" if ai_endpoint_id else _gpu_cloudinit_user_data())),
             )
             try:
@@ -6882,6 +6899,8 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
                     spec["user_data"] = ai_bootstrap["user_data"]
                     spec["engine_port"] = int(ai_bootstrap["port"])
                     spec["engine_host_port"] = ai_backend._vm_engine_host_port(vmid)
+                elif hpc_user_data:
+                    spec["user_data"] = hpc_user_data
                 try:
                     result = await drv.create_vm(spec)
                     observed = result.get("status", "running")
@@ -7137,8 +7156,19 @@ def _guard_ai_managed_vm(vmid: int, client: dict, *, not_found: bool = False):
     internas del backend AI la saltan con el marcador '_ai_internal'.
     not_found=True la convierte en 404 (GET /vm/{id}: anti-enumeracion,
     igual que una VM inexistente)."""
-    if client.get("_ai_internal"):
+    if client.get("_ai_internal") or client.get("_hpc_internal"):
         return
+    with db() as c:
+        rh = c.execute(
+            "SELECT managed_by FROM resources WHERE client_id=? AND kind='vm' "
+            "AND ref_id=? AND status NOT IN ('deleted','failed') "
+            "AND COALESCE(managed_by,'') LIKE 'hpc:%' LIMIT 1",
+            (client["id"], str(vmid))).fetchone()
+    if rh:
+        if not_found:
+            raise HTTPException(404, "VM no encontrada")
+        raise HTTPException(422, f"la VM {vmid} pertenece a un clúster HPC: "
+                                 f"operala con /hpc/clusters (start · stop · DELETE)")
     r = _ai_managed_vm_row(vmid, client["id"])
     if not r:
         return
@@ -7162,7 +7192,8 @@ def list_vms(request: Request, response: Response,
                 FROM resources r
                 LEFT JOIN nodes n ON n.id = r.node_id
                 WHERE r.client_id=? AND r.kind='vm' AND r.status NOT IN ({hidden})
-                AND COALESCE(r.managed_by,'') NOT LIKE 'ai:%'""",
+                AND COALESCE(r.managed_by,'') NOT LIKE 'ai:%'
+                AND COALESCE(r.managed_by,'') NOT LIKE 'hpc:%'""",
             (client["id"],)
         ).fetchall()
     out = []
@@ -10588,3 +10619,8 @@ async def _start_background_loops():
 import sys as _sys
 ai_endpoints_backend.install(_sys.modules[__name__])
 ai_warm_pool.install(_sys.modules[__name__])
+
+# HPC/Slurm: clústeres por usuario con interfaz REST (sin CLI de Slurm).
+# Ver hpc_backend.py y docs/hpc-slurm.md.
+import hpc_backend
+hpc_backend.install(_sys.modules[__name__])

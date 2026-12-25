@@ -73,9 +73,10 @@ canceled | preempted`, con timestamps por etapa (`created_at`, `started_at`,
 
 ## Superficies
 
-- **Consola** (`web/index.html`, tab **HPC**): crear clúster, cards con
-  estado, submit de jobs batch/interactivos, tabla de jobs con créditos
-  hold/cargo/reembolso, cancel, y visor de logs. Poll 5s.
+- **Consola** (`web/index.html`, pestaña **Computo** — el mismo sector que
+  VMs y servicios): crear clúster, cards con estado, submit de jobs
+  batch/interactivos, tabla de jobs con créditos hold/cargo/reembolso,
+  cancel, y visor de logs. Poll 5s.
 - **CLI** (`cli/nubecita.py`): `nubecita hpc {clusters,create,status,submit,
   jobs,job,logs,cancel,delete,limits}` — p. ej.
   `nubecita hpc submit hc-abc123 --script train.py --gpus 1 --walltime 7200`.
@@ -100,7 +101,9 @@ canceled | preempted`, con timestamps por etapa (`created_at`, `started_at`,
   `NUBECITA_SLURM_SHIM_PORT` (7625).
 - La VM genérica `/vm/{id}` **no** opera VMs HPC (422 con puntero a
   `/hpc/clusters`); tampoco aparecen en `GET /vm`.
-- Tests: `tests/test_hpc_backend.py` (13 casos, `MemorySlurmBridge`).
+- Tests: `tests/test_hpc_backend.py` (13 casos, `MemorySlurmBridge`) y
+  `tests/test_hpc_console_e2e.py` (8 casos: wiring de la pestaña Computo,
+  JS puro con Node y el recorrido completo que hace la consola).
 
 ## Backlog (fase 2+)
 

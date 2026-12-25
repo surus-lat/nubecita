@@ -93,7 +93,7 @@ class MemorySlurmBridge:
         self._lock = threading.Lock()
         self._next_id = 1000
         self.jobs: dict[int, dict] = {}
-        self.logs: dict[int, str] = {}
+        self.logs_text: dict[int, str] = {}   # no "logs": sombreaba al método logs()
         self.nodes_list: list[dict] = []
         self.configs_applied: list[dict] = []
         self.submits: list[dict] = []
@@ -116,7 +116,7 @@ class MemorySlurmBridge:
             jid = self._next_id
             self.jobs[jid] = {"state": "PENDING", "exit_code": "",
                               "nodes": "", "reason": ""}
-            self.logs[jid] = f"[demo] job {spec.get('job_id')} aceptado"
+            self.logs_text[jid] = f"[demo] job {spec.get('job_id')} aceptado"
             self.submits.append(dict(spec))
             return {"slurm_job_id": jid, "state": "queued"}
 
@@ -134,7 +134,7 @@ class MemorySlurmBridge:
             return {"ok": True}
 
     def logs(self, slurm_job_id: int, tail: int = 200) -> dict:
-        text = self.logs.get(int(slurm_job_id), "")
+        text = self.logs_text.get(int(slurm_job_id), "")
         return {"text": "\n".join(text.splitlines()[-tail:]), "path": "memory"}
 
     def nodes(self) -> list[dict]:

@@ -704,8 +704,13 @@ async def _cancel_job_impl(job_id: str, client: dict) -> dict:
 
 async def _logs_impl(job_id: str, client: dict, tail: int = 200) -> dict:
     job = _get_job(job_id, client)
-    cluster = _get_cluster(job["cluster_id"], client)
-    if cluster["status"] in ("deleted", "deleting"):
+    # OJO: para logs, un clúster borrado NO es 404 sino 410 logs_gone
+    # (promesa de la consola y de docs/hpc-slurm.md). _get_cluster filtraría
+    # los estados terminales, así que leemos la fila directamente.
+    with _app().db() as c:
+        crow = c.execute("SELECT * FROM hpc_clusters WHERE id=?",
+                         (job["cluster_id"],)).fetchone()
+    if crow is None or crow["status"] in ("deleted", "deleting"):
         raise HTTPException(410, {
             "code": "logs_gone",
             "detail": "los logs viven en las VMs del clúster y desaparecen "
@@ -715,7 +720,7 @@ async def _logs_impl(job_id: str, client: dict, tail: int = 200) -> dict:
     if not job["slurm_job_id"]:
         raise HTTPException(404, "el job todavía no se envió a Slurm")
     try:
-        r = _bridge_for(cluster).logs(job["slurm_job_id"], tail=tail)
+        r = _bridge_for(dict(crow)).logs(job["slurm_job_id"], tail=tail)
     except SlurmBridgeError as e:
         if e.status_code == 404:
             raise HTTPException(404, "log aún no disponible")

@@ -983,8 +983,7 @@ const ICO={
 const CLIENT_NAV=[
   {k:"res",lbl:"Resumen",icon:"dash",hint:"Salud y uso de tus unidades"},
   {k:"ai",lbl:"AI nodes",icon:"ai",hint:"Modelos publicados como API"},
-  {k:"hpc",lbl:"HPC",icon:"vm",hint:"Clústeres Slurm: training, RL, datasets"},
-  {k:"vms",lbl:"VMs y servicios",icon:"vm",hint:"Creá y gestioná tus recursos"},
+  {k:"vms",lbl:"Computo",icon:"vm",hint:"VMs, servicios y clústeres Slurm"},
   {k:"credits",lbl:"Costos y créditos",icon:"coin",hint:"Consumo de los últimos 30 días"},
   {k:"api",lbl:"API y tokens",icon:"api",hint:"Integración y credenciales"},
   {k:"cfg",lbl:"Cuenta",icon:"user",hint:"SSH y claves"},
@@ -1260,14 +1259,14 @@ async function renderClient(){
    La navegación vive en el sidebar (#navList, módulo NAV); clientTab elige
    el pane visible y dispara el render lazy de cada sección. */
 let clientTab="res";
-const CLIENT_PANES=[["res","#clResPane"],["vms","#clVmsPane"],["ai","#clAiPane"],["hpc","#clHpcPane"],
+const CLIENT_PANES=[["res","#clResPane"],["vms","#clVmsPane"],["ai","#clAiPane"],
                     ["credits","#clCreditsPane"],
                     ["cfg","#clCfgPane"],["api","#clApiPane"],["bugs","#clBugsPane"]];
 function setClientTab(t){
   clientTab=t;
   for(const [k,sel] of CLIENT_PANES){const el=$(sel);if(el)el.style.display=k===t?"":"none";}
   if(t==="ai"){aiRender();aiStartStatusPoll();}else{aiStopStatusPoll();}
-  if(t==="hpc"){hpcRender();hpcStartPoll();}else{hpcStopPoll();hpcSel=null;const _d=$("#hpcDetail");if(_d)_d.style.display="none";}
+  if(t==="vms"){hpcRender();hpcStartPoll();}else{hpcStopPoll();hpcSel=null;const _d=$("#hpcDetail");if(_d)_d.style.display="none";}
   if(t==="credits")renderCredits();
   if(t==="cfg")renderCfg();
   if(t==="api")renderApi();
@@ -1352,6 +1351,18 @@ function clientHtml(){
       </div>
       <div class="filt" id="svFilt"></div>
       <div id="svcs" data-err="svcs"></div>
+
+      <div class="main-topbar" style="margin-top:24px">
+        <h2>Clústeres HPC (Slurm)</h2>
+        <div class="topbar-actions">
+          <button class="ghost" onclick="hpcRender()" aria-label="Actualizar HPC">Actualizar</button>
+          <button onclick="hpcOpenCreate()">+ Crear clúster</button>
+        </div>
+      </div>
+      <p class="muted" style="margin:0 0 4px;font-size:12px">Tu propio clúster Slurm para training, RL, finetuning y datasets: enviás jobs batch o interactivos sin usar la CLI de Slurm. Facturación por job (se reserva el walltime y se reembolsa lo no usado). ⚠ Los logs viven dentro del clúster y desaparecen al borrarlo.</p>
+      <div id="hpcCreateWrap" style="display:none"></div>
+      <div id="hpcRoot" aria-live="polite"><div class="card">Cargando clústeres…</div></div>
+      <div id="hpcDetail" style="display:none"></div>
     </div>
     <div id="clAiPane" style="display:none">
       <div class="main-topbar">
@@ -1364,19 +1375,6 @@ function clientHtml(){
       <div id="aiRoot" aria-live="polite" aria-busy="true">
         <div class="ai-load-error">Cargando modelos y endpoints…</div>
       </div>
-    </div>
-    <div id="clHpcPane" style="display:none">
-      <div class="main-topbar">
-        <h2>Clústeres HPC (Slurm)</h2>
-        <div class="topbar-actions">
-          <button class="ghost" onclick="hpcRender()" aria-label="Actualizar HPC">Actualizar</button>
-          <button onclick="hpcOpenCreate()">+ Crear clúster</button>
-        </div>
-      </div>
-      <p class="muted" style="margin:0 12px 4px;font-size:12px">Tu propio clúster Slurm: enviás jobs batch o interactivos por API/consola, sin usar la CLI de Slurm. Facturación por job (se reserva el walltime y se reembolsa lo no usado). ⚠ Los logs viven dentro del clúster y desaparecen al borrarlo.</p>
-      <div id="hpcCreateWrap" style="display:none;margin:0 12px"></div>
-      <div id="hpcRoot" aria-live="polite" style="margin:0 12px"><div class="card">Cargando clústeres…</div></div>
-      <div id="hpcDetail" style="display:none;margin:0 12px"></div>
     </div>
     <div id="clCreditsPane" style="display:none"></div>
     <div id="clCfgPane" style="display:none"></div>
@@ -3154,7 +3152,9 @@ async function sendBugReply(tid,btn){
 }
 /* ═══ HPC (clústeres Slurm por usuario) ═══
    Consola sobre la API REST /hpc/* — el usuario nunca toca la CLI de Slurm.
+   Vive dentro de la pestaña "Computo" (mismo sector que VMs y servicios).
    Estados: queued→provisioning→running→succeeded|failed|canceled|preempted */
+/* HPC_TESTABLE_BEGIN */
 const HPC_PILL={provisioning:"provisioning",running:"running",stopped:"stopped",
                 failed:"deleted",deleting:"provisioning",deleted:"other",
                 queued:"provisioning",succeeded:"running",canceled:"other",
@@ -3297,6 +3297,7 @@ async function hpcShowLogs(jid){
     box.innerHTML=`<pre class="codebox" style="max-height:260px;overflow:auto;margin-top:8px">${esc(d.text||"(vacío)")}</pre>`;
   }catch(e){box.innerHTML=`<p style="color:var(--bad);font-size:12px">${esc(e.message)}</p>`;}
 }
+/* HPC_TESTABLE_END */
 /* ── boot ── */
 (async()=>{
   try{const b=await fetch("/api/brand");const d=await b.json();if(d&&d.domain)brand=d;}catch(e){}

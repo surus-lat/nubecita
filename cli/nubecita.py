@@ -191,8 +191,6 @@ def cmd_res_create(args: argparse.Namespace) -> int:
     return 0 if code in (200, 201) else 1
 
 
-# ── HPC: clústeres Slurm por usuario (la API REST reemplaza la CLI de Slurm) ──
-
 def _hpc(server: str, token: str, method: str, path: str,
          body: Optional[dict] = None) -> int:
     code, data = _http_json(method, f"{server}{path}", body=body, token=token)
@@ -326,7 +324,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_rc.add_argument("--reason", default="")
     p_rc.set_defaults(func=cmd_res_create)
 
-    # ── HPC (Slurm gestionado; el token necesita scope "hpc") ──
     p_hpc = sub.add_parser("hpc", help="Clústeres HPC (Slurm) por usuario")
     hpc_sub = p_hpc.add_subparsers(dest="hpc_cmd", required=True)
 

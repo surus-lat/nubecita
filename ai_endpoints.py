@@ -1,21 +1,3 @@
-#!/usr/bin/env python3
-"""AI endpoints: manifiesto de imágenes autocontenidas y helpers puros.
-
-Un AI endpoint es una imagen OCI autocontenida (motor + modelo) que se despliega
-como API OpenAI-compatible en un nodo de nubecita.  Este módulo concentra lo que
-se puede probar sin FastAPI ni Docker:
-
-* lectura/validación del manifiesto del registro local;
-* paths seguros dentro del registry;
-* nombres/ids y URLs públicas estables;
-* generación/verificación de API keys por endpoint.
-
-El registro inicial es un directorio local.  Se admite un catálogo raíz
-``manifest.json`` con ``{"images": [...]}`` y también un ``manifest.json`` por
-subdirectorio.  Los artefactos (tar de ``docker save``) se referencian relativos
-al registry.  No se asume un registry OCI: eso queda en el backlog.
-"""
-
 from __future__ import annotations
 
 import hashlib
@@ -35,27 +17,15 @@ _NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,40}[a-z0-9]$")
 _IMAGE_RE = re.compile(r"^[a-z0-9][a-z0-9._/:@-]{0,254}$")
 _SHA256_RE = re.compile(r"^[a-f0-9]{64}$")
 
-
 class ManifestError(ValueError):
-    """Error de validación del manifiesto de una imagen."""
+    pass
 
-
-# Param -> flag del engine. Solo se aceptan parámetros Known; el manifiesto
-# no puede inventar flags que el backend no sepa validar/inyectar.
 ENGINE_PARAM_FLAGS = {
     "max_context": "--max-context",
     "max_running": "--max-running",
 }
 
-
 def _parse_limits(image_id: str, raw: Any) -> dict[str, dict[str, int]]:
-    """Valida el bloque `limits` del manifiesto.
-
-    Forma: {"max_context": {"min": 8192, "max": 131072, "default": 131072}}.
-    Solo parámetros en ENGINE_PARAM_FLAGS; min/max/default son enteros positivos
-    con min <= default <= max. Un bloque inválido rompe el catálogo (fail-fast):
-    mejor un manifiesto que no carga que límites silenciosamente mal.
-    """
     if raw is None:
         return {}
     if not isinstance(raw, dict):
@@ -82,13 +52,7 @@ def _parse_limits(image_id: str, raw: Any) -> dict[str, dict[str, int]]:
         out[key] = {"min": lo, "max": hi, "default": dflt}
     return out
 
-
 def apply_engine_params(spec: "ImageSpec", params: dict[str, int]) -> "ImageSpec":
-    """Devuelve una copia de spec con sus flags de engine ajustados.
-
-    Reemplaza el valor del flag si ya está en command; si no, lo agrega al
-    final. Los keys deben venir ya validados (ver validate_engine_params).
-    """
     import dataclasses
     cmd = list(spec.command or [])
     for key, value in params.items():
@@ -101,11 +65,7 @@ def apply_engine_params(spec: "ImageSpec", params: dict[str, int]) -> "ImageSpec
             cmd.extend([flag, str(value)])
     return dataclasses.replace(spec, command=cmd)
 
-
 def validate_engine_params(spec: "ImageSpec", params: Any) -> dict[str, int]:
-    """Valida engine_params contra los limits del spec. Devuelve el dict
-    normalizado (vacío si no se pidió nada). Lanza ValueError con mensaje
-    accionable si algo está fuera de rango o no está permitido."""
     if params in (None, {}, []):
         return {}
     if not isinstance(params, dict):
@@ -132,13 +92,10 @@ def validate_engine_params(spec: "ImageSpec", params: Any) -> dict[str, int]:
         out[key] = value
     return out
 
-
 def slug_endpoint_name(value: str) -> str:
-    """Normaliza un nombre de endpoint para usarlo en DNS/path."""
     name = re.sub(r"[^a-z0-9-]+", "-", (value or "").lower()).strip("-")
     name = re.sub(r"-{2,}", "-", name)
     return name[:42].strip("-")
-
 
 def _int(value: Any, default: int, field_name: str, minimum: int = 0) -> int:
     if value is None:
@@ -151,9 +108,7 @@ def _int(value: Any, default: int, field_name: str, minimum: int = 0) -> int:
         raise ManifestError(f"{field_name}: debe ser >= {minimum}")
     return out
 
-
 def _safe_artifact(root: Path, artifact: str) -> Path:
-    """Resuelve un artefacto sin permitir escape del registry (incluye symlink)."""
     p = (root / artifact).resolve()
     try:
         p.relative_to(root.resolve())
@@ -161,11 +116,8 @@ def _safe_artifact(root: Path, artifact: str) -> Path:
         raise ManifestError("artifact: debe estar dentro del registry")
     return p
 
-
 @dataclass(frozen=True)
 class ImageSpec:
-    """Imagen desplegable, ya validada."""
-
     id: str
     name: str
     image: str
@@ -184,10 +136,6 @@ class ImageSpec:
     sha256: Optional[str] = None
     env: dict[str, str] = field(default_factory=dict)
     command: Optional[list[str]] = None
-    # Parámetros de engine ajustables por el usuario al desplegar, con sus
-    # límites sanos: {"max_context": {"min": 8192, "max": 131072, "default": 131072}, ...}.
-    # Vacío = la imagen no acepta parámetros. El frontend lee esto para renderizar
-    # los controles; el backend valida contra los mismos límites.
     limits: dict[str, dict[str, int]] = field(default_factory=dict)
     autostop_minutes: int = 0
     visibility: str = "public"
@@ -271,9 +219,6 @@ class ImageSpec:
             if not _SHA256_RE.match(sha256):
                 raise ManifestError(f"{image_id}: sha256 inválido")
         if artifact and not sha256:
-            # Integridad obligatoria cuando hay artifact: sin sha256, un tar
-            # corrupto (corte + reanudación con curl -C -) pasa desapercibido
-            # hasta docker load (deuda 19/12). Las imágenes actuales la cumplen.
             raise ManifestError(
                 f"{image_id}: artifact requiere sha256 (integridad del artefacto obligatoria)"
             )
@@ -318,7 +263,6 @@ class ImageSpec:
         return _safe_artifact(root, self.artifact)
 
     def public(self) -> dict:
-        """Vista de catálogo para clientes: sin paths internos ni secretos."""
         return {
             "id": self.id,
             "name": self.name,
@@ -343,10 +287,7 @@ class ImageSpec:
             "limits": self.limits,
         }
 
-
 class ImageRegistry:
-    """Catálogo inmutable leído del directorio local en cada operación."""
-
     def __init__(self, root: str | os.PathLike[str], images: Iterable[ImageSpec] = ()):
         self.root = Path(root)
         self.images = {s.id: s for s in images}
@@ -411,43 +352,25 @@ class ImageRegistry:
     def public(self) -> list[dict]:
         return [self.images[k].public() for k in sorted(self.images)]
 
-
 def new_api_key() -> str:
-    """API key opaca; se muestra una vez. No codifica datos del endpoint."""
     return "nbai_" + secrets.token_urlsafe(32)
-
 
 def hash_api_key(key: str) -> str:
     return hashlib.sha256(key.encode()).hexdigest()
 
-
 def api_key_matches(key: str, expected_hash: str) -> bool:
     return hmac.compare_digest(hash_api_key(key), expected_hash or "")
 
-
 def endpoint_org_slug(client_id: str) -> str:
-    """Slug DNS de la organización.
-
-    En esta versión cliente y organización comparten identidad (users.username).
-    Cuando exista un objeto organización independiente, sólo cambia este helper.
-    """
     slug = slug_endpoint_name(client_id)
     if not slug:
         raise ValueError("client_id no produce un subdominio válido")
     return slug
 
-
 def endpoint_public_url(cloud_domain: str, client_id: str, name: str = "") -> str:
-    """URL pública estable de la API OpenAI-compatible de una organización.
-
-    La API key identifica el endpoint; el path sólo contiene la versión y la
-    operación: https://<org>.nubecita.lat/ai/v1/responses.
-    """
     return f"https://{endpoint_org_slug(client_id)}.{cloud_domain}/ai/v1"
 
-
 def endpoint_hostname(request_headers: Any, cloud_domain: str) -> Optional[str]:
-    """Extrae la organización del Host: <org>.<cloud_domain>[:puerto]."""
     host = ""
     try:
         host = request_headers.get("host") or ""
@@ -458,11 +381,9 @@ def endpoint_hostname(request_headers: Any, cloud_domain: str) -> Optional[str]:
     if not host or not domain or not host.endswith("." + domain):
         return None
     prefix = host[: -(len(domain) + 1)]
-    # Sólo soportamos un label de organización, no subdominios anidados.
     if not prefix or "." in prefix:
         return None
     return prefix
-
 
 def validate_endpoint_name(name: str) -> str:
     name = (name or "").strip().lower()
@@ -472,7 +393,6 @@ def validate_endpoint_name(name: str) -> str:
             "empezando/terminando con alfanumérico"
         )
     return name
-
 
 def default_endpoint_name(image_id: str, suffix: str) -> str:
     base = slug_endpoint_name(image_id)[:33].strip("-") or "endpoint"

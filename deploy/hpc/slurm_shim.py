@@ -1,31 +1,7 @@
 #!/usr/bin/env python3
-"""nubecita-slurm-shim — envoltura HTTP fina sobre la CLI de Slurm.
-
-Vive DENTRO de las VMs del clúster HPC de nubecita (lo instala el
-cloud-init generado por hpc_backend).  La API REST de nubecita y la consola
-hablan Slurm a través de este shim: los usuarios/agentes nunca necesitan la
-CLI de Slurm ni SSH al clúster para operar (docs/hpc-slurm.md).
-
-Sólo stdlib (la VM destino es Ubuntu base).  Dos modos:
-
-  NUBECITA_SLURM_ROLE=controller   -> expone además jobs/logs/nodes
-  NUBECITA_SLURM_ROLE=compute      -> sólo /health y /config/apply
-
-Auth: header `X-Nubecita-Token` == NUBECITA_SLURM_TOKEN (si no está la env,
-se deshabilita el auth — sólo para desarrollo local).
-
-Endpoints (JSON):
-  GET  /health                 -> {ok, role, slurm_state, munge}
-  POST /config/apply           -> {slurm_conf, munge_key?, controller_ip?, gres_conf?}
-                                  escribe configs, (re)arranca servicios
-  POST /jobs/submit            -> {job_id, command, cpus, mem_mb, gpus,
-                                   walltime_s, nodelist?, interactive}
-                               -> {slurm_job_id, state, tmux_session?}
-  GET  /jobs/<slurm_job_id>    -> {state, exit_code, nodes, reason}
-  POST /jobs/<slurm_job_id>/cancel -> {ok}
-  GET  /jobs/<slurm_job_id>/logs?tail=N -> {text, path}
-  GET  /nodes                  -> [{name, state, cpus, free_cpus, mem_mb,
-                                   free_mem_mb, gpus}]   (sinfo)
+"""nubecita-slurm-shim: envoltura HTTP fina sobre la CLI de Slurm; corre en
+las VMs del clúster HPC (lo instala el cloud-init de hpc_backend). Solo stdlib.
+Ver docs/hpc-slurm.md.
 """
 from __future__ import annotations
 
@@ -56,14 +32,12 @@ SLURM_STATE_DIR = Path("/var/spool/slurm/state")
 SLURMD_SPOOL_DIR = Path("/var/spool/slurmd")
 SLURM_LOG_DIR = Path("/var/log/slurm")
 
-# cgroup.conf mínimo para TaskPlugin=task/cgroup + GRES de GPU.
 CGROUP_CONF_CONTENT = """CgroupAutomount=yes
 ConstrainCores=yes
 ConstrainRAMSpace=yes
 ConstrainDevices=yes
 """
 
-# Mapeo de estados de Slurm -> vocabulario de nubecita (docs/hpc-slurm.md §5).
 STATE_MAP = {
     "PENDING": "queued",
     "RUNNING": "running",
@@ -107,25 +81,25 @@ def _wait_active(unit: str, timeout: float = 10.0) -> str:
     return state
 
 
-def _scontrol_job(slurm_job_id: str) -> dict:
-    """scontrol show job -o => claves JobState=..., ExitCode=..., NodeList=..."""
-    r = _run(["scontrol", "show", "job", str(slurm_job_id), "-o"])
-    if r.returncode != 0:
-        detail = (r.stderr or "").strip()[:300]
-        # Un job inexistente/purgado es GONE; un controller caído/timeout es
-        # UNKNOWN para no dar por terminado un job que quizá sigue vivo.
-        if "invalid job id" in detail.lower() or "no jobs" in detail.lower():
-            return {"state": "GONE", "detail": detail}
-        return {"state": "UNKNOWN", "detail": detail}
+def _kv_fields(text: str) -> dict:
     fields = {}
-    for tok in re.findall(r"(\w+)=(\"[^\"]*\"|\S+)", r.stdout):
-        k, v = tok
+    for k, v in re.findall(r"(\w+)=(\"[^\"]*\"|\S+)", text):
         fields[k] = v.strip('"')
     return fields
 
 
+def _scontrol_job(slurm_job_id: str) -> dict:
+    r = _run(["scontrol", "show", "job", str(slurm_job_id), "-o"])
+    if r.returncode != 0:
+        detail = (r.stderr or "").strip()[:300]
+        # job inexistente => GONE; controller caído => UNKNOWN (no matar uno quizá vivo)
+        if "invalid job id" in detail.lower() or "no jobs" in detail.lower():
+            return {"state": "GONE", "detail": detail}
+        return {"state": "UNKNOWN", "detail": detail}
+    return _kv_fields(r.stdout)
+
+
 def _slurm_epoch(value: str) -> int:
-    """StartTime/EndTime de scontrol a epoch (Slurm los emite en localtime)."""
     value = (value or "").strip()
     if not value or value in ("Unknown", "None", "N/A", "0"):
         return 0
@@ -142,7 +116,6 @@ def _slurm_epoch(value: str) -> int:
 
 
 def _scontrol_state(fields: dict) -> dict:
-    """Normaliza una línea de `scontrol show job[s] -o`."""
     raw_state = (fields.get("JobState") or fields.get("State") or "").split()
     state = raw_state[0] if raw_state else ""
     return {
@@ -160,21 +133,12 @@ def _scontrol_state(fields: dict) -> dict:
 
 
 def _scontrol_job_by_name(job_name: str) -> dict:
-    """Recupera un job por JobName, incluso si ya no está en squeue.
-
-    Slurm conserva los jobs completados durante MinJobAge, así que esto nos
-    da el JobId y StartTime/EndTime aun para jobs que terminaron entre dos
-    polls. Sin esto, un job corto nunca observado en RUNNING se liquidaría
-    con runtime 0.
-    """
     name = job_name if job_name.startswith("nub-") else f"nub-{job_name}"
     r = _run(["scontrol", "show", "jobs", "--oneliner"])
     if r.returncode != 0:
         return {}
     for line in r.stdout.splitlines():
-        fields = {}
-        for k, v in re.findall(r"(\w+)=(\"[^\"]*\"|\S+)", line):
-            fields[k] = v.strip('"')
+        fields = _kv_fields(line)
         if fields.get("JobName", "").strip('"') == name:
             return _scontrol_state(fields)
     return {}
@@ -197,7 +161,6 @@ def _read_meta(path: Path) -> dict:
 
 
 def _load_meta(job_id: str = "", tmux_session: str = "") -> dict:
-    """Meta local por job_id; si no, por sesión tmux o escaneando el dir."""
     candidates = []
     if job_id:
         candidates.append(job_id)
@@ -228,7 +191,6 @@ def _find_meta_by_slurm_id(slurm_job_id: int) -> dict:
 
 
 def _exit_state(meta: dict) -> dict | None:
-    """Exit code escrito por el wrapper del job (tmux)."""
     exit_path = meta.get("exit_path") or ""
     if not exit_path:
         return None
@@ -244,13 +206,11 @@ def _exit_state(meta: dict) -> dict | None:
 
 
 def _clean_reason(value: str) -> str:
-    """squeue/scontrol usan "None" para "sin motivo"."""
     reason = (value or "").strip()
     return "" if reason in ("None", "None known", "(null)") else reason
 
 
 def _squeue_job(job_name: str) -> dict:
-    """Busca un job vivo por nombre; usado mientras no tengamos el id."""
     if not job_name:
         return {}
     name = job_name if job_name.startswith("nub-") else f"nub-{job_name}"
@@ -278,7 +238,6 @@ def _job_state(slurm_job_id: str, *, job_name: str = "",
         f = _scontrol_job(slurm_job_id)
         if f.get("state") not in ("GONE", "UNKNOWN"):
             return _scontrol_state(f)
-        # Sin información de scontrol: el marker/tmux manda antes que GONE.
         exited = _exit_state(meta)
         if exited:
             return exited
@@ -286,8 +245,6 @@ def _job_state(slurm_job_id: str, *, job_name: str = "",
             return f
     exited = _exit_state(meta)
     if exited:
-        # El exit file manda para el resultado; scontrol aporta JobId y
-        # StartTime/EndTime para liquidar con walltime real.
         final = _scontrol_job_by_name(job_name) if job_name else {}
         if final:
             final.setdefault("exit_code", exited["exit_code"])
@@ -298,8 +255,6 @@ def _job_state(slurm_job_id: str, *, job_name: str = "",
         queued = _squeue_job(job_name)
         if queued:
             return queued
-        # Sin allocation visible: puede estar arrancando o haber terminado.
-        # scontrol conserva MinJobAge segundos los jobs completados.
         final = _scontrol_job_by_name(job_name) if job_name else {}
         if final:
             return final
@@ -328,13 +283,7 @@ def _gpu_count(gres: str) -> str:
 
 
 def _sinfo_nodes() -> list[dict]:
-    """Nodos con -o (formatos estables), no -O (sólo nombres de campos).
-
-    %C es a/i/o/t (allocated/idle/other/total); las CPUs libres son las
-    idle. %e ya viene en MB. %G trae gres, p.ej. gpu:nvidia_a10:2.
-    """
-    # -N: un nodo por línea. Sin él sinfo agrupa nodos con el mismo estado
-    # y %N puede ser un rango tipo "cmp-[001-003]".
+    # %C=a/i/o/t (libres=idle); -N: sin él sinfo agrupa y %N sale rango.
     r = _run(["sinfo", "-N", "-h", "-o", "%N|%T|%c|%C|%m|%e|%G"])
     out = []
     if r.returncode == 0 and r.stdout.strip():
@@ -355,14 +304,11 @@ def _sinfo_nodes() -> list[dict]:
                 "gpus": _gpu_count(parts[6]),
             })
         return out
-    # Fallback para versiones/permisos donde sinfo no está disponible.
     r = _run(["scontrol", "show", "nodes", "--oneliner"])
     if r.returncode != 0:
         return []
     for line in r.stdout.splitlines():
-        fields = {}
-        for k, v in re.findall(r"(\w+)=(\"[^\"]*\"|\S+)", line):
-            fields[k] = v.strip('"')
+        fields = _kv_fields(line)
         name = fields.get("NodeName", "")
         if not name:
             continue
@@ -385,25 +331,12 @@ def _sinfo_nodes() -> list[dict]:
 
 
 def _slurm_time(seconds: int) -> str:
-    """walltime_s exacto en formato hours:minutes:seconds.
-
-    Slurm acepta segundos pero los redondea hacia arriba a minuto; pasar
-    ``walltime_s`` como minutos (como hacía el shim) multiplicaba por 60 el
-    límite real del job.
-    """
     seconds = max(60, int(seconds))
     return f"{seconds // 3600}:{(seconds % 3600) // 60:02d}:{seconds % 60:02d}"
 
 
 def _start_in_tmux(session: str, argv: list[str], logfile: Path,
                    exitfile: Path) -> None:
-    """Ejecuta el job desde la controladora y captura log/exit localmente.
-
-    Los paths de un sbatch corren en el nodo compute: allí no existen ni el
-    log ni el exit code que consulta la controladora. Con srun dentro de tmux
-    la salida viaja al srun local, y el wrapper registra el exit code en la
-    controladora. Sirve igual para batch e interactivo y no necesita NFS.
-    """
     quoted = " ".join(shlex.quote(a) for a in argv)
     full = (f"{quoted}; code=$?; echo $code > "
             f"{shlex.quote(str(exitfile))}; exit $code")
@@ -449,7 +382,6 @@ def _submit(body: dict) -> dict:
     if nodelist:
         argv.append(f"--nodelist={nodelist}")
     if interactive:
-        # PTY para que el usuario pueda entrar a la consola al hacer attach.
         argv += ["--pty", "bash", "-lc", command]
     else:
         argv += ["bash", "-lc", command]
@@ -474,8 +406,6 @@ def _cancel_job(slurm_job_id: str, tmux_session: str = "",
         _run(["scancel", str(slurm_job_id)])
     cancel_name = meta.get("job_id") or job_name
     if cancel_name:
-        # Sin metadata (p.ej. spool limpiado) igual cancelamos por nombre:
-        # el job_name estable que genera el backend es suficiente para scancel.
         _run(["scancel", f"--jobname=nub-{cancel_name}"])
     if tmux_session:
         _run(["tmux", "kill-session", "-t", tmux_session])
@@ -488,8 +418,6 @@ def _apply_config(body: dict) -> tuple[int, dict]:
         return 422, {"error": "slurm_conf vacío"}
     SLURM_ETC_DIR.mkdir(parents=True, exist_ok=True)
     Path(SLURM_CONF).write_text(conf)
-    # gres.conf sólo se escribe si el caller lo manda: en compute llega
-    # vacío y en controladora también (no corre slurmd).
     if "gres_conf" in body:
         Path(GRES_CONF).write_text(body.get("gres_conf") or "")
     Path(CGROUP_CONF).write_text(CGROUP_CONF_CONTENT)
@@ -507,9 +435,6 @@ def _apply_config(body: dict) -> tuple[int, dict]:
     SLURM_STATE_DIR.mkdir(parents=True, exist_ok=True)
     SLURMD_SPOOL_DIR.mkdir(parents=True, exist_ok=True)
     SLURM_LOG_DIR.mkdir(parents=True, exist_ok=True)
-    # slurmctld corre como SlurmUser=slurm; estos directorios son creados
-    # por root desde el shim y, sin chown, slurmctld aborta con
-    # "Incorrect permissions on state save loc".
     for d in (SLURM_STATE_DIR, SLURM_LOG_DIR):
         try:
             shutil.chown(d, "slurm", "slurm")
@@ -613,7 +538,7 @@ class _Handler(BaseHTTPRequestHandler):
             if method == "GET" and path == "/nodes":
                 return self._send(200, {"nodes": _sinfo_nodes()})
             return self._send(404, {"error": f"ruta {method} {path}"})
-        except Exception as e:  # noqa: BLE001 — el shim nunca muere por un job
+        except Exception as e:
             return self._send(500, {"error": f"{type(e).__name__}: {e}"})
 
     def do_GET(self):

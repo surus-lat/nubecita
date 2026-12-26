@@ -1,16 +1,4 @@
 #!/usr/bin/env python3
-"""Genera SBOM (SPDX 2.3 JSON) y documento OpenVEX por release de nubecita.
-
-Requisitos atendidos (issue #15):
-  - Licitaciones públicas: SBOM estándar SPDX 2.3 generado determinísticamente.
-  - CRA / NIS2: OpenVEX JSON adjunto al release.
-  - Gate LBoM: valida que no existan dependencias bajo licencias prohibidas
-    (BSL 1.1 infra, AGPLv3 MinIO CE, NVIDIA vGPU propietario).
-
-Uso:
-  python3 scripts/generate_sbom.py --out-dir dist --version 0.1.0
-  python3 scripts/generate_sbom.py --check
-"""
 from __future__ import annotations
 
 import argparse
@@ -87,7 +75,6 @@ def parse_npm(pkg_json: Path) -> list[dict]:
 
 
 def check_banned_lbom(repo_root: Path) -> list[str]:
-    """Verifica manifiestos y artefactos de empaquetado contra la lista LBoM prohibida."""
     violations = []
     targets = [
         repo_root / "requirements.txt",
@@ -104,13 +91,12 @@ def check_banned_lbom(repo_root: Path) -> list[str]:
             continue
         txt = path.read_text(encoding="utf-8", errors="replace").lower()
         for pkg, reason in BANNED_COMPONENTS.items():
-            # Buscar imagen/paquete concreto sin disparar en comentarios explicativos
             for lineno, line in enumerate(txt.splitlines(), 1):
                 stripped = line.strip()
                 if stripped.startswith("#"):
                     continue
                 if pkg in stripped:
-                    # Permitir mención en README/docs o flag explicitamente opt-in
+                    # opt-out explícito: container_backend que menciona nomad no viola
                     if "nomad" in pkg and "container_backend" in stripped:
                         continue
                     violations.append(f"{path.relative_to(repo_root)}:{lineno} ({pkg}: {reason})")

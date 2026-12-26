@@ -1,5 +1,0 @@
-{
-   "exitcode" : 0,
-   "exited" : 1,
-   "out-data" : "OK\n"
-}

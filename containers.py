@@ -1,9 +1,4 @@
-"""Apache-2.0/MIT container runtime drivers for nubecita `/service` (replaces BSL Nomad by default).
-
-Supports:
-  - DockerContainerDriver (default when Docker is available or CONTAINER_BACKEND=docker)
-  - Legacy Nomad HTTP adapter remains optional via CONTAINER_BACKEND=nomad or NOMAD_HOST env.
-"""
+"""Apache-2.0/MIT container runtime drivers for nubecita `/service`."""
 from __future__ import annotations
 
 import asyncio
@@ -37,8 +32,6 @@ async def _run_cmd(argv: list[str], timeout: float = 60.0) -> tuple[int, str, st
 
 
 class DockerContainerDriver:
-    """Ejecuta servicios/contenedores de clientes sobre Docker Engine local."""
-
     kind = "docker"
 
     def __init__(self, docker_bin: Optional[str] = None):
@@ -63,6 +56,10 @@ class DockerContainerDriver:
                 pass
         return rows
 
+    @staticmethod
+    def _cids(rows: list[dict]) -> list[str]:
+        return [cid for cid in (r.get("ID") or r.get("Names") for r in rows) if cid]
+
     async def _container_ports(self, cname: str) -> list[int]:
         rc, out, _ = await _run_cmd([self._bin, "port", cname])
         if rc != 0:
@@ -76,6 +73,20 @@ class DockerContainerDriver:
                 except ValueError:
                     pass
         return sorted(set(ports))
+
+    def _run_argv(self, cname: str, cpu: int, ram_mb: int, job_id: str,
+                  client_id: str, image: str, port: int) -> list[str]:
+        return [
+            self._bin, "run", "-d",
+            "--name", cname,
+            "--restart", "unless-stopped",
+            "--cpus", str(max(1, int(cpu))),
+            "--memory", f"{max(64, int(ram_mb))}m",
+            "--label", f"nubecita.service={job_id}",
+            "--label", f"nubecita.client={client_id}",
+            "--label", f"nubecita.image={image}",
+            "--label", f"nubecita.port={int(port)}",
+        ]
 
     async def create_service(
         self,
@@ -97,46 +108,20 @@ class DockerContainerDriver:
         try:
             for idx in range(replicas):
                 cname = f"nb-{job_id}-{idx}"
-                argv = [
-                    self._bin, "run", "-d",
-                    "--name", cname,
-                    "--restart", "unless-stopped",
-                    "--cpus", str(max(1, int(cpu))),
-                    "--memory", f"{max(64, int(ram_mb))}m",
-                    "--label", f"nubecita.service={job_id}",
-                    "--label", f"nubecita.client={client_id}",
-                    "--label", f"nubecita.image={image}",
-                    "--label", f"nubecita.port={int(port)}",
-                ]
-                
-                # Env vars
+                argv = self._run_argv(cname, cpu, ram_mb, job_id, client_id, image, port)
                 if env:
                     for k, v in env.items():
                         argv.extend(["-e", f"{k}={v}"])
-                
-                # Secrets (TODO: integrar con vault/secrets manager)
                 if secrets:
                     for s in secrets:
                         argv.extend(["-e", f"{s}_SECRET=PLACEHOLDER"])
-                
-                # Healthcheck
                 if healthcheck_path:
                     argv.extend(["--health-cmd", f"curl -f http://localhost:{int(port)}{healthcheck_path} || exit 1"])
                     argv.extend(["--health-interval", "30s"])
                     argv.extend(["--health-timeout", "3s"])
                     argv.extend(["--health-retries", "3"])
-                
-                # Port mapping
                 argv.extend(["-p", f"127.0.0.1::{int(port)}"])
-                
-                # Registry auth (TODO: implementar docker login)
-                # if registry_auth:
-                #     pass
-                
-                # Image
                 argv.append(image)
-                
-                # Command override
                 if command:
                     argv.extend(command)
                 rc, out, err = await _run_cmd(argv, timeout=120.0)
@@ -157,32 +142,26 @@ class DockerContainerDriver:
 
     async def delete_service(self, job_id: str) -> None:
         rows = await self._ps_service(job_id)
-        for r in rows:
-            cid = r.get("ID") or r.get("Names")
-            if cid:
-                rc, _, err = await _run_cmd([self._bin, "rm", "-f", cid], timeout=30.0)
-                if rc != 0:
-                    raise ContainerError(502, f"docker rm failed: {err.strip()[:200]}")
+        for cid in self._cids(rows):
+            rc, _, err = await _run_cmd([self._bin, "rm", "-f", cid], timeout=30.0)
+            if rc != 0:
+                raise ContainerError(502, f"docker rm failed: {err.strip()[:200]}")
+
+    async def _require_rows(self, job_id: str) -> list[dict]:
+        rows = await self._ps_service(job_id)
+        if not rows:
+            raise ContainerError(404, "servicio no encontrado en docker")
+        return rows
 
     async def stop_service(self, job_id: str) -> None:
-        rows = await self._ps_service(job_id)
-        if not rows:
-            raise ContainerError(404, "servicio no encontrado en docker")
-        for r in rows:
-            cid = r.get("ID") or r.get("Names")
-            if cid:
-                await _run_cmd([self._bin, "stop", cid], timeout=30.0)
+        for cid in self._cids(await self._require_rows(job_id)):
+            await _run_cmd([self._bin, "stop", cid], timeout=30.0)
 
     async def start_service(self, job_id: str) -> None:
-        rows = await self._ps_service(job_id)
-        if not rows:
-            raise ContainerError(404, "servicio no encontrado en docker")
-        for r in rows:
-            cid = r.get("ID") or r.get("Names")
-            if cid:
-                rc, _, err = await _run_cmd([self._bin, "start", cid], timeout=30.0)
-                if rc != 0:
-                    raise ContainerError(502, f"docker start failed: {err.strip()[:200]}")
+        for cid in self._cids(await self._require_rows(job_id)):
+            rc, _, err = await _run_cmd([self._bin, "start", cid], timeout=30.0)
+            if rc != 0:
+                raise ContainerError(502, f"docker start failed: {err.strip()[:200]}")
 
     async def scale_service(self, job_id: str, count: int) -> None:
         rows = await self._ps_service(job_id)
@@ -195,7 +174,6 @@ class DockerContainerDriver:
                 if cid:
                     await _run_cmd([self._bin, "rm", "-f", cid], timeout=30.0)
         elif count > cur:
-            # Inspect first container for image/cpu/mem/port/client
             first = rows[0].get("ID") or rows[0].get("Names")
             rc, out, err = await _run_cmd([self._bin, "inspect", first], timeout=15.0)
             if rc != 0:
@@ -216,17 +194,9 @@ class DockerContainerDriver:
                     idx += 1
                 cname = f"nb-{job_id}-{idx}"
                 existing_names.add(cname)
-                rc, _, err = await _run_cmd([
-                    self._bin, "run", "-d", "--name", cname,
-                    "--restart", "unless-stopped",
-                    "--cpus", str(cpu), "--memory", f"{ram_mb}m",
-                    "--label", f"nubecita.service={job_id}",
-                    "--label", f"nubecita.client={client_id}",
-                    "--label", f"nubecita.image={image}",
-                    "--label", f"nubecita.port={port}",
-                    "-p", f"127.0.0.1::{port}",
-                    image,
-                ], timeout=120.0)
+                argv = self._run_argv(cname, cpu, ram_mb, job_id, client_id, image, port)
+                argv.extend(["-p", f"127.0.0.1::{port}", image])
+                rc, _, err = await _run_cmd(argv, timeout=120.0)
                 if rc != 0:
                     raise ContainerError(502, f"docker scale up failed: {err.strip()[:200]}")
 
@@ -262,7 +232,7 @@ class DockerContainerDriver:
 
 
 class IncusContainerDriver:
-    """Ejecuta contenedores OCI sobre Incus 7.0 LTS (Apache-2.0, sin CLA)."""
+    """Contenedores OCI sobre Incus 7.0 LTS (Apache-2.0, sin CLA)."""
 
     kind = "incus"
 
@@ -295,15 +265,18 @@ class IncusContainerDriver:
             containers.append(cname)
         return {"job_id": job_id, "backend": "incus", "containers": containers, "ports": []}
 
-    async def status(self, job_id: str) -> dict:
+    async def _list(self) -> list:
         rc, out, err = await _run_cmd(self._base_cmd() + ["list", "--format", "json"], timeout=15.0)
         if rc != 0:
             raise ContainerError(502, f"incus list failed: {err.strip()[:200]}")
         try:
-            items = json.loads(out or "[]")
+            return json.loads(out or "[]")
         except ValueError:
-            items = []
-        matched = [i for i in items if (i.get("config") or {}).get("user.nubecita.service") == job_id]
+            return []
+
+    async def status(self, job_id: str) -> dict:
+        matched = [i for i in await self._list()
+                   if (i.get("config") or {}).get("user.nubecita.service") == job_id]
         if not matched:
             return {"status": "absent", "running": 0, "total": 0, "ports": []}
         running = sum(1 for i in matched if str(i.get("status", "")).lower() == "running")
@@ -318,15 +291,13 @@ class IncusContainerDriver:
         st = await self.status(job_id)
         if st["total"] == 0:
             return
-        rc, out, _ = await _run_cmd(self._base_cmd() + ["list", "--format", "json"], timeout=15.0)
-        for item in json.loads(out or "[]"):
+        for item in await self._list():
             if (item.get("config") or {}).get("user.nubecita.service") == job_id:
                 await _run_cmd(self._base_cmd() + ["delete", "--force", item["name"]], timeout=30.0)
 
     async def logs(self, job_id: str, tail: int = 200) -> str:
-        rc, out, _ = await _run_cmd(self._base_cmd() + ["list", "--format", "json"], timeout=15.0)
         parts = []
-        for item in json.loads(out or "[]"):
+        for item in await self._list():
             if (item.get("config") or {}).get("user.nubecita.service") == job_id:
                 _, lout, lerr = await _run_cmd(
                     self._base_cmd() + ["console", "--show-log", item["name"]], timeout=15.0

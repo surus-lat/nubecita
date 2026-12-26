@@ -2,7 +2,6 @@
    solo cuando session.role==='admin' (ver loadAdminBundle en index.html).
    Script clásico: comparte el scope global con el inline de index.html
    (api, $, esc, pill, bar, toast, busy, askConfirm, fmtCr, adminTab, etc.). */
-/* ══════════ ADMIN ══════════ */
 function adminHtml(){
   if(adminTab==="overview")return `
     <div id="aOverview">
@@ -153,7 +152,6 @@ async function renderOverview(){
   renderRates(rt);
   renderAdminUsage();
 }
-/* Banda de incidentes: estado global + drift + provisioning atascado */
 function drawIncidentBand(ov,sys,rows){
   const host=$("#ovInc"); if(!host)return;
   const list=Array.isArray(rows)?rows:[];
@@ -514,8 +512,6 @@ async function delUser(u,btn){
   await renderUsers();
 }
 
-
-/* ══════════ ADMIN · TICKETS ══════════ */
 let adminTkCache=[],adminTkFilt="open";
 const TK_FILTS=[["open","Abiertos"],["in_progress","En progreso"],["resolved","Resueltos"],["closed","Cerrados"],["all","Todos"]];
 function drawTkFilt(){

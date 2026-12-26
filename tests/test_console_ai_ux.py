@@ -35,6 +35,7 @@ function esc(s){return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<
 function jsq(s){return "'" + String(s ?? '').replace(/\\/g, '\\\\').replace(/'/g, "\\'") + "'";}
 const ICO = {ai: 'AI'};
 function fmtCr(v){return String(v);}
+function tipIco(t){return `<span class="tip" tabindex="0" role="note" title="${esc(t)}" aria-label="${esc(t)}">?</span>`;}
 let __root = {innerHTML: ''};
 function $(sel){return sel === '#aiRoot' ? __root : null;}
 """

@@ -2035,9 +2035,6 @@ async function hpcRender(quiet){
       `<div class="card"><p class="muted" style="margin:0">Todavía no tenés clústeres. Creá uno (1 controladora + N nodos compute) y enviá jobs batch o interactivos — nubecita maneja Slurm por vos.</p></div>`;
     if(hpcSel){
       const w=$("#hpcDetail");
-      // El polling no debe borrar el formulario ni los logs que está mirando
-      // el usuario: si ya está abierto el detalle del mismo clúster, sólo
-      // refrescamos la tabla de jobs y el acceso SSH.
       if(w&&w.dataset.cluster===hpcSel&&document.getElementById("hpcJCmd")){
         await hpcRefreshJobs(hpcSel);
         const ctl=$("#hpcCtl");

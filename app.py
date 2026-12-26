@@ -4888,44 +4888,7 @@ async def _next_vmid(kind: str = "lxc", node_id: str = "pve-1") -> int:
         raise HTTPException(e.status_code, e.detail, headers=hdrs)
 
 
-async def _wait_task(upid: str, timeout: int = 180, node_id: str = "pve-1") -> dict:
-    """Espera el UPID hasta terminarse y devuelve su estado. W2.5: usa driver."""
-    drv = _driver_for_node(node_id)
-    try:
-        return await drv.wait_task(upid, timeout)
-    except drivers.DriverError as e:
-        raise HTTPException(e.status_code, e.detail)
-
-
-async def _wait_config(vmid: int, expected: dict, timeout: int = 90, node_id: str = "pve-1") -> dict:
-    """Espera que el config de la VM muestre los campos esperados. W2.5: usa driver."""
-    drv = _driver_for_node(node_id)
-    try:
-        return await drv.wait_config(vmid, expected, timeout)
-    except drivers.DriverError as e:
-        raise HTTPException(e.status_code, e.detail)
-
-
-
-
-def _lxc_startup_tmpfs_fix(ram_mb: int) -> str:
-    """(OBSOLETO — no se usa.) La opción `startup` de PVE LXC NO es un
-    comando: es `order=/up=/down=` (orden de arranque/parada). Por eso
-    fallaba 400 y rompía la creación. Reemplazado por tmpfs-limits.service
-    en el template base (ver template 9000). Se deja aquí como no-op
-    documentado."""
-    return ""
-
-
 def _inject_ssh_keys_into_shell_user_data(user_data: str, keys: list[str]) -> str:
-    """Incrusta claves SSH en un user-data que es un script de shell.
-
-    Proxmox ignora la opción `sshkeys` cuando `cicustom=user=...` apunta a un
-    script (cloud-init no recibe el cloud-config que genera PVE). Las VMs HPC
-    usan un script bash y quedaban sin la clave de salto del gateway. Añadir
-    las claves al final del script es equivalente a `ssh_authorized_keys` y
-    no toca el camino cloud-config de GPU/AI.
-    """
     if not user_data.lstrip().startswith("#!"):
         return user_data
     clean = []
@@ -5109,8 +5072,6 @@ async def _create_qemu_gpu_vm(vmid: int, client: dict, body: VMCreate,
         raise HTTPException(e.status_code, e.detail)
 
     ud = user_data or _gpu_cloudinit_user_data()
-    # HPC usa un script bash; con cicustom=user PVE no inyecta su opción
-    # `sshkeys`, así que la clave de salto debe ir dentro del propio script.
     ud = _inject_ssh_keys_into_shell_user_data(ud, keys)
     try:
         volid = await write_cloudinit_snippet(vmid, ud)
@@ -5457,9 +5418,7 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
         is_managed_hpc = str(managed_by or "").startswith("hpc:")
         if ((is_gpu or ai_endpoint_id or is_managed_hpc)
                 and getattr(drv, "kind", "pve") == "pve"):
-            # En Proxmox, GPU, AI y HPC son VMs QEMU. Un endpoint AI o un
-            # clúster HPC CPU no debe caer en el camino LXC aunque no tenga
-            # gpu_mapping: HPC necesita cloud-init y discos QEMU.
+            # GPU/AI/HPC van por la ruta QEMU (cloud-init+discos), no LXC.
             try:
                 await _sshgw_local_setup(vmid, host_id)
             except Exception:

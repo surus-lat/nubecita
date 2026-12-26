@@ -112,9 +112,6 @@ class MemorySlurmBridge:
                               "nodes": "", "reason": ""}
             self.logs_text[jid] = f"[demo] job {spec.get('job_id')} aceptado"
             self.submits.append(dict(spec))
-            # El shim real devuelve la sesión tmux que creó para el job
-            # (batch e interactivo). El fake debe conservarla igual que el
-            # backend espera en _dispatch_jobs.
             return {"slurm_job_id": jid, "state": "queued",
                     "tmux_session": f"nubjob-{spec.get('job_id')}"}
 

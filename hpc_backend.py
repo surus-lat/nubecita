@@ -192,8 +192,6 @@ def _serialize_job(row: dict) -> dict:
             "close": f"POST /hpc/jobs/{d['id']}/cancel",
         }
         if session:
-            # La UI ya no exige adivinar la controladora: el comando SSH
-            # completo (gateway de Nubecita) queda junto al attach de tmux.
             try:
                 with _app().db() as c:
                     ctl = c.execute(
@@ -317,13 +315,6 @@ def _shim_source_b64() -> str:
 
 
 def slurm_conf(cluster_id: str, vms: list[dict], controller_ip: str) -> str:
-    """slurm.conf con las IPs reales (se aplica cuando todas las VMs tienen IP).
-
-    SlurmctldHost es obligatorio desde Slurm 23.x (SlurmctldAddr solo no
-    alcanza), GresTypes se declara una sola vez y RealMemory/CPUs se imponen
-    con config_overrides para que la VM no quede DOWN por diferencias de
-    redondeo de RAM/CPU.
-    """
     cid = _safe_name(cluster_id)[-8:]
     compute = [v for v in vms if v["role"] == "compute"]
     controller = next((v for v in vms if v["role"] == "controller"), None)
@@ -343,8 +334,6 @@ def slurm_conf(cluster_id: str, vms: list[dict], controller_ip: str) -> str:
         "SlurmctldLogFile=/var/log/slurm/slurmctld.log",
         "SlurmdLogFile=/var/log/slurm/slurmd.log",
         "SlurmctldDebug=info",
-        # Nubecita no manda mail desde Slurm; /bin/mail no existe en Ubuntu
-        # base y slurmctld registra "Configured MailProg is invalid".
         "MailProg=/bin/true",
         "SlurmdDebug=info",
         "SlurmdUser=root",
@@ -381,7 +370,6 @@ def slurm_conf(cluster_id: str, vms: list[dict], controller_ip: str) -> str:
 
 
 def gres_conf(vm: dict) -> str:
-    """gres.conf para un nodo compute; vacío si no tiene GPU."""
     gpus = int(vm.get("gpus") or 0)
     if gpus <= 0:
         return ""
@@ -429,8 +417,6 @@ def _vm_hostname(vms: list[dict], role: str, fallback: str = "") -> str:
 
 
 def _hostname_setup(name: str) -> list[str]:
-    """El cloud-init del agente pone hostname=vm-<vmid>; Slurm exige que
-    slurm.conf nombre al controller/nodo por su hostname real."""
     if not name:
         return []
     quoted = shlex.quote(name)
@@ -577,11 +563,7 @@ async def _create_cluster_impl(body: ClusterCreate, client: dict) -> dict:
             vmid = int(created.get("vmid") or 0)
             if not vmid:
                 raise RuntimeError(f"create_vm sin vmid: {created}")
-            # create_vm devuelve el host_id que realmente se reservó para esta
-            # VM. No lo releamos de `resources`: al reciclar un vmid existe una
-            # fila vieja en estado `deleted` con otro host_id y un SELECT sin
-            # filtro devolvía esa fila. Resultado: el access SSH anunciaba un
-            # gateway que no era el de la VM viva.
+            # vmid reciclado => la fila 'deleted' vieja traía otro host_id (gateway SSH equivocado)
             live_host_id = (created.get("host_id") or "").strip()
             with m.db() as c:
                 res = c.execute(
@@ -740,8 +722,6 @@ async def _submit_job_impl(cluster_id: str, body: JobCreate, client: dict) -> di
                      "el clúster estaba tibio (apagado): prendió solo y el "
                      "job arranca cuando sus nodos respondan"}
     if body.interactive:
-        # La sesión tmux se asigna cuando el worker envía el job al shim;
-        # hasta entonces `d["access"]` lo indica desde el serializer.
         d["access"]["close"] = f"POST /hpc/jobs/{jid}/cancel"
     return d
 
@@ -818,17 +798,11 @@ async def _advance_cluster(cid: str) -> None:
         return
     if not all(s == "running" for s in states.values()):
         return
-    # 1) Aplicar configs reales (IPs + munge key) una sola vez. Esto también
-    # fija controller_ip: construir el bridge de la controladora antes de
-    # aplicar la config siempre fallaba en un clúster recién creado.
     if not cluster["config_applied_at"]:
         ips = {v["vmid"]: _vm_ip(v["vmid"]) for v in vms}
         for v in vms:
             v["ip"] = ips.get(v["vmid"], "")
         ctrl = next((v for v in vms if v["role"] == "controller"), None)
-        # No se puede marcar el clúster configurado si alguna VM quedó sin
-        # IP: su slurm.conf tendría NodeAddr=UNRESOLVED y el nodo nunca
-        # registraría. Reintentar es seguro (apply_config es idempotente).
         if not ctrl or any(not v["ip"] for v in vms):
             return
         conf = slurm_conf(cid, vms, ctrl["ip"])
@@ -843,7 +817,6 @@ async def _advance_cluster(cid: str) -> None:
         cluster = _get_cluster(cid, {"id": cluster["client_id"]})
         return
     bridge = _bridge_for(cluster)
-    # 2) Salud + nodos registrados => running.
     try:
         health = bridge.health()
         nodes = bridge.nodes()
@@ -870,12 +843,6 @@ def _vm_ip(vmid: int) -> str:
 
 
 async def _dispatch_jobs(cid: str) -> None:
-    """Envía jobs 'queued' del clúster a Slurm (FIFO) y advance de 'running'.
-
-    Un job interactivo queda registrado por la sesión tmux que lanza `srun`
-    en la controladora (no por sbatch): si ya tiene sesión, nunca se
-    reenvía, aunque todavía no conozcamos su Slurm job id.
-    """
     m = _app()
     with m.db() as c:
         cluster = c.execute("SELECT * FROM hpc_clusters WHERE id=? AND "
@@ -926,19 +893,14 @@ async def _dispatch_jobs(cid: str) -> None:
                                   tmux_session=tmux_session)
         except SlurmBridgeError:
             continue
-        # El shim puede descubrir el JobId real (empezó en 0) y los tiempos
-        # de inicio/fin. Persistirlos antes de cerrar/liquidar evita que un
-        # job corto, nunca observado en RUNNING, se cobre con runtime 0.
+        # persistir JobId/tiempos del shim antes de liquidar (job corto => runtime 0)
         patch = {}
         discovered_id = int(st.get("slurm_job_id") or 0)
         if discovered_id and not slurm_id:
             patch["slurm_job_id"] = discovered_id
         mapped = _SLURM_STATE_MAP.get(st.get("state", ""), "queued")
         started_at = float(st.get("started_at") or 0)
-        # Si antes sólo teníamos el fallback de reloj local (job visto
-        # RUNNING), el StartTime real de Slurm debe reemplazarlo: así
-        # started_at nunca queda después de finished_at en jobs cortos.
-        # En PENDING ese StartTime es una estimación futura: no es inicio.
+        # el StartTime real reemplaza al reloj local; en PENDING es estimación futura
         if (started_at and mapped != "queued"
                 and abs(started_at - float(j.get("started_at") or 0)) > 0.001):
             patch["started_at"] = started_at

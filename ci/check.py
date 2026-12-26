@@ -281,7 +281,7 @@ def main():
 
     # 1) python compile
     print("1. Python compile:")
-    for rel in ("app.py", "scheduler.py", "lifecycle.py", "tunnel.py", "containers.py", "autoscaler.py", "activator.py", "proxy.py", os.path.join("drivers", "incus.py"), os.path.join("cli", "nubecita.py"), os.path.join("scripts", "generate_sbom.py"), os.path.join("agent", "nubecita_agent.py"), os.path.join("worker", "inject_worker.py")):
+    for rel in ("app.py", "scheduler.py", "lifecycle.py", "tunnel.py", "containers.py", "autoscaler.py", "activator.py", "proxy.py", "ai_endpoints.py", "ai_endpoints_backend.py", "ai_warm_pool.py", "hpc_backend.py", os.path.join("drivers", "incus.py"), os.path.join("runtimes", "contracts.py"), os.path.join("runtimes", "probe.py"), os.path.join("runtimes", "launch_builder.py"), os.path.join("runtimes", "mux_client.py"), os.path.join("gpu-mux", "src", "gpu_mux", "contracts.py"), os.path.join("gpu-mux", "src", "gpu_mux", "planner.py"), os.path.join("cli", "nubecita.py"), os.path.join("scripts", "generate_sbom.py"), os.path.join("agent", "nubecita_agent.py"), os.path.join("worker", "inject_worker.py")):
         path = os.path.join(wt, rel)
         if not os.path.exists(path):
             continue
@@ -370,6 +370,8 @@ def main():
         ("test_containers.py", "test_containers"),  # Apache-2.0 Docker container driver
         ("test_vision_e2e.py", "test_vision_e2e"),  # paridad de visión: enroll/GPU/SSH/leads/installers
         ("test_ecosystem_15.py", "test_ecosystem_15"),  # issue #15: Incus/export/reservas/OIDC/metrics/SBOM
+        ("test_issue_19_contracts.py", "test_issue_19_contracts"),  # issue #19: runtimes hardware-agnósticos
+        ("test_issue_19_runtimes.py", "test_issue_19_runtimes"),  # issue #19: planner/gpu-mux + API de runtimes
         ("test_ai_endpoints_manifest.py", "test_ai_endpoints_manifest"),  # AI endpoints: validación de manifiestos
         ("test_ai_endpoints_backend.py", "test_ai_endpoints_backend"),  # AI endpoints: CRUD/cuotas/autostop/proxy/streaming
         ("test_ai_vm_isolation.py", "test_ai_vm_isolation"),  # Aislamiento AI: /vm no expone VMs de soporte; start del endpoint

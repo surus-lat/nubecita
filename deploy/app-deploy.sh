@@ -14,6 +14,10 @@ mkdir -p /root/backups
 tar -czf "/root/backups/nubecita-app-$TS.tar.gz" -C /opt nubecita
 tar -czf "/root/backups/nubecita-db-$TS.tar.gz" -C /var/lib nubecita
 git reset --hard "$NEW"
+# El runtime de gpu-mux vive en un submódulo: sin esto el primer deploy del
+# árbol nuevo arranca sin gpu_mux y el health check termina en rollback.
+git submodule sync --recursive
+git submodule update --init --recursive
 echo "$NEW" > BUILD_INFO
 /opt/nubecita-venv/bin/python -m pip install -r requirements.txt --quiet --disable-pip-version-check
 systemctl restart nubecita.service

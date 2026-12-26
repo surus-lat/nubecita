@@ -91,6 +91,100 @@ export type CreateServiceResponse = {
   status: string;
 };
 
+export type ModelManifestDTO = {
+  source: "hf" | "ms" | "oci";
+  model_id: string;
+  family: string;
+  architecture: string;
+  artifact_format: "asmbin" | "gguf" | "safetensors" | "onnx";
+  quantization: string;
+  size_bytes: number;
+  estimated_vram_mb: number;
+  pipeline_tag: string;
+  requires_mmproj: boolean;
+  gated: boolean;
+  min_gpus: number;
+  shm_mb: number;
+  api_endpoint: string;
+};
+
+export type RuntimePlanDTO = {
+  engine_id: string;
+  achieved_tier: "T0" | "T1";
+  node_id: string;
+  fallback_used: boolean;
+  fallback_reason: string;
+  launch_spec: {
+    boot_mode: string;
+    os_disk_gb: number;
+    cpu: number;
+    ram_mb: number;
+    api_port: number;
+  };
+};
+
+export type CatalogRequirementDTO = {
+  pipeline: string;
+  label: string;
+  examples: string[];
+  formats: string[];
+  endpoint: string;
+  engines: string[];
+  requirements: string;
+};
+
+export type ResolveModelResponse = {
+  manifest: ModelManifestDTO;
+  plan: RuntimePlanDTO | null;
+  eligibility_error: string;
+  catalog_requirement: CatalogRequirementDTO | null;
+};
+
+export type RuntimesResponse = {
+  engines: Array<{
+    engine_id: string;
+    boot_mode: string;
+    supported_formats: string[];
+    supported_pipelines: string[];
+    supports_mmproj: boolean;
+    max_gpus: number;
+    overhead_os_disk_gb: number;
+  }>;
+  catalog_requirements: CatalogRequirementDTO[];
+};
+
+export type CreateEndpointBody = {
+  model_id: string;
+  name?: string;
+  quant?: string;
+  engine?: string;
+  required_tier?: "T0" | "T1";
+  pipeline_tag?: string;
+  artifact_format?: string;
+  size_bytes?: number;
+  estimated_vram_mb?: number;
+  requires_mmproj?: boolean;
+  gated?: boolean;
+};
+
+export type CreateEndpointResponse = {
+  id: string;
+  name: string;
+  model_id: string;
+  pipeline_tag: string;
+  api_endpoint: string;
+  engine_id: string;
+  achieved_tier: "T0" | "T1";
+  fallback_used: boolean;
+  fallback_reason: string;
+  os_disk_gb: number;
+  min_gpus: number;
+  shm_mb: number;
+  base_url: string;
+  status: string;
+};
+
+
 export class ApiError extends Error {
   readonly status: number;
   constructor(status: number, message: string) {
@@ -167,3 +261,13 @@ export const createVM = (body: CreateVMBody) =>
   request<CreateVMResponse>("POST", "/vm", body);
 export const createService = (body: CreateServiceBody) =>
   request<CreateServiceResponse>("POST", "/service", body);
+
+export const getRuntimes = () => request<RuntimesResponse>("GET", "/runtimes");
+export const resolveModel = (id: string, quant = "Q8_0", requiredTier: "T0" | "T1" = "T1") =>
+  request<ResolveModelResponse>(
+    "GET",
+    `/models/resolve?id=${encodeURIComponent(id)}&quant=${encodeURIComponent(quant)}&required_tier=${requiredTier}`,
+  );
+export const createEndpoint = (body: CreateEndpointBody) =>
+  request<CreateEndpointResponse>("POST", "/endpoints", body);
+export const getEndpoints = () => request<CreateEndpointResponse[]>("GET", "/endpoints");

@@ -31,6 +31,7 @@ def run_instance(port: int, db_path: str, key_path: str, admin_token: str):
     os.environ["ADMIN_TOKEN"] = os.environ["CLOUDAPI_ADMIN_TOKEN"] = admin_token
     os.environ["FED_INSTANCE_KEY_FILE"] = key_path
     os.environ["FED_ALLOW_HTTP_FOR_TESTS"] = "1"
+    os.environ.setdefault("CLOUD_DOMAIN", "cloud.test.invalid")
     os.environ["HEARTBEAT_INTERVAL"] = "3600"  # No heartbeat durante el test
 
     # Import after setting env

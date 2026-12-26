@@ -506,10 +506,10 @@ export function ResourceLaunchWizard({ onCreated, initialCredits }: ResourceLaun
           ? "Lanzar una VM"
           : kind === "service"
             ? "Lanzar un servicio (Nomad)"
-            : "Lanzar AI endpoint (Bare-Metal / Catálogo DL)"}
+            : "Lanzar runtime LLM (Bare-Metal / Catálogo DL)"}
       </h2>
 
-      {/* Selector de tipo: VM, Servicio o AI endpoints */}
+      {/* Selector de tipo: VM, Servicio o runtime LLM */}
       <div className="cost" style={{ marginBottom: 4 }}>
         <button
           className={kind === "vm" ? "" : "ghost"}
@@ -530,7 +530,7 @@ export function ResourceLaunchWizard({ onCreated, initialCredits }: ResourceLaun
           onClick={() => switchKind("llm")}
           type="button"
         >
-          AI endpoints
+          Runtimes LLM
         </button>
       </div>
 

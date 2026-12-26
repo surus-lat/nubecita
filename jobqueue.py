@@ -82,9 +82,17 @@ def enqueue(
     Returns:
         ID del job creado.
 
-    Raises:
-        sqlite3.IntegrityError si ya hay un job activo para ese recurso.
+    F-034 (caos 13/12): si quedaba una fila no terminal del intento anterior
+    (worker muerto / reconcile) al reciclar el recurso, el índice UNIQUE
+    ux_jobs_active colisionaba -> IntegrityError -> 500 al crear. Se
+    supersede la fila vieja en la MISMA transacción: el worker viejo ya
+    perdió el lease/fence, así que su escritura final queda descartada.
     """
+    conn.execute(
+        """UPDATE jobs SET state='failed', last_error='superseded: recurso re-creado',
+           updated_at=datetime('now')
+           WHERE kind=? AND resource_ref=? AND state NOT IN ('done','failed')""",
+        (kind, resource_ref))
     cur = conn.execute(
         """INSERT INTO jobs (kind, resource_ref, client_id, node_id, payload, state)
            VALUES (?, ?, ?, ?, ?, 'queued')""",

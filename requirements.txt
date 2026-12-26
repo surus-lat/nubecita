@@ -3,3 +3,7 @@ uvicorn[standard]>=0.30,<1.0
 httpx>=0.27,<1.0
 pydantic>=2.7,<3.0
 cryptography>=42.0
+# HPC/Slurm: el placement de GPUs de /hpc sigue el contrato de gpu-mux
+# (https://github.com/surus-lat/gpu-mux) pero hpc_backend.lo reimplementa en
+# ~30 líneas para no arrastrar la dependencia en el control plane:
+# gpu-mux @ git+https://github.com/surus-lat/gpu-mux.git@main

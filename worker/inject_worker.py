@@ -12,11 +12,35 @@ al container (lee /proc/meminfo, que en un LXC reporta la RAM del container).
 monta desde el host) y quedan host-sized: es solo techo visual, el cgroup
 memory.max ya limita la RAM real.
 """
-import http.server, json, os, subprocess, sys
+import http.server, json, os, re, subprocess, sys
 
 TOKEN = os.environ.get("INJECT_TOKEN")
 HOST = os.environ.get("INJECT_BIND", "10.20.0.1")   # vmbr-cloud
 PORT = 8090
+
+# --- snippets cloud-init (F-048) ---
+# PVE 8.4 NO tiene la opción 'cloudinit' en /qemu/{vmid}/config (400
+# 'Unknown option'): el user-data custom se pasa como archivo snippet en un
+# storage con content=snippets + cicustom=user=<storage>:snippets/<archivo>.
+# El cloudapi (CT 6003) no puede escribir en el storage del host → lo hace
+# este worker (root en el host), igual que con /tmpfs.
+SNIPPET_STORAGE = os.environ.get("INJECT_SNIPPET_STORAGE", "INTELSSD0")
+SNIPPET_DIR = os.environ.get("INJECT_SNIPPET_DIR",
+                             f"/mnt/pve/{SNIPPET_STORAGE}/snippets")
+SNIPPET_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def write_snippet(name: str, content: str) -> str:
+    """Escribe un snippet cloud-init en el storage del host. Devuelve el volid."""
+    if not name or not SNIPPET_NAME_RE.match(name):
+        raise ValueError("nombre de snippet inválido")
+    os.makedirs(SNIPPET_DIR, exist_ok=True)
+    path = os.path.join(SNIPPET_DIR, name)
+    tmp = f"{path}.tmp{os.getpid()}"
+    with open(tmp, "w") as f:
+        f.write(content)
+    os.replace(tmp, path)
+    return f"{SNIPPET_STORAGE}:snippets/{name}"
 
 # --- tmpfs-limits: script + service que se inyectan a cada LXC nuevo ---
 TMPFS_SCRIPT = """#!/bin/bash
@@ -159,6 +183,29 @@ def main():
                     return self._json(400, {"error": "ct requerido"})
                 ok, msg = inject_tmpfs(vmid)
                 return self._json(200 if ok else 500, {"ok": ok, "ct": vmid, "msg": msg})
+
+            if self.path == "/snippet":
+                # F-048: escribir user-data cloud-init como snippet en storage
+                # del host (lo referencia cicustom=user=<storage>:snippets/<file>).
+                name = str(body.get("name", "")).strip()
+                content = body.get("content")
+                if not isinstance(content, str) or not content:
+                    return self._json(400, {"error": "name/content requeridos"})
+                if len(content) > 1024 * 1024:
+                    return self._json(400, {"error": "content > 1MiB"})
+                if body.get("delete"):
+                    if not name or not SNIPPET_NAME_RE.match(name):
+                        return self._json(400, {"error": "nombre de snippet inválido"})
+                    try:
+                        os.unlink(os.path.join(SNIPPET_DIR, name))
+                    except OSError:
+                        pass
+                    return self._json(200, {"ok": True, "deleted": name})
+                try:
+                    volid = write_snippet(name, content)
+                except (ValueError, OSError) as e:
+                    return self._json(400, {"error": str(e)[:200]})
+                return self._json(200, {"ok": True, "volid": volid})
 
             if self.path != "/inject":
                 return self._json(404, {"error": "no route"})

@@ -269,3 +269,16 @@ class FederatedDriver:
     async def restart(self, vmid: int, kind: str = "") -> dict:
         """Restart no soportado (usar stop+start)."""
         raise DriverError(501, "restart no soportado en nodos federated")
+
+    # ─── Operaciones de host: no aplican al par federado ───────────────────
+    # El par gestiona su propio cloud-init y sus propios tmpfs; la salud de
+    # sus GPUs no viaja en el heartbeat (si algún día viaja, se implementa acá).
+
+    async def write_cloudinit_snippet(self, vmid: int, content: str) -> str:
+        raise DriverError(501, "write_cloudinit_snippet: el par federado gestiona su propio cloud-init")
+
+    async def inject_tmpfs_service(self, vmid: int) -> dict:
+        return {"ok": True, "skipped": True}
+
+    async def gpu_health(self) -> dict:
+        return {}

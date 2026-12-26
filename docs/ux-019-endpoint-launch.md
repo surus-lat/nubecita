@@ -50,7 +50,7 @@ La UI se suma como **pestaña hermana de primer nivel** (`VM / Servidor` · `Con
 
 ## 4. Requerimientos por Tipo de Modelo (Catálogo DL `2026-12-08`)
 
-La pestaña **`AI endpoints`** (tanto en `ResourceLaunchWizard.tsx` como en `web/index.html` `#clLlmPane`) expone presets directos y valida los requerimientos del catálogo DL actualizado:
+La pestaña **`Runtimes LLM`** (en `web/index.html`, `#clLlmPane`; separada de **AI endpoints**) expone presets directos y valida los requerimientos del catálogo DL actualizado:
 
 | Tipo / Pipeline | Ejemplos del catálogo | Endpoint | Motores | Requerimientos mínimos |
 |---|---|---|---|---|
@@ -64,10 +64,10 @@ La pestaña **`AI endpoints`** (tanto en `ResourceLaunchWizard.tsx` como en `web
 
 ## 5. Badges de placement gpu-mux (2026-12-09)
 
-La pestaña **AI endpoints** (`#clLlmPane`) muestra, además de motor/tier, el resultado del planner:
+La pestaña **Runtimes LLM** (`#clLlmPane`) muestra, además de motor/tier, el resultado del planner:
 
 - **Pre-flight** (`/models/resolve`): `placement_action` (`boot_cpu_standalone` | `reuse_lease` | `boot_lease`),
   `lease_id` + `slot_id` y `vram_quota_mb` alineada a 2 MiB cuando aplica.
-- **Tabla “Mis AI endpoints”**: columna Placement con acción, lease, slot y cuota por endpoint.
+- **Tabla “Mis runtimes LLM”**: columna Placement con acción, lease, slot y cuota por endpoint.
 - El borrado de un endpoint reclama su slot; si el lease queda vacío, `GET /leases` lo muestra con
   `idle_since_epoch` hasta su evicción por TTL (300 s, Stage 3b del planner).

@@ -36,12 +36,13 @@ def get_python():
 
 def run_test(wt, test_file, name, failures, skipped):
     """Corre un test y registra el resultado."""
-    path = os.path.join(wt, test_file)
+    path = os.path.join(wt, "tests", test_file)
     if not os.path.exists(path):
         skipped.append(f"{name}: archivo no existe")
         return
     python = get_python()
-    r = subprocess.run([python, path], capture_output=True, text=True, cwd=wt, timeout=120)
+    env = dict(os.environ, PYTHONPATH=wt)
+    r = subprocess.run([python, path], capture_output=True, text=True, cwd=wt, timeout=120, env=env)
     if r.returncode != 0:
         failures.append(f"{name}: {(r.stdout + r.stderr).strip()[-500:]}")
     else:
@@ -98,12 +99,14 @@ def check_ratchet_pve_calls(wt, failures):
         if fn not in ("app.py",):
             continue
 
-        for lineno, kind in rpc.count_pve_calls(path) + rpc.count_node_paths(path):
+        for lineno, kind in (rpc.count_pve_calls(path)
+                             + rpc.count_node_paths(path)
+                             + rpc.count_worker_refs(path)):
             hits.append(f"{fn}:{lineno} {kind}")
 
     # W2.5: ratchet bloqueante — 0 violations fuera de drivers/
     if hits:
-        failures.append(f"ratchet pve_*/nodes/: {len(hits)} violations fuera de drivers/ (meta: 0): " + ", ".join(hits[:5]))
+        failures.append(f"ratchet pve_*/nodes/worker: {len(hits)} violations fuera de drivers/ (meta: 0): " + ", ".join(hits[:5]))
 
 
 def check_tla(wt, failures, skipped):
@@ -191,7 +194,8 @@ def check_unittest_main_placement(wt, failures):
     """
     import ast
 
-    for fn in sorted(os.listdir(wt)):
+    tests_dir = os.path.join(wt, "tests")
+    for fn in sorted(os.listdir(tests_dir)):
         if not fn.startswith("test_") or not fn.endswith(".py"):
             continue
         path = os.path.join(wt, fn)
@@ -252,7 +256,8 @@ def check_unittest_main_placement(wt, failures):
 
         # Correr el test y verificar que corre >= test_count tests
         python = get_python()
-        r = subprocess.run([python, path], capture_output=True, text=True, cwd=wt, timeout=120)
+        env = dict(os.environ, PYTHONPATH=wt)
+        r = subprocess.run([python, path], capture_output=True, text=True, cwd=wt, timeout=120, env=env)
         output = r.stdout + r.stderr
         # Buscar "Ran N tests"
         import re as re_mod
@@ -276,7 +281,7 @@ def main():
 
     # 1) python compile
     print("1. Python compile:")
-    for rel in ("app.py", "scheduler.py", "lifecycle.py", "tunnel.py", "containers.py", os.path.join("drivers", "incus.py"), os.path.join("runtimes", "contracts.py"), os.path.join("runtimes", "probe.py"), os.path.join("runtimes", "launch_builder.py"), os.path.join("runtimes", "mux_client.py"), os.path.join("gpu-mux", "src", "gpu_mux", "contracts.py"), os.path.join("gpu-mux", "src", "gpu_mux", "planner.py"), os.path.join("cli", "nubecita.py"), os.path.join("scripts", "generate_sbom.py"), os.path.join("agent", "nubecita_agent.py"), os.path.join("worker", "inject_worker.py")):
+    for rel in ("app.py", "scheduler.py", "lifecycle.py", "tunnel.py", "containers.py", "autoscaler.py", "activator.py", "proxy.py", "ai_endpoints.py", "ai_endpoints_backend.py", "ai_warm_pool.py", "hpc_backend.py", os.path.join("drivers", "incus.py"), os.path.join("runtimes", "contracts.py"), os.path.join("runtimes", "probe.py"), os.path.join("runtimes", "launch_builder.py"), os.path.join("runtimes", "mux_client.py"), os.path.join("gpu-mux", "src", "gpu_mux", "contracts.py"), os.path.join("gpu-mux", "src", "gpu_mux", "planner.py"), os.path.join("cli", "nubecita.py"), os.path.join("scripts", "generate_sbom.py"), os.path.join("agent", "nubecita_agent.py"), os.path.join("worker", "inject_worker.py")):
         path = os.path.join(wt, rel)
         if not os.path.exists(path):
             continue
@@ -364,9 +369,18 @@ def main():
         ("test_tunnel.py", "test_tunnel"),  # F2: túnel TCP/SSH sobre WebSocket
         ("test_containers.py", "test_containers"),  # Apache-2.0 Docker container driver
         ("test_vision_e2e.py", "test_vision_e2e"),  # paridad de visión: enroll/GPU/SSH/leads/installers
-        ("test_ecosystem_15.py", "test_ecosystem_15"),
-        ("test_issue_19_contracts.py", "test_issue_19_contracts"),  # issue #15: Incus/export/reservas/OIDC/metrics/SBOM
-        ("test_issue_19_runtimes.py", "test_issue_19_runtimes"),
+        ("test_ecosystem_15.py", "test_ecosystem_15"),  # issue #15: Incus/export/reservas/OIDC/metrics/SBOM
+        ("test_issue_19_contracts.py", "test_issue_19_contracts"),  # issue #19: runtimes hardware-agnósticos
+        ("test_issue_19_runtimes.py", "test_issue_19_runtimes"),  # issue #19: planner/gpu-mux + API de runtimes
+        ("test_ai_endpoints_manifest.py", "test_ai_endpoints_manifest"),  # AI endpoints: validación de manifiestos
+        ("test_ai_endpoints_backend.py", "test_ai_endpoints_backend"),  # AI endpoints: CRUD/cuotas/autostop/proxy/streaming
+        ("test_ai_vm_isolation.py", "test_ai_vm_isolation"),  # Aislamiento AI: /vm no expone VMs de soporte; start del endpoint
+        ("test_ai_endpoints_agent.py", "test_ai_endpoints_agent"),  # AI endpoints: contrato VM/QEMU/túnel del agente
+        ("test_provisioning_resilience.py", "test_provisioning_resilience"),  # provisioning: wait_task/start fail-fast/liveness VM (caso 2026-12-18)
+        ("test_ai_bake.py", "test_ai_bake"),  # AI: bake de plantillas + fetch condicional (fast path < 5 min)
+        ("test_ai_warm_pool.py", "test_ai_warm_pool"),  # AI: warm pool GPU (adopcion/evict/backoff) — deploy < 5 min
+        ("test_hpc_backend.py", "test_hpc_backend"),  # HPC: clústeres Slurm por usuario (billing hold&refund, estado, API)
+        ("test_hpc_console_e2e.py", "test_hpc_console_e2e"),  # HPC: e2e desde la consola de usuario (pestaña Computo)
     ]
     for test_file, name in tests:
         try:

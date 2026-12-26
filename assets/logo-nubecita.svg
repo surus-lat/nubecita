@@ -1,4 +1,1 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" width="24" height="24" role="img" aria-label="nubecita">
-  <path d="M7 18h9.5a3.5 3.5 0 0 0 .6-6.95 5 5 0 0 0-9.66-1.2A4 4 0 0 0 7 18Z" fill="#00A2B0" opacity=".95"/>
-  <circle cx="16.5" cy="14.5" r="3.4" fill="#E5DC75" opacity=".85"/>
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" role="img" aria-label="nubecita"><rect width="100" height="100" rx="20" fill="#241a3a"/><g transform="translate(16 16) scale(.68)"><polygon points="0,30 33.3,6 66.7,30 100,6 100,24 66.7,48 33.3,24 0,48" fill="#d63f86"/><polygon points="0,56 33.3,32 66.7,56 100,32 100,50 66.7,74 33.3,50 0,74" fill="#2aa39a"/><polygon points="0,82 33.3,58 66.7,82 100,58 100,76 66.7,100 33.3,76 0,100" fill="#e2a73a"/></g></svg>

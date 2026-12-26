@@ -1,0 +1,4 @@
+{
+  "_comment": "Copiar a /etc/nubecita/federation.json en producción. No commitear el real.",
+  "example-org.edu.ar": "http://localhost:9001"
+}

@@ -1,0 +1,5 @@
+{
+   "exitcode" : 0,
+   "exited" : 1,
+   "out-data" : "{\"Hostname\":\"gpu-template\",\"Domainname\":\"\",\"User\":\"\",\"AttachStdin\":false,\"AttachStdout\":false,\"AttachStderr\":false,\"ExposedPorts\":{\"8830/tcp\":{}},\"Tty\":false,\"OpenStdin\":false,\"StdinOnce\":false,\"Env\":[\"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\",\"LD_LIBRARY_PATH=/opt/compat-lib\",\"HOME=/root\",\"PYTHONUNBUFFERED=1\"],\"Cmd\":[\"/root/Basalt-Ampere/.venv-conv/bin/python\",\"-m\",\"serve.server\",\"--model\",\"/models/Qwen4-35B-A3B-abliterated.basalt\",\"--engine-bin\",\"/root/Basalt-Ampere/bin/basalt\",\"--gpu\",\"0\",\"--port\",\"8830\",\"--host\",\"0.0.0.0\",\"--max-context\",\"262144\",\"--max-running\",\"3\",\"--kv\",\"int8\",\"--ple-io\",\"ram\"],\"Image\":\"nubecita/basalt-qwen4-35b:0.2\",\"Volumes\":null,\"WorkingDir\":\"/root/Basalt-Ampere\",\"Entrypoint\":null,\"OnBuild\":null,\"Labels\":{\"org.opencontainers.image.version\":\"22.04\"}}\n"
+}

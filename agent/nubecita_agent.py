@@ -3,6 +3,7 @@
 
 Uso:
     nubecita-agent preflight
+    nubecita-agent setup-gpu [--apply] [--json]
     nubecita-agent enroll --server URL --token TOKEN [--class dedicated|shared] [--schedule 9-18]
     nubecita-agent run [--server URL] [--runtime auto|qemu|fake] [--no-tunnel]
     nubecita-agent pause-now     # flag manual para indicar dueño activo
@@ -16,6 +17,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import signal
 import socket
@@ -27,8 +29,12 @@ import sys
 import threading
 import time
 import urllib.parse
+from urllib.request import Request as _URLRequest, urlopen as _urlopen
 from pathlib import Path
 from typing import Optional, Protocol, Dict, Any, Tuple
+
+# User-Agent por defecto: Cloudflare bloquea (403/1010) a Python-urllib
+AGENT_USER_AGENT = "nubecita-agent/1.0"
 
 # Config dir para credenciales
 CONFIG_DIR = Path(os.environ.get("NUBECITA_CONFIG_DIR", "~/.config/nubecita-agent")).expanduser()
@@ -91,42 +97,267 @@ def _detect_disk_free_gb(path: Optional[Path] = None) -> int:
         return 10
 
 
-def detect_gpus() -> list[dict]:
-    """Detecta GPUs NVIDIA vía nvidia-smi (sin dependencias externas)."""
-    smi = shutil.which("nvidia-smi")
-    if not smi:
-        return []
+NUBECITA_SYSFS_ROOT = Path(os.environ.get("NUBECITA_SYSFS_ROOT", "/sys"))
+
+# Modelos que aparecen en hardware viejo donde lspci no siempre está instalado.
+_PCI_MODEL_FALLBACK = {
+    "10de:0de3": "GeForce GT 635M",
+}
+
+
+def _normalize_pci_addr(addr: str) -> str:
+    """Normaliza `00000000:01:00.0` / `01:00.0` a `0000:01:00.0`."""
+    m = re.match(
+        r"^(?:([0-9a-fA-F]+):)?([0-9a-fA-F]{2}):([0-9a-fA-F]{2})\.([0-7])$",
+        str(addr or "").strip(),
+    )
+    if not m:
+        return str(addr or "").strip().lower()
+    domain, bus, slot, func = m.groups()
+    if not domain:
+        domain = "0000"
+    elif len(domain) > 4:
+        domain = domain[-4:]
+    else:
+        domain = domain.zfill(4)
+    return f"{domain.lower()}:{bus.lower()}:{slot.lower()}.{func}"
+
+
+def _read_sysfs_value(path: Path, default: str = "") -> str:
+    try:
+        return path.read_text().strip()
+    except Exception:
+        return default
+
+
+def _lspci_gpu_model(addr: str) -> str:
+    """Obtiene el nombre comercial desde lspci, si está disponible."""
+    lspci = shutil.which("lspci")
+    if not lspci:
+        return ""
     try:
         out = subprocess.check_output(
-            [
-                smi,
-                "--query-gpu=index,name,memory.total,uuid,pci.bus_id",
-                "--format=csv,noheader,nounits",
-            ],
+            [lspci, "-nn", "-D", "-s", addr],
             text=True,
             stderr=subprocess.DEVNULL,
-            timeout=5,
+            timeout=3,
         )
+    except Exception:
+        return ""
+    # No confundir la clase PCI ni el vendor:device con el modelo.
+    for candidate in re.findall(r"\[([^\]]+)\]", out):
+        if re.fullmatch(r"[0-9a-fA-F]{4}", candidate):
+            continue
+        if re.fullmatch(r"[0-9a-fA-F]{4}:[0-9a-fA-F]{4}", candidate):
+            continue
+        return candidate.strip()
+    m = re.search(r"NVIDIA Corporation\s+(.+)", out)
+    if m:
+        return re.sub(r"\s*\[[0-9a-fA-F:]+\].*$", "", m.group(1)).strip()
+    m = re.search(
+        r"^\S+\s+[^:]+:\s*(.+?)\s*\[[0-9a-fA-F]{4}:[0-9a-fA-F]{4}\](?:\s|$)",
+        out,
+    )
+    return m.group(1).strip() if m else ""
+
+
+def _pci_driver_name(dev_path: Path) -> str:
+    try:
+        return os.path.basename(os.readlink(dev_path / "driver"))
+    except Exception:
+        return ""
+
+
+def _iommu_group(dev_path: Path) -> str:
+    try:
+        return os.path.basename(os.readlink(dev_path / "iommu_group"))
+    except Exception:
+        return ""
+
+
+def _gpu_passthrough_state(addr: str, driver: str, group: str,
+                           sysfs_root: Optional[Path] = None) -> tuple[bool, str]:
+    """True sólo si QEMU/VFIO puede tomar la GPU completa.
+
+    No alcanza con verla por PCI: la función de video y el audio hermano
+    deben estar ligados a vfio-pci y pertenecer a un grupo IOMMU.
+    """
+    root = sysfs_root or NUBECITA_SYSFS_ROOT
+    if not group:
+        return False, "sin grupo IOMMU (activá VT-d/IOMMU en BIOS y kernel)"
+    if driver != "vfio-pci":
+        return False, f"driver del host: {driver or 'ninguno'} (falta vfio-pci)"
+    group_devices = root / "kernel" / "iommu_groups" / group / "devices"
+    try:
+        members = list(group_devices.iterdir())
+    except Exception:
+        return False, "grupo IOMMU no accesible"
+    for member in members:
+        vendor = _read_sysfs_value(member / "vendor")
+        pci_class = _read_sysfs_value(member / "class")
+        if vendor == "0x10de" and _pci_driver_name(member) != "vfio-pci":
+            return False, f"función {member.name} no está en vfio-pci"
+    return True, ""
+
+
+def _display_outputs_for_addr(addr: str,
+                              sysfs_root: Optional[Path] = None) -> list[dict]:
+    """Salidas DRM de una PCI, con estado de conector y uso actual."""
+    root = sysfs_root or NUBECITA_SYSFS_ROOT
+    drm = root / "class" / "drm"
+    target = _normalize_pci_addr(addr)
+    out = []
+    seen = set()
+    try:
+        cards = list(drm.glob("card[0-9]*"))
+    except Exception:
+        return out
+    for card in cards:
+        try:
+            card_dev = _normalize_pci_addr(Path(os.path.realpath(card / "device")).name)
+        except Exception:
+            continue
+        if card_dev != target:
+            continue
+        connectors = list(card.glob(f"{card.name}-*"))
+        connectors += list(drm.glob(f"{card.name}-*"))
+        for conn in connectors:
+            key = os.path.realpath(conn)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append({
+                "connector": conn.name,
+                "status": _read_sysfs_value(conn / "status"),
+                "enabled": _read_sysfs_value(conn / "enabled"),
+            })
+    return out
+
+
+def _gpu_drives_active_display(addr: str, sysfs_root: Optional[Path] = None) -> bool:
+    """True si la GPU maneja (o puede volver a manejar) una salida local.
+
+    ``status`` puede variar por hotplug y ``enabled`` por DPMS. Cualquiera de
+    las dos señales alcanza para no arriesgar una desconexión en caliente o un
+    reboot sin video.
+    """
+    return any(
+        o["status"] == "connected" or o["enabled"] == "enabled"
+        for o in _display_outputs_for_addr(addr, sysfs_root)
+    )
+
+
+def _detect_gpus_sysfs(sysfs_root: Optional[Path] = None) -> list[dict]:
+    """Detecta GPUs NVIDIA presentes en PCI aunque no haya nvidia-smi.
+
+    Esto cubre drivers legacy, GPU ligada a nouveau/vfio-pci y hosts donde
+    el operador sólo necesita passthrough. La GPU se anuncia con su estado
+    real; el scheduler sólo la toma si `passthrough_ready=True`.
+    """
+    root = sysfs_root or NUBECITA_SYSFS_ROOT
+    devices_dir = root / "bus" / "pci" / "devices"
+    try:
+        devices = sorted(devices_dir.iterdir())
     except Exception:
         return []
     gpus = []
-    for line in out.splitlines():
-        parts = [p.strip() for p in line.split(",")]
-        if len(parts) < 5:
+    for dev in devices:
+        vendor = _read_sysfs_value(dev / "vendor")
+        pci_class = _read_sysfs_value(dev / "class")
+        if vendor != "0x10de":
             continue
-        idx, name, mem_mb, uuid, pci = parts[:5]
         try:
-            vram_mb = int(float(mem_mb))
+            if (int(pci_class, 16) >> 16) != 0x03:
+                continue
         except ValueError:
-            vram_mb = 0
+            continue
+        device_id = _read_sysfs_value(dev / "device", "0x0000").replace("0x", "")
+        addr = _normalize_pci_addr(dev.name)
+        model = _lspci_gpu_model(addr) or _PCI_MODEL_FALLBACK.get(
+            f"10de:{device_id.lower()}", f"NVIDIA GPU {device_id.lower()}"
+        )
+        driver = _pci_driver_name(dev)
+        group = _iommu_group(dev)
+        ready, blocker = _gpu_passthrough_state(addr, driver, group, root)
         gpus.append({
-            "index": idx,
-            "model": name,
-            "vram_mb": vram_mb,
-            "uuid": uuid,
-            "addr": pci,
+            "index": str(len(gpus)),
+            "model": model,
+            "vram_mb": 0,
+            "uuid": "",
+            "addr": addr,
             "in_use_by": None,
+            "source": "sysfs",
+            "driver": driver,
+            "iommu_group": group,
+            "passthrough_ready": ready,
+            "passthrough_blocker": blocker,
         })
+    return gpus
+
+
+def detect_gpus() -> list[dict]:
+    """Detecta GPUs NVIDIA por nvidia-smi y, si no hay métricas, por sysfs.
+
+    nvidia-smi enriquece la detección (VRAM/UUID/telemetría), pero no es un
+    requisito: una GPU visible por PCI y preparada para VFIO también debe
+    aparecer en el inventario de nubecita.
+    """
+    smi = shutil.which("nvidia-smi")
+    gpus: list[dict] = []
+    if smi:
+        try:
+            out = subprocess.check_output(
+                [
+                    smi,
+                    "--query-gpu=index,name,memory.total,uuid,pci.bus_id",
+                    "--format=csv,noheader,nounits",
+                ],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+            )
+            for line in out.splitlines():
+                parts = [p.strip() for p in line.split(",")]
+                if len(parts) < 5:
+                    continue
+                idx, name, mem_mb, uuid, pci = parts[:5]
+                try:
+                    vram_mb = int(float(mem_mb))
+                except ValueError:
+                    vram_mb = 0
+                gpus.append({
+                    "index": idx,
+                    "model": name,
+                    "vram_mb": vram_mb,
+                    "uuid": uuid,
+                    "addr": _normalize_pci_addr(pci),
+                    "in_use_by": None,
+                    "source": "nvidia-smi",
+                    # Nunca anunciar capacidad reclamable sólo porque
+                    # nvidia-smi responde: hace falta probar VFIO.
+                    "passthrough_ready": False,
+                    "passthrough_blocker": "no se pudo verificar VFIO/IOMMU",
+                })
+        except Exception:
+            gpus = []
+
+    # Complementar/deduplicar con sysfs: cubre hosts sin driver NVIDIA,
+    # GPUs ya ligadas a vfio-pci y equipos donde nvidia-smi está caído.
+    sysfs_gpus = _detect_gpus_sysfs()
+    known = {_normalize_pci_addr(g.get("addr", "")) for g in gpus}
+    for g in sysfs_gpus:
+        if g["addr"] in known:
+            for existing in gpus:
+                if _normalize_pci_addr(existing.get("addr", "")) == g["addr"]:
+                    existing.update({
+                        "driver": g["driver"],
+                        "iommu_group": g["iommu_group"],
+                        "passthrough_ready": g["passthrough_ready"],
+                        "passthrough_blocker": g["passthrough_blocker"],
+                    })
+                    break
+        else:
+            gpus.append(g)
     return gpus
 
 
@@ -176,8 +407,16 @@ def collect_gpu_metrics() -> list[dict]:
 def run_gpu_burn_in(run_stress: bool = False) -> dict:
     """Verifica salud térmica, link PCIe y compute capability al enrolar."""
     metrics = collect_gpu_metrics()
+    pci_gpus = detect_gpus()
     if not metrics:
-        return {"present": False, "gpu_pcie_ok": True, "gpu_burn_ok": True, "gpu_compute_cap": ""}
+        return {
+            "present": bool(pci_gpus),
+            "gpu_pcie_ok": True,
+            "gpu_burn_ok": True,
+            "gpu_compute_cap": "",
+            "gpus": pci_gpus,
+            "telemetry": False,
+        }
     caps = sorted({m["compute_cap"] for m in metrics if m.get("compute_cap")})
     min_cc = caps[0] if caps else ""
     thermal_ok = all(m["temp_c"] < 88.0 for m in metrics)
@@ -253,6 +492,21 @@ def run_preflight(vm_dir: Optional[str] = None, base_image: Optional[str] = None
             "ok": img_path.exists(),
             "detail": str(img_path) if img_path.exists() else f"no encontrada ({img_path})",
         })
+        if gpus:
+            ready_gpus = [g for g in gpus if g.get("passthrough_ready")]
+            if ready_gpus:
+                gpu_detail = ", ".join(
+                    f"{g['model']} ({g['addr']}, vfio-pci)" for g in ready_gpus
+                )
+            else:
+                gpu_detail = "; ".join(
+                    f"{g['model']}: {g.get('passthrough_blocker', 'no lista')}" for g in gpus
+                )
+            checks.append({
+                "name": "gpu_passthrough",
+                "ok": bool(ready_gpus),
+                "detail": gpu_detail,
+            })
         runtime_detected = "kvm" if kvm_rw else "qemu-tcg"
         ready = bool(kvm_rw and qemu_bin and qemu_img and iso_tool)
     elif system == "darwin":
@@ -292,6 +546,8 @@ def run_preflight(vm_dir: Optional[str] = None, base_image: Optional[str] = None
             "gpu_compute_cap": gpu_check.get("gpu_compute_cap", ""),
             "gpu_pcie_ok": gpu_check.get("gpu_pcie_ok", True),
             "gpu_burn_ok": gpu_check.get("gpu_burn_ok", True),
+            "gpu_passthrough_count": sum(1 for g in gpus if g.get("passthrough_ready")),
+            "gpu_drivers": sorted({g.get("driver", "") for g in gpus if g.get("driver")}),
             "reverse_tunnel": True,
         },
     }
@@ -471,6 +727,10 @@ class QemuRuntime:
     def ssh_port_for_vm(self, vmid: int) -> int:
         return VM_SSH_BASE_PORT + (int(vmid) - VM_ID_BASE)
 
+    def engine_host_port_for_vm(self, vmid: int) -> int:
+        """Puerto loopback del host donde QEMU publica el Engine de la VM."""
+        return int(self._load_spec(vmid).get("engine_host_port") or 0)
+
     def _vm_path(self, vmid: int) -> Path:
         return self._vm_dir / f"vm-{vmid}"
 
@@ -525,6 +785,14 @@ class QemuRuntime:
         pid_file = str(self._pid_file(vmid))
         qmp_sock = str(self._qmp_socket(vmid))
         ssh_port = self.ssh_port_for_vm(vmid)
+        engine_host_port = int(spec.get("engine_host_port") or 0)
+        engine_guest_port = int(spec.get("engine_port") or 0)
+        netdev = f"user,id=net0,hostfwd=tcp:127.0.0.1:{ssh_port}-:22"
+        if engine_host_port and engine_guest_port:
+            # El Engine corre DENTRO de la VM; sólo exponemos su puerto guest en
+            # un puerto local único del host agente para proxy/túnel.
+            netdev += (f",hostfwd=tcp:127.0.0.1:{engine_host_port}-"
+                       f":{engine_guest_port}")
 
         argv = [
             "qemu-system-x86_64",
@@ -534,9 +802,8 @@ class QemuRuntime:
             "-m", str(ram_mb),
             "-drive", f"file={disk_path},format=qcow2,if=virtio",
             "-cdrom", cloudinit_path,
-            "-netdev", f"user,id=net0,hostfwd=tcp:127.0.0.1:{ssh_port}-:22",
+            "-netdev", netdev,
             "-device", "virtio-net-pci,netdev=net0",
-            "-nographic",
             "-pidfile", pid_file,
             "-daemonize",
             "-qmp", f"unix:{qmp_sock},server,nowait",
@@ -568,8 +835,12 @@ class QemuRuntime:
         if isinstance(ssh_keys, str):
             ssh_keys = [k for k in ssh_keys.splitlines() if k.strip()]
 
-        user_data_content = "#cloud-config\n"
+        user_data_content = spec.get("user_data") or ""
+        if not user_data_content:
+            user_data_content = "#cloud-config\n"
         if ssh_keys:
+            if not user_data_content.endswith("\n"):
+                user_data_content += "\n"
             user_data_content += "ssh_authorized_keys:\n"
             for key in ssh_keys:
                 user_data_content += f"  - {key}\n"
@@ -682,6 +953,8 @@ class QemuRuntime:
     def claim_gpu(self, prefer_model: str = "") -> dict:
         gpus = self.free_capacity().get("gpus", [])
         for g in gpus:
+            if g.get("passthrough_ready") is False:
+                continue
             if g.get("in_use_by") is None:
                 if not prefer_model or prefer_model.lower() in (g.get("model", "").lower()):
                     mid = g.get("addr") or g.get("uuid")
@@ -1066,6 +1339,8 @@ def _http_request(method: str, url: str, headers: dict = None, body: dict = None
     import urllib.error
 
     headers = dict(headers or {})
+    headers.setdefault("User-Agent", AGENT_USER_AGENT)
+    headers.setdefault("Accept", "application/json")
     headers["Content-Type"] = "application/json"
 
     data = json.dumps(body).encode() if body is not None else None
@@ -1083,6 +1358,145 @@ def _http_request(method: str, url: str, headers: dict = None, body: dict = None
 # Agent core
 # ═══════════════════════════════════════════════════════════════════════════
 
+def ai_state_dir() -> Path:
+    return Path(os.environ.get(
+        "NUBECITA_AI_STATE_DIR", str(CONFIG_DIR / "ai-endpoints")
+    )).expanduser()
+
+
+def ai_state_path(endpoint_id: str) -> Path:
+    # El id ya viene validado como ep-<hex> del servidor; defensa en profundidad.
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "", endpoint_id)
+    if not safe or safe != endpoint_id:
+        raise ValueError("endpoint_id inválido")
+    return ai_state_dir() / f"{safe}.json"
+
+
+def ai_load_state(endpoint_id: str) -> dict:
+    p = ai_state_path(endpoint_id)
+    if not p.exists():
+        return {}
+    try:
+        data = json.loads(p.read_text())
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def ai_store_state(endpoint_id: str, state: dict) -> None:
+    p = ai_state_path(endpoint_id)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, sort_keys=True))
+    tmp.replace(p)
+
+
+def ai_drop_state(endpoint_id: str) -> None:
+    try:
+        ai_state_path(endpoint_id).unlink()
+    except FileNotFoundError:
+        pass
+
+
+def ai_container_name(endpoint_id: str) -> str:
+    return f"nb-ai-{endpoint_id}"
+
+
+def _ai_allocate_host_port() -> int:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+    finally:
+        s.close()
+
+
+def _ai_sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _ai_download_artifact(server: str, artifact_url: str, credential: str,
+                          sha256: str = "") -> Path:
+    """Descarga el artefacto autorizado desde el servidor nubecita.
+
+    Es una URL relativa al servidor (nunca una URL elegida por el usuario), así
+    que no abre un vector SSRF desde la API pública.
+    """
+    url = server.rstrip("/") + "/" + artifact_url.lstrip("/")
+    fd, tmp_name = tempfile.mkstemp(prefix="nubecita-ai-", suffix=".tar")
+    os.close(fd)
+    tmp = Path(tmp_name)
+    try:
+        req = _URLRequest(url, headers={"Authorization": f"Bearer {credential}"})
+        with _urlopen(req, timeout=300) as resp:
+            with open(tmp, "wb") as out:
+                shutil.copyfileobj(resp, out)
+        if sha256 and _ai_sha256_file(tmp) != sha256.lower():
+            raise RuntimeError("sha256 del artefacto no coincide")
+        return tmp
+    except Exception:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _ai_docker(args: list, timeout: int = 180) -> str:
+    """Ejecuta Docker sin shell y devuelve stdout.  Tests lo reemplazan."""
+    try:
+        proc = subprocess.run(["docker"] + [str(a) for a in args],
+                              capture_output=True, text=True, timeout=timeout)
+    except FileNotFoundError:
+        raise RuntimeError("docker no está instalado en este nodo")
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("docker no respondió a tiempo")
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        raise RuntimeError(detail[:800] or f"docker {args[0]} falló")
+    return proc.stdout.strip()
+
+
+def _ai_docker_ignore(args: list, timeout: int = 120) -> str:
+    try:
+        return _ai_docker(args, timeout)
+    except Exception:
+        return ""
+
+
+def _ai_wait_http_health(host_port: int, health_path: str,
+                         timeout_s: Optional[int] = None) -> None:
+    """Espera a que el motor responda HTTP antes de declarar el endpoint running.
+
+    Cargar un modelo puede tardar minutos; marcar running apenas termina
+    ``docker run`` expondría una API que todavía no acepta conexiones.
+    """
+    if timeout_s is None:
+        timeout_s = int(os.environ.get("NUBECITA_AI_STARTUP_TIMEOUT", "240"))
+    if timeout_s <= 0:
+        return
+    path = health_path if health_path.startswith("/") else "/" + health_path
+    url = f"http://127.0.0.1:{int(host_port)}{path}"
+    deadline = time.monotonic() + timeout_s
+    last = "sin respuesta"
+    while time.monotonic() < deadline:
+        try:
+            with _urlopen(_URLRequest(url, method="GET"), timeout=5) as resp:
+                if 200 <= int(resp.status) < 400:
+                    return
+                last = f"HTTP {resp.status}"
+        except Exception as e:
+            last = str(e)
+        time.sleep(2)
+    raise RuntimeError(
+        f"el motor no pasó el health check {path} en {timeout_s}s: {last}"
+    )
+
+
 class Agent:
     """Agente nubecita que se comunica con el servidor."""
 
@@ -1099,7 +1513,8 @@ class Agent:
         self._tunnel_thread: Optional[threading.Thread] = None
 
     def _headers(self) -> dict:
-        return {"Authorization": f"Bearer {self.credential}"}
+        return {"Authorization": f"Bearer {self.credential}",
+                "User-Agent": AGENT_USER_AGENT}
 
     def _url(self, path: str) -> str:
         return f"{self.server}{path}"
@@ -1140,6 +1555,30 @@ class Agent:
                 ports.add(int(port_fn(vid)))
             else:
                 ports.add(VM_SSH_BASE_PORT + (vid - VM_ID_BASE))
+            engine_fn = getattr(self.runtime, "engine_host_port_for_vm", None)
+            if callable(engine_fn):
+                try:
+                    engine_port = int(engine_fn(vid))
+                except Exception:
+                    engine_port = 0
+                if 1024 < engine_port < 65536:
+                    ports.add(engine_port)
+        # Puertos loopback de AI endpoints vivos.  Solo el agente de este nodo
+        # conoce su propia carpeta de estado; el túnel nunca acepta destinos
+        # arbitrarios del cliente.
+        try:
+            for f in ai_state_dir().glob("ep-*.json"):
+                try:
+                    st = json.loads(f.read_text())
+                except Exception:
+                    continue
+                if st.get("stopped"):
+                    continue
+                hp = int(st.get("host_port") or 0)
+                if 1024 < hp < 65536:
+                    ports.add(hp)
+        except Exception:
+            pass
         return ports
 
     def _get_ssh_reach(self, inv: Optional[Dict[str, str]] = None) -> dict:
@@ -1276,18 +1715,33 @@ class Agent:
         """Envía heartbeat al servidor."""
         inv = self.runtime.inventory()
         cap = self.runtime.free_capacity()
+        gpus = cap.get("gpus", [])
         owner_active, owner_reason = self._owner_policy.state()
 
         body = {
             "cpu_free": cap.get("cpu_free", 0),
             "ram_free_mb": cap.get("ram_free_mb", 0),
             "disk_free_gb": cap.get("disk_free_gb", 0),
-            "gpus": cap.get("gpus", []),
+            "gpus": gpus,
             "gpu_metrics": collect_gpu_metrics(),
             "vm_states": inv,
             "ssh_reach": self._get_ssh_reach(inv),
             "owner_active": owner_active,
             "owner_reason": owner_reason,
+            # Capacidades ligeras para que el panel distinga GPU detectada
+            # de GPU realmente asignable (vfio-pci).
+            "capabilities": {
+                "gpu_count": len(gpus),
+                "gpu_passthrough_count": sum(
+                    1 for g in gpus if g.get("passthrough_ready") is True
+                ),
+                "gpu_pending_count": sum(
+                    1 for g in gpus if g.get("passthrough_ready") is False
+                ),
+                "gpu_drivers": sorted({
+                    g.get("driver", "") for g in gpus if g.get("driver")
+                }),
+            },
         }
 
         return _http_request("POST", self._url("/agent/heartbeat"),
@@ -1315,13 +1769,47 @@ class Agent:
         return _http_request("POST", self._url("/agent/ack"),
                             headers=self._headers(), body=body)
 
+    def _ai_release_gpu(self, mapping_id: str) -> None:
+        if not mapping_id:
+            return
+        fn = getattr(self.runtime, "release_gpu", None)
+        if callable(fn):
+            try:
+                fn(mapping_id)
+            except Exception:
+                pass
+
+    def ai_endpoint_stop(self, *, endpoint_id: str) -> dict:
+        state = ai_load_state(endpoint_id)
+        if not state:
+            return {"ok": True, "status": "absent"}
+        _ai_docker_ignore(["stop", "-t", "20", ai_container_name(endpoint_id)])
+        self._ai_release_gpu(str(state.get("gpu_mapping") or ""))
+        state["gpu_mapping"] = ""
+        state["stopped"] = True
+        state["stopped_at"] = time.time()
+        ai_store_state(endpoint_id, state)
+        return {"ok": True, "status": "stopped"}
+
+    def ai_endpoint_delete(self, *, endpoint_id: str) -> dict:
+        state = ai_load_state(endpoint_id)
+        _ai_docker_ignore(["rm", "-f", ai_container_name(endpoint_id)])
+        if state:
+            self._ai_release_gpu(str(state.get("gpu_mapping") or ""))
+        ai_drop_state(endpoint_id)
+        return {"ok": True, "status": "deleted"}
+
     def execute_command(self, cmd: dict) -> tuple[bool, dict]:
         """Ejecuta un comando y devuelve (ok, result)."""
         op = cmd.get("op")
         args = cmd.get("args", {})
 
         try:
-            if op == "create_vm":
+            if op == "ai_endpoint_stop":
+                return True, self.ai_endpoint_stop(**args)
+            elif op == "ai_endpoint_delete":
+                return True, self.ai_endpoint_delete(**args)
+            elif op == "create_vm":
                 result = self.runtime.create(args.get("vmid"), args)
                 return ("error" not in result), result
             elif op == "start":
@@ -1416,6 +1904,372 @@ class Agent:
 
 
 # ═══════════════════════════════════════════════════════════════════════════
+# GPU passthrough: integración de GPU presente aunque no haya nvidia-smi
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+def _cpu_vendor() -> str:
+    try:
+        for line in Path("/proc/cpuinfo").read_text().splitlines():
+            if line.lower().startswith("vendor_id"):
+                return line.split(":", 1)[1].strip().lower()
+    except Exception:
+        pass
+    return ""
+
+
+def _nvidia_pci_functions() -> list[dict]:
+    """Funciones NVIDIA de video y audio candidatas a VFIO."""
+    out = []
+    devices_dir = NUBECITA_SYSFS_ROOT / "bus" / "pci" / "devices"
+    try:
+        devices = sorted(devices_dir.iterdir())
+    except Exception:
+        return out
+    for dev in devices:
+        if _read_sysfs_value(dev / "vendor") != "0x10de":
+            continue
+        pci_class = _read_sysfs_value(dev / "class")
+        try:
+            base_class = int(pci_class, 16) >> 16
+        except ValueError:
+            continue
+        if base_class not in (0x03, 0x04):
+            continue
+        device_id = _read_sysfs_value(dev / "device", "0x0000").replace("0x", "").lower()
+        addr = _normalize_pci_addr(dev.name)
+        out.append({
+            "addr": addr,
+            "id": f"10de:{device_id}",
+            "class": base_class,
+            "driver": _pci_driver_name(dev),
+            "path": str(dev),
+            "model": _lspci_gpu_model(addr) or "NVIDIA GPU",
+        })
+    return out
+
+
+def _pci_display_functions(sysfs_root: Optional[Path] = None) -> list[dict]:
+    """Todas las controladoras de video PCI (para elegir video de respaldo)."""
+    root = sysfs_root or NUBECITA_SYSFS_ROOT
+    devices_dir = root / "bus" / "pci" / "devices"
+    out = []
+    try:
+        devices = sorted(devices_dir.iterdir())
+    except Exception:
+        return out
+    for dev in devices:
+        pci_class = _read_sysfs_value(dev / "class")
+        try:
+            base_class = int(pci_class, 16) >> 16
+        except ValueError:
+            continue
+        if base_class != 0x03:
+            continue
+        vendor = _read_sysfs_value(dev / "vendor")
+        device_id = _read_sysfs_value(dev / "device", "0x0000").replace("0x", "").lower()
+        out.append({
+            "addr": _normalize_pci_addr(dev.name),
+            "vendor": vendor,
+            "device": device_id,
+            "driver": _pci_driver_name(dev),
+            "path": str(dev),
+            "model": _lspci_gpu_model(_normalize_pci_addr(dev.name)) or (
+                "GPU integrada" if vendor != "0x10de" else "NVIDIA GPU"
+            ),
+        })
+    return out
+
+
+def _video_fallback(sysfs_root: Optional[Path] = None) -> Optional[dict]:
+    """GPU no-NVIDIA con salida conectada para conservar el video local.
+
+    En una laptop Optimus buscamos la iGPU Intel/AMD y un conector conectado
+    (LVDS/eDP/HDMI). Al reservar la NVIDIA para VFIO, el escritorio queda en
+    esta GPU. Si no hay respaldo, el onboarding debe pedir modo headless en
+    vez de dejar el equipo sin salida de video.
+    """
+    for f in _pci_display_functions(sysfs_root):
+        if f["vendor"] == "0x10de":
+            continue
+        known_driver = f["driver"] in ("i915", "xe", "amdgpu", "radeon")
+        # Si el firmware dejó la iGPU en un driver genérico, igual podemos
+        # usarla: agregamos i915/amdgpu al initramfs durante el setup.
+        firmware_igpu = (
+            f["vendor"] in ("0x8086", "0x1002")
+            and f["driver"] in ("", "simple-framebuffer", "simpledrm", "vesa", "efifb")
+        )
+        if not (known_driver or firmware_igpu):
+            continue
+        outputs = [
+            o for o in _display_outputs_for_addr(f["addr"], sysfs_root)
+            if o["status"] == "connected"
+        ]
+        if outputs:
+            enabled = [o for o in outputs if o["enabled"] == "enabled"]
+            chosen = enabled[0] if enabled else outputs[0]
+            return {**f, "connector": chosen["connector"]}
+    return None
+
+
+def _iommu_groups_present() -> bool:
+    try:
+        return any((NUBECITA_SYSFS_ROOT / "kernel" / "iommu_groups").iterdir())
+    except Exception:
+        return False
+
+
+def _kernel_cmdline() -> str:
+    try:
+        return Path("/proc/cmdline").read_text()
+    except Exception:
+        return ""
+
+
+def gpu_setup_status() -> dict:
+    """Estado observable de la GPU sin modificar el host."""
+    gpus = detect_gpus()
+    return {
+        "gpus": gpus,
+        "nvidia_smi": bool(shutil.which("nvidia-smi")),
+        "iommu_groups_present": _iommu_groups_present(),
+        "kernel_iommu_enabled": "iommu=pt" in _kernel_cmdline(),
+        "reboot_required": any(not g.get("passthrough_ready") for g in gpus),
+    }
+
+
+def _write_if_changed(path: Path, content: str, mode: int = 0o644) -> bool:
+    if path.exists():
+        try:
+            if path.read_text() == content:
+                path.chmod(mode)
+                return False
+        except Exception:
+            pass
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content)
+    path.chmod(mode)
+    return True
+
+
+def _ensure_line(path: Path, line: str) -> bool:
+    existing = path.read_text() if path.exists() else ""
+    if line in existing.splitlines():
+        return False
+    prefix = "" if not existing or existing.endswith("\n") else "\n"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(existing + prefix + line + "\n")
+    return True
+
+
+def _run_root_step(args: list[str], timeout: int = 180) -> tuple[int, str]:
+    try:
+        p = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, (p.stdout or "") + (p.stderr or "")
+    except Exception as e:
+        return 1, str(e)
+
+
+def configure_gpu_passthrough(apply: bool = False,
+                              allow_active_display: bool = False) -> dict:
+    """Configura IOMMU/VFIO para las GPUs NVIDIA detectadas.
+
+    Con `apply=False` sólo reporta. Con `apply=True` requiere root y escribe
+    configuración persistente; el cambio de driver se completa al reiniciar.
+    """
+    functions = _nvidia_pci_functions()
+    status = gpu_setup_status()
+    status["changes"] = []
+    status["warnings"] = []
+    if not functions:
+        status["ok"] = False
+        status["error"] = "no se detectó una GPU NVIDIA en PCI"
+        return status
+
+    active_displays = [
+        f for f in functions
+        if f["driver"] in ("nouveau", "nvidia")
+        and _gpu_drives_active_display(f["addr"])
+    ]
+    fallback = _video_fallback()
+    status["video_fallback"] = fallback
+    if active_displays:
+        status["display_preserved"] = bool(fallback)
+
+    if not apply:
+        if active_displays and fallback:
+            status["warnings"].append(
+                f"el video local quedará en {fallback['model']} "
+                f"({fallback['addr']}, {fallback['connector']}) al reservar "
+                "la NVIDIA para VMs"
+            )
+        elif active_displays:
+            status["warnings"].append(
+                "hay una salida activa en NVIDIA y no se detectó video de "
+                "respaldo; --apply no hará cambios salvo modo headless"
+            )
+        status["ok"] = True
+        return status
+
+    if platform.system().lower() != "linux":
+        status["ok"] = False
+        status["error"] = "gpu passthrough sólo se configura automáticamente en Linux"
+        return status
+    if os.geteuid() != 0:
+        status["ok"] = False
+        status["error"] = "se requiere root; ejecutá: sudo nubecita-agent setup-gpu --apply"
+        return status
+
+    if active_displays:
+        names = ", ".join(f"{f['model']} ({f['addr']})" for f in active_displays)
+        if fallback:
+            status["display_preserved"] = True
+            status["warnings"].append(
+                "la GPU NVIDIA maneja una salida activa: " + names + ". "
+                f"El video local se conserva en {fallback['model']} "
+                f"({fallback['addr']}, {fallback['connector']}); al reiniciar "
+                "la NVIDIA queda reservada para VMs. Las salidas cableadas a la "
+                "NVIDIA dejan de tener señal, pero el panel/salida de la iGPU sigue activo."
+            )
+        elif not allow_active_display:
+            status["ok"] = False
+            status["display_preserved"] = False
+            status["error"] = (
+                "la GPU NVIDIA maneja una salida gráfica activa: " + names +
+                ". No se detectó otra GPU con salida conectada para preservar el "
+                "video local. Conectá el monitor a la GPU integrada y reintentá, "
+                "o usá --gpu-passthrough-headless si el equipo no necesita pantalla."
+            )
+            return status
+        else:
+            status["display_preserved"] = False
+            status["warnings"].append(
+                "la GPU NVIDIA maneja una salida gráfica activa: " + names +
+                ". Se fuerza el passthrough sin video de respaldo: al reiniciar "
+                "esa salida dejará de tener señal (modo headless)."
+            )
+
+    vendor = _cpu_vendor().lower()
+    if "genuineintel" in vendor:
+        iommu_arg = "intel_iommu=on"
+    elif "authenticamd" in vendor:
+        iommu_arg = "amd_iommu=on"
+    else:
+        iommu_arg = ""
+        status["warnings"].append("CPU vendor desconocido: no agregué intel_iommu/amd_iommu")
+
+    ids = ",".join(dict.fromkeys(f["id"] for f in functions))
+    modprobe = (
+        "# nubecita: reserva las GPUs NVIDIA para VMs por VFIO.\n"
+        f"options vfio-pci ids={ids}\n"
+        "softdep nouveau pre: vfio-pci\n"
+        "softdep nvidia pre: vfio-pci\n"
+        "softdep nvidiafb pre: vfio-pci\n"
+        "softdep snd_hda_intel pre: vfio-pci\n"
+    )
+    if _write_if_changed(Path("/etc/modprobe.d/nubecita-gpu.conf"), modprobe):
+        status["changes"].append("modprobe: vfio-pci ligado a las GPUs NVIDIA")
+
+    cmdline_parts = ["iommu=pt", f"vfio-pci.ids={ids}"]
+    if iommu_arg:
+        cmdline_parts.insert(0, iommu_arg)
+    grub_cfg = Path("/etc/default/grub.d/99-nubecita-gpu.cfg")
+    grub_content = (
+        "# nubecita: IOMMU + reserva temprana de GPUs NVIDIA para VMs.\n"
+        f"GRUB_CMDLINE_LINUX=\"${{GRUB_CMDLINE_LINUX}} {' '.join(cmdline_parts)}\"\n"
+    )
+    if _write_if_changed(grub_cfg, grub_content):
+        status["changes"].append("grub: IOMMU y vfio-pci.ids")
+
+    initramfs_modules = Path("/etc/initramfs-tools/modules")
+    if initramfs_modules.exists():
+        modules = ["vfio", "vfio_iommu_type1", "vfio_pci"]
+        if fallback and fallback.get("vendor") == "0x8086":
+            modules.insert(0, "i915")
+        elif fallback and fallback.get("vendor") == "0x1002":
+            modules.insert(0, "amdgpu")
+        for mod in modules:
+            if _ensure_line(initramfs_modules, mod):
+                status["changes"].append(f"initramfs: {mod}")
+
+    # pciutils da nombres de modelo; ubuntu-drivers sólo se usa si hay un
+    # driver recomendado para ESTE hardware (no forzamos drivers legacy).
+    if shutil.which("apt-get"):
+        needed = [pkg for pkg in ("pciutils", "kmod") if not shutil.which(pkg)]
+        if needed:
+            rc, out = _run_root_step(["apt-get", "update", "-qq"], timeout=180)
+            if rc == 0:
+                rc, out = _run_root_step(
+                    ["apt-get", "install", "-y", "-qq"] + needed, timeout=300
+                )
+            if rc != 0:
+                status["warnings"].append(f"no se pudieron instalar {needed}: {out[-300:]}")
+            else:
+                status["changes"].append(f"paquetes: {', '.join(needed)}")
+
+    if shutil.which("update-initramfs"):
+        rc, out = _run_root_step(["update-initramfs", "-u", "-k", "all"], timeout=300)
+        if rc != 0:
+            status["warnings"].append(f"update-initramfs falló: {out[-300:]}")
+        else:
+            status["changes"].append("initramfs regenerado")
+    else:
+        status["warnings"].append("update-initramfs no disponible")
+
+    grub_cmd = shutil.which("update-grub")
+    if grub_cmd:
+        rc, out = _run_root_step([grub_cmd], timeout=120)
+        if rc != 0:
+            status["warnings"].append(f"update-grub falló: {out[-300:]}")
+        else:
+            status["changes"].append("grub regenerado")
+    else:
+        status["warnings"].append("update-grub no disponible")
+
+    status["ok"] = True
+    status["reboot_required"] = True
+    status["next_step"] = (
+        "reiniciá el equipo; el video local queda en la GPU integrada (si aplica) "
+        "y la NVIDIA queda ligada a vfio-pci para VMs"
+    )
+    if not Path("/sys/firmware/acpi/tables/DMAR").exists() and "genuineintel" in vendor:
+        status["warnings"].append(
+            "no hay tabla DMAR visible; si tras reiniciar sigue sin IOMMU, habilitá VT-d en BIOS"
+        )
+    return status
+
+
+def cmd_setup_gpu(args):
+    """Detecta/configura GPU passthrough para VMs."""
+    report = configure_gpu_passthrough(
+        apply=bool(getattr(args, "apply", False)),
+        allow_active_display=bool(getattr(args, "force_active_display", False)),
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2))
+        return 0 if report.get("ok") else 1
+    if not report.get("gpus"):
+        print("GPU: no se detectó una GPU NVIDIA en PCI")
+        return 1
+    for g in report["gpus"]:
+        if g.get("passthrough_ready"):
+            state = "lista para VMs (vfio-pci)"
+        else:
+            state = g.get("passthrough_blocker", "pendiente")
+        print(f"GPU: {g['model']} · {g['addr']} · {state}")
+    for change in report.get("changes", []):
+        print(f"  [cambio] {change}")
+    for warning in report.get("warnings", []):
+        print(f"  [aviso] {warning}")
+    if report.get("error"):
+        print(f"  [error] {report['error']}")
+    if report.get("reboot_required"):
+        print("  Reiniciá el equipo para completar el cambio a vfio-pci.")
+        print("  Si después no aparece IOMMU, habilitá VT-d/IOMMU en BIOS/UEFI.")
+    return 0 if report.get("ok") else 1
+
+
+# ═══════════════════════════════════════════════════════════════════════════
 # CLI
 # ═══════════════════════════════════════════════════════════════════════════
 
@@ -1429,7 +2283,8 @@ def cmd_preflight(args):
     print(f"CPU: {report['cpu']} cores · RAM: {report['ram_mb']} MB · Disco libre: {report['disk_gb']} GB")
     print(f"GPUs: {len(report['gpus'])}")
     for g in report["gpus"]:
-        print(f"  - [{g['index']}] {g['model']} ({g['vram_mb']} MB, {g['addr']})")
+        state = "vfio-pci" if g.get("passthrough_ready") else g.get("passthrough_blocker", "no lista")
+        print(f"  - [{g['index']}] {g['model']} ({g['vram_mb']} MB, {g['addr']}) — {state}")
     print("Checks:")
     for c in report["checks"]:
         mark = "OK" if c["ok"] else "WARN"
@@ -1476,6 +2331,8 @@ def cmd_enroll(args):
         "schedule": args.schedule or "",
         "idle_seconds": args.idle_seconds,
         "tunnel": not args.no_tunnel,
+        "runtime": args.runtime,
+        "advertise_host": args.advertise_host or "",
     }
     CONFIG_FILE.write_text(json.dumps(config, indent=2))
     CONFIG_FILE.chmod(0o600)
@@ -1533,7 +2390,11 @@ def cmd_run(args):
     idle_seconds = args.idle_seconds if args.idle_seconds is not None else int(config.get("idle_seconds", 300))
     owner_policy = _build_owner_policy(node_class, schedule_spec, idle_seconds)
 
-    advertise_host = getattr(args, "advertise_host", None) or os.environ.get("NUBECITA_ADVERTISE_HOST")
+    advertise_host = (
+        getattr(args, "advertise_host", None)
+        or os.environ.get("NUBECITA_ADVERTISE_HOST")
+        or config.get("advertise_host", "")
+    )
     tunnel_enabled = config.get("tunnel", True) if not args.no_tunnel else False
 
     agent = Agent(
@@ -1576,10 +2437,26 @@ def main():
     p_pre = subparsers.add_parser("preflight", help="Verificar capacidades del host")
     p_pre.add_argument("--json", action="store_true", help="Salida JSON")
 
+    # setup-gpu
+    p_gpu = subparsers.add_parser(
+        "setup-gpu", help="Detectar y preparar GPUs NVIDIA para VMs (IOMMU/VFIO)"
+    )
+    p_gpu.add_argument("--apply", action="store_true",
+                       help="Escribir configuración de passthrough (requiere root)")
+    p_gpu.add_argument("--json", action="store_true", help="Salida JSON")
+    p_gpu.add_argument(
+        "--force-active-display", action="store_true",
+        help="Aplicar aunque la NVIDIA maneje el monitor (el equipo puede quedar sin video local)",
+    )
+
     # enroll
     p_enroll = subparsers.add_parser("enroll", help="Enrolar el agente")
     p_enroll.add_argument("--server", required=True, help="URL del servidor nubecita")
     p_enroll.add_argument("--token", required=True, help="Token de enrolamiento")
+    p_enroll.add_argument("--runtime", choices=["auto", "fake", "qemu"], default="auto",
+                          help="Runtime a usar al arrancar el servicio (default: auto)")
+    p_enroll.add_argument("--advertise-host", dest="advertise_host",
+                          help="IP de salida a advertir para SSH (default: autodetectar)")
     p_enroll.add_argument("--class", dest="node_class", choices=["dedicated", "shared"],
                           default="dedicated", help="dedicated (24/7) o shared (dueño primero)")
     p_enroll.add_argument("--schedule", default="", help="Horarios de dueño activo (ej: 9-18,20-22)")
@@ -1608,6 +2485,8 @@ def main():
 
     if args.command == "preflight":
         cmd_preflight(args)
+    elif args.command == "setup-gpu":
+        sys.exit(cmd_setup_gpu(args))
     elif args.command == "enroll":
         cmd_enroll(args)
     elif args.command == "run":

@@ -191,6 +191,88 @@ def cmd_res_create(args: argparse.Namespace) -> int:
     return 0 if code in (200, 201) else 1
 
 
+# ── HPC: clústeres Slurm por usuario (la API REST reemplaza la CLI de Slurm) ──
+
+def _hpc(server: str, token: str, method: str, path: str,
+         body: Optional[dict] = None) -> int:
+    code, data = _http_json(method, f"{server}{path}", body=body, token=token)
+    print(json.dumps(data, indent=2, ensure_ascii=False))
+    return 0 if code in (200, 201) else 1
+
+
+def cmd_hpc_clusters(args: argparse.Namespace) -> int:
+    server, token = _auth_ctx(args)
+    return _hpc(server, token, "GET", "/hpc/clusters")
+
+
+def cmd_hpc_create(args: argparse.Namespace) -> int:
+    server, token = _auth_ctx(args)
+    body = {"name": args.name, "compute_count": args.compute,
+            "cpu": args.cpu, "ram_gb": args.ram_gb, "disk_gb": args.disk_gb,
+            "gpu": args.gpu, "gpu_model": args.gpu_model,
+            "gpu_vram_mb": args.gpu_vram_mb}
+    return _hpc(server, token, "POST", "/hpc/clusters", body)
+
+
+def cmd_hpc_status(args: argparse.Namespace) -> int:
+    server, token = _auth_ctx(args)
+    return _hpc(server, token, "GET", f"/hpc/clusters/{args.cluster_id}")
+
+
+def cmd_hpc_submit(args: argparse.Namespace) -> int:
+    server, token = _auth_ctx(args)
+    command = args.command
+    if not command and args.script:
+        command = Path(args.script).read_text(encoding="utf-8")
+    if not command:
+        print("necesitás --command o --script", file=sys.stderr)
+        return 2
+    body = {"command": command, "cpus": args.cpus, "mem_mb": args.mem_mb,
+            "gpus": args.gpus, "walltime_s": args.walltime,
+            "interactive": bool(args.interactive)}
+    if args.name:
+        body["name"] = args.name
+    return _hpc(server, token, "POST", f"/hpc/clusters/{args.cluster_id}/jobs", body)
+
+
+def cmd_hpc_jobs(args: argparse.Namespace) -> int:
+    server, token = _auth_ctx(args)
+    q = f"?state={args.state}" if args.state else ""
+    return _hpc(server, token, "GET", f"/hpc/clusters/{args.cluster_id}/jobs{q}")
+
+
+def cmd_hpc_job_show(args: argparse.Namespace) -> int:
+    server, token = _auth_ctx(args)
+    return _hpc(server, token, "GET", f"/hpc/jobs/{args.job_id}")
+
+
+def cmd_hpc_logs(args: argparse.Namespace) -> int:
+    server, token = _auth_ctx(args)
+    code, data = _http_json("GET",
+                            f"{server}/hpc/jobs/{args.job_id}/logs?tail={args.tail}",
+                            token=token)
+    if code != 200:
+        print(json.dumps(data, indent=2, ensure_ascii=False), file=sys.stderr)
+        return 1
+    print(data.get("text", ""))
+    return 0
+
+
+def cmd_hpc_cancel(args: argparse.Namespace) -> int:
+    server, token = _auth_ctx(args)
+    return _hpc(server, token, "POST", f"/hpc/jobs/{args.job_id}/cancel", {})
+
+
+def cmd_hpc_delete(args: argparse.Namespace) -> int:
+    server, token = _auth_ctx(args)
+    return _hpc(server, token, "DELETE", f"/hpc/clusters/{args.cluster_id}")
+
+
+def cmd_hpc_limits(args: argparse.Namespace) -> int:
+    server, token = _auth_ctx(args)
+    return _hpc(server, token, "GET", "/hpc/limits")
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="nubecita", description="CLI oficial de nubecita")
     p.add_argument("--server", default=DEFAULT_SERVER, help="URL del control plane")
@@ -243,6 +325,66 @@ def build_parser() -> argparse.ArgumentParser:
     p_rc.add_argument("--end-at", type=float, required=True)
     p_rc.add_argument("--reason", default="")
     p_rc.set_defaults(func=cmd_res_create)
+
+    # ── HPC (Slurm gestionado; el token necesita scope "hpc") ──
+    p_hpc = sub.add_parser("hpc", help="Clústeres HPC (Slurm) por usuario")
+    hpc_sub = p_hpc.add_subparsers(dest="hpc_cmd", required=True)
+
+    p_h1 = hpc_sub.add_parser("clusters", help="Lista tus clústeres")
+    p_h1.set_defaults(func=cmd_hpc_clusters)
+
+    p_h2 = hpc_sub.add_parser("create", help="Crea un clúster (1 ctl + N compute)")
+    p_h2.add_argument("--name", required=True)
+    p_h2.add_argument("--compute", type=int, default=2)
+    p_h2.add_argument("--cpu", type=int, default=4)
+    p_h2.add_argument("--ram-gb", type=int, default=8)
+    p_h2.add_argument("--disk-gb", type=int, default=20)
+    p_h2.add_argument("--gpu", type=int, default=0)
+    p_h2.add_argument("--gpu-model", default="")
+    p_h2.add_argument("--gpu-vram-mb", type=int, default=0)
+    p_h2.set_defaults(func=cmd_hpc_create)
+
+    p_h3 = hpc_sub.add_parser("status", help="Estado de un clúster")
+    p_h3.add_argument("cluster_id")
+    p_h3.set_defaults(func=cmd_hpc_status)
+
+    p_h4 = hpc_sub.add_parser("submit", help="Envía un job (batch o interactivo)")
+    p_h4.add_argument("cluster_id")
+    p_h4.add_argument("--command", default="")
+    p_h4.add_argument("--script", default="", help="Archivo con el comando a ejecutar")
+    p_h4.add_argument("--name", default="")
+    p_h4.add_argument("--cpus", type=int, default=1)
+    p_h4.add_argument("--mem-mb", type=int, default=512)
+    p_h4.add_argument("--gpus", type=int, default=0)
+    p_h4.add_argument("--walltime", type=int, default=3600)
+    p_h4.add_argument("--interactive", action="store_true")
+    p_h4.set_defaults(func=cmd_hpc_submit)
+
+    p_h5 = hpc_sub.add_parser("jobs", help="Lista jobs de un clúster")
+    p_h5.add_argument("cluster_id")
+    p_h5.add_argument("--state", default="",
+                      help="queued|provisioning|running|succeeded|failed|canceled|preempted")
+    p_h5.set_defaults(func=cmd_hpc_jobs)
+
+    p_h6 = hpc_sub.add_parser("job", help="Detalle de un job")
+    p_h6.add_argument("job_id")
+    p_h6.set_defaults(func=cmd_hpc_job_show)
+
+    p_h7 = hpc_sub.add_parser("logs", help="Logs de un job (viven en el clúster)")
+    p_h7.add_argument("job_id")
+    p_h7.add_argument("--tail", type=int, default=200)
+    p_h7.set_defaults(func=cmd_hpc_logs)
+
+    p_h8 = hpc_sub.add_parser("cancel", help="Cancela un job (reembolsa el hold)")
+    p_h8.add_argument("job_id")
+    p_h8.set_defaults(func=cmd_hpc_cancel)
+
+    p_h9 = hpc_sub.add_parser("delete", help="Borra un clúster (descarta jobs y logs)")
+    p_h9.add_argument("cluster_id")
+    p_h9.set_defaults(func=cmd_hpc_delete)
+
+    p_h10 = hpc_sub.add_parser("limits", help="Límites y estados de la API HPC")
+    p_h10.set_defaults(func=cmd_hpc_limits)
     return p
 
 

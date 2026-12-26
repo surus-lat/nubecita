@@ -1,0 +1,44 @@
+# Deploy de la app a producción en cada push a main:
+# gate de CI (compilación/sintaxis + ticketera) y deploy con backup y rollback automático.
+name: app-deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    env:
+      FEDERATION_DB: /tmp/nubecita-ci/federation.db
+      CLOUDAPI_DB: /tmp/nubecita-ci/cloud.db
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install deps
+        run: pip install -r requirements.txt
+      - name: Gate (compile/syntax)
+        run: python3 ci/check.py
+      - name: Ticketera tests
+        run: python3 tests/test_tickets.py
+
+  deploy:
+    needs: gate
+    runs-on: [self-hosted, linux]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Deploy to production
+        run: |
+          ssh -i /home/runner/.ssh/id_ed25519_deploy \
+              -o BatchMode=yes -o StrictHostKeyChecking=accept-new \
+              root@192.168.1.137 'bash -s -- origin/main' < deploy/app-deploy.sh
+      - name: Verify public health
+        run: |
+          curl -sS -fA 'Mozilla/5.0' --retry 5 --retry-delay 3 --retry-all-errors \
+               -o /dev/null -w 'public health: %{http_code}\n' \
+               https://surus.nubecita.lat/health

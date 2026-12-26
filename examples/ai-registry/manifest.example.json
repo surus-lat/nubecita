@@ -1,0 +1,27 @@
+{
+  "images": [
+    {
+      "id": "llama-qwen-7b",
+      "name": "Qwen 7B en llama.cpp",
+      "description": "Chat general en una GPU de nubecita",
+      "image": "nubecita/llama-qwen:0.1",
+      "engine": "llama.cpp",
+      "model": "Qwen/Qwen2.5-7B-Instruct",
+      "api": "openai",
+      "port": 8080,
+      "health_path": "/health",
+      "artifact": "artifacts/llama-qwen-0.1.tar",
+      "sha256": "",
+      "resources": {
+        "cpu": 8,
+        "ram_mb": 16384,
+        "disk_gb": 30,
+        "gpu": 1,
+        "gpu_model": "RTX A5000",
+        "vram_mb": 16000
+      },
+      "command": ["--ctx", "8192"],
+      "autostop_minutes": 15
+    }
+  ]
+}

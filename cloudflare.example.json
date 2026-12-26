@@ -1,0 +1,5 @@
+{
+  "_comment": "Copiar a /etc/nubecita/cloudflare.json en producción",
+  "account_id": "tu-account-id",
+  "api_token": "tu-api-token"
+}

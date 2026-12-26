@@ -212,6 +212,18 @@ class FakeDriver:
     async def inject_ssh(self, vmid: int, keys: str) -> dict:
         self.calls.append(("inject_ssh", vmid, keys))
         return {"ok": True}
+
+    async def write_cloudinit_snippet(self, vmid: int, content: str) -> str:
+        self.calls.append(("write_cloudinit_snippet", vmid, content))
+        return f"fake:snippets/nubecita-cd-{vmid}.yaml"
+
+    async def inject_tmpfs_service(self, vmid: int) -> dict:
+        self.calls.append(("inject_tmpfs_service", vmid))
+        return {"ok": True}
+
+    async def gpu_health(self) -> dict:
+        self.calls.append(("gpu_health",))
+        return dict(getattr(self, "_gpu_health_data", {}))
     
     async def exec_command(self, vmid: int, cmd: str) -> dict:
         self.calls.append(("exec_command", vmid, cmd))
@@ -296,8 +308,17 @@ class FakeDriver:
         out = dest_path or os.path.join(tempfile.gettempdir(), f"nubecita-vm-{vmid}.qcow2")
         # Cabecera mínima QCOW2 (QFI\xfb v3) para tests de salida verificada (SCS)
         header = b"QFI\xfb" + (3).to_bytes(4, "big") + b"\x00" * 64
-        with open(out, "wb") as f:
-            f.write(header)
+        try:
+            with open(out, "wb") as f:
+                f.write(header)
+        except OSError:
+            # Residual de otro usuario en el tempdir compartido (corrió el
+            # gate como root y ahora corre como cideploy): path único.
+            fd, out = tempfile.mkstemp(prefix=f"nubecita-vm-{vmid}-",
+                                       suffix=".qcow2",
+                                       dir=tempfile.gettempdir())
+            with os.fdopen(fd, "wb") as f:
+                f.write(header)
         return {"vmid": vmid, "format": "qcow2", "path": out, "size_bytes": len(header)}
 
 

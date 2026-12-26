@@ -1,0 +1,37 @@
+# CI: the landing + console stay honest (single-site allowlist, routes).
+name: site-check
+
+on:
+  pull_request:
+    paths:
+      - "website/**"
+      - "tests/test_site.py"
+      - "web/index.html"
+      - "tests/test_console_ai_ux.py"
+  push:
+    branches: [main]
+    paths:
+      - "website/**"
+      - "tests/test_site.py"
+      - "web/index.html"
+      - "tests/test_console_ai_ux.py"
+
+jobs:
+  test-site:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install deps
+        run: pip install -r requirements.txt
+      - name: Run AI endpoint UX tests
+        run: python3 tests/test_console_ai_ux.py
+      - name: Run site tests
+        run: python3 tests/test_site.py

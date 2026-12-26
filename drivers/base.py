@@ -10,7 +10,7 @@ La interfaz es ASYNC porque la mayoría de operaciones son I/O-bound
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Protocol, Optional, Any, Literal, runtime_checkable
+from typing import Any, Literal, Optional, Protocol, runtime_checkable
 
 
 @dataclass(frozen=True)
@@ -45,10 +45,16 @@ class DriverError(Exception):
     status_code: el HTTP status a devolver (502 para errores de backend,
                  409 para conflictos, etc.)
     detail: mensaje para el usuario/admin
+    http_status: HTTP status REAL del backend (PVE/Incus) cuando el driver
+                 habla con una API — permite distinguir 404 (recurso
+                 inexistente) de errores transitorios (5xx/race). El
+                 llamador NO debe asumir que un error de transporte
+                 significa "el recurso no existe".
     """
-    def __init__(self, status_code: int, detail: str):
+    def __init__(self, status_code: int, detail: str, http_status: Optional[int] = None):
         super().__init__(detail)
         self.status_code = status_code
+        self.http_status = http_status
         self.detail = detail
 
 
@@ -203,6 +209,45 @@ class NodeDriver(Protocol):
         """
         ...
 
+    # ─── Operaciones de host ──────────────────────────────────────────────
+    # Escape hatches que la API del backend no expone: escribir archivos
+    # dentro de un guest, proveer user-data cloud-init a VMs clonadas de
+    # plantilla y leer la salud eléctrica de las GPUs del host. Cada driver
+    # las resuelve con su mecanismo nativo o con su equivalente:
+    #   - proxmox: worker cloud-inject (root en el nodo)
+    #   - agent:   comandos al agente del nodo (user-data en create(), etc.)
+    #   - fake:    registran la llamada (tests)
+    # Semántica de error: DriverError(502) si el mecanismo falla, 501 si el
+    # backend no tiene equivalente. app.py traduce a HTTPException.
+
+    async def write_cloudinit_snippet(self, vmid: int, content: str) -> str:
+        """Provee el user-data cloud-init de una VM y devuelve su referencia.
+
+        PVE: escribe un snippet en el storage del host vía el worker y devuelve
+        el volid para `cicustom` (p.ej. 'STORAGE:snippets/nubecita-cd-6100.yaml').
+        Otros backends: implementarlo si tienen mecanismo equivalente; si no,
+        DriverError(501) con mensaje claro.
+        """
+        ...
+
+    async def inject_tmpfs_service(self, vmid: int) -> dict:
+        """(LXC en PVE) Inyecta tmpfs-limits.service vía el worker del host.
+
+        systemd dimensiona /dev/shm, /run y /run/user/0 contra la RAM del HOST
+        antes de que lxcfs sirva el valor del container; el service remonta los
+        tmpfs a proporción de la RAM real del container en cada boot.
+        No-op ({"ok": True, "skipped": True}) en backends donde no aplica.
+        """
+        ...
+
+    async def gpu_health(self) -> dict:
+        """Salud eléctrica de las GPUs del nodo: {addr: {"alive": bool, ...}}.
+
+        Fail-open: {} si el backend no lo soporta o la probe falla — nunca
+        castigar al pool de GPUs por un monitor caído.
+        """
+        ...
+
     # ─── Operaciones adicionales (W2.5) ───────────────────────────────────
 
     async def system_info(self) -> dict:
@@ -221,7 +266,13 @@ class NodeDriver(Protocol):
         ...
 
     async def wait_task(self, upid: str, timeout: int = 180) -> dict:
-        """Espera el UPID hasta terminarse (para backends con tareas async)."""
+        """Espera el UPID hasta terminarse (para backends con tareas async).
+
+        Contratos: éxito → status final; tarea fallida → DriverError (PVE
+        reporta el texto del error en exitstatus); timeout de espera → lo
+        último visto (puede ser {}): los consumidores que dependen del
+        resultado verifican el estado final por su cuenta.
+        """
         ...
 
     async def get_config(self, vmid: int, kind: str = "qemu") -> dict:

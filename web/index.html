@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" type="image/svg+xml" href="/assets/favicon.svg">
 <title>Consola nubeCITA</title>
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/xterm@5.3.0/css/xterm.css">
 <script src="https://cdn.jsdelivr.net/npm/xterm@5.3.0/lib/xterm.js"></script>
@@ -24,7 +25,7 @@
 html{color-scheme:light;overflow-y:scroll}
 body{margin:0;font:14px/1.5 var(--body);background-color:var(--bg);background-image:radial-gradient(rgba(36,26,58,.10) 1px,transparent 1px);background-size:24px 24px;background-position:-1px -1px;color:var(--txt)}
 a{color:var(--acc)}
-code,.mono{font-family:var(--mono);font-size:.92em}
+code,.mono{font-family:var(--mono);font-size:max(0.92em,12px)}
 code{background:var(--panel2);padding:1px 5px;border-radius:4px}
 :focus-visible{outline:2px solid var(--acc);outline-offset:1px}
 
@@ -80,7 +81,7 @@ button.sm{padding:4px 10px;font-size:12px}
 
 table{width:100%;border-collapse:collapse;font-size:13px}
 th{color:var(--mut);text-align:left;font-weight:500;border-bottom:1px solid var(--line);
-  padding:7px 8px;font-size:11px;text-transform:uppercase;letter-spacing:.05em}
+  padding:7px 8px;font-size:12px;text-transform:uppercase;letter-spacing:.05em}
 td{padding:9px 8px;border-bottom:1px solid var(--line2);vertical-align:middle}
 tr:last-child td{border-bottom:0}
 tbody tr{transition:background .12s}
@@ -88,7 +89,7 @@ tbody tr:hover{background:rgba(0,162,176,.08)}
 tr.rowdead td{color:var(--mut)}
 tr.rowdead td:first-child b{font-weight:400;text-decoration:line-through}
 
-.pill{display:inline-block;padding:2px 9px;border-radius:99px;font-size:11px;font-weight:600;white-space:nowrap}
+.pill{display:inline-block;padding:2px 9px;border-radius:99px;font-size:12px;font-weight:600;white-space:nowrap}
 .pill::before{content:"";display:inline-block;width:6px;height:6px;border-radius:50%;margin-right:6px;background:currentColor;vertical-align:1px}
 .pill.running{background:#d9ebe6;color:var(--ok)}
 .pill.stopped{background:#f4e6c6;color:var(--warn)}
@@ -98,6 +99,155 @@ tr.rowdead td:first-child b{font-weight:400;text-decoration:line-through}
 .pill.drift{background:#f4e6c6;color:var(--warn);margin-left:6px}
 .pill.provisioning{background:var(--acc-dim);color:var(--acc);animation:blink 1.2s ease-in-out infinite}
 .pill.deleting{background:#f4e6c6;color:var(--warn);animation:blink 1.2s ease-in-out infinite}
+.autoscale-badge{display:inline-block;padding:2px 8px;background:var(--acc-dim);color:var(--acc);border-radius:6px;font-size:12px;font-weight:600;white-space:nowrap}
+.autoscale-badge::before{content:"⚡";margin-right:4px}
+.wizard-steps{display:flex;gap:8px;padding:12px 18px;background:var(--panel2);border-bottom:1px solid var(--line)}
+.wizard-step{display:flex;align-items:center;gap:6px;padding:4px 12px;border-radius:16px;font-size:12px;color:var(--mut)}
+.wizard-step .num{width:18px;height:18px;border-radius:50%;background:var(--panel3);display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:600}
+.wizard-step.active{background:var(--acc-dim);color:var(--acc)}
+.wizard-step.active .num{background:var(--acc);color:#fff}
+.wizard-step.done{color:var(--ok)}
+.wizard-step.done .num{background:var(--ok);color:#fff}
+.cost-breakdown{display:flex;flex-wrap:wrap;gap:12px;margin-top:8px;padding-top:8px;border-top:1px solid var(--line2);font-size:12px;color:var(--mut)}
+.cost-breakdown b{color:var(--txt)}
+.preview-box{background:var(--panel2);border:1px dashed var(--line);border-radius:8px;padding:14px;margin-top:14px}
+.preview-box .label{font-size:12px;color:var(--mut);text-transform:uppercase;letter-spacing:.06em;margin-bottom:10px}
+.preview-visual{display:flex;align-items:center;justify-content:center;gap:16px}
+.preview-icon{width:36px;height:36px;background:var(--panel3);border-radius:6px;display:flex;align-items:center;justify-content:center;font-size:16px}
+.preview-replicas{display:flex;gap:4px}
+.preview-replica{width:28px;height:28px;background:var(--ok-dim);border:1px solid var(--ok);border-radius:4px;display:flex;align-items:center;justify-content:center;font-size:9px;font-weight:600;color:var(--ok)}
+
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   NUEVO LAYOUT: Sidebar + Dashboard (estilo mockup)
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+/* App layout con sidebar */
+#clientRoot{min-height:calc(100vh - 100px)}
+
+/* Sidebar - using existing #sidebar nav, not this */
+.sidebar-new{display:none}
+/* Sidebar brand/nav/user styles - not used, existing #sidebar handles nav */
+
+/* Main content area */
+.main-content{padding:20px 24px;overflow-y:auto;min-height:0}
+.main-topbar{display:flex;align-items:center;justify-content:space-between;margin-bottom:20px}
+.main-topbar h2{font:600 18px/1.3 var(--disp);margin:0}
+.topbar-actions{display:flex;gap:10px}
+
+/* Stats row mejorada */
+.stats-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:14px;margin-bottom:20px}
+.stat-card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px 18px;transition:box-shadow 0.2s}
+.stat-card:hover{box-shadow:var(--shadow)}
+.stat-card .label{font-size:12px;color:var(--mut);text-transform:uppercase;letter-spacing:0.06em;margin-bottom:6px}
+.stat-card .value{font:700 26px/1.1 var(--disp);letter-spacing:-0.02em}
+.stat-card .value small{font:500 13px var(--body);color:var(--mut)}
+.stat-card .change{display:inline-flex;align-items:center;gap:4px;font-size:12px;font-weight:600;margin-top:6px;padding:2px 8px;border-radius:99px}
+.stat-card .change.up{background:var(--ok-dim,#d9ebe6);color:var(--ok)}
+.stat-card .change.down{background:var(--bad-dim,#f3ddd5);color:var(--bad)}
+.stat-card .change.neutral{background:var(--panel2);color:var(--mut)}
+
+/* Tooltips compactos (?) — el texto largo vive acá, no en el formulario */
+.tip{display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;
+  border-radius:50%;border:1px solid var(--line);color:var(--mut);font-size:10px;font-weight:600;
+  cursor:help;margin-left:5px;vertical-align:1px;flex:0 0 14px;user-select:none}
+.tip:hover,.tip:focus{color:var(--acc);border-color:var(--acc);outline:none}
+.rangehint{font-size:11px;color:var(--mut);flex:0 0 auto}
+
+/* Health cards del Resumen: altura estable, filas acotadas, escala a 100 unidades */
+.hcard{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:14px 16px;
+  display:flex;flex-direction:column;gap:9px;min-height:178px;max-height:178px;overflow:hidden;
+  transition:box-shadow .2s;cursor:pointer}
+.hcard:hover{box-shadow:var(--shadow)}
+.hcard-top{display:flex;align-items:baseline;justify-content:space-between;gap:8px}
+.hcard-top .t{font-size:12px;color:var(--mut);text-transform:uppercase;letter-spacing:.06em}
+.hcard-top .n{font:700 20px/1 var(--disp);letter-spacing:-.02em;color:var(--txt)}
+.hcard-top .n small{font:500 12px var(--body);color:var(--mut)}
+.hload{height:4px;border-radius:2px;background:var(--panel2);overflow:hidden;flex:0 0 4px}
+.hload>i{display:block;height:100%;border-radius:2px;background:var(--ok);transition:width .4s}
+.hload>i.warn{background:var(--warn)}
+.hload>i.bad{background:var(--bad)}
+.hrows{display:flex;flex-direction:column;gap:5px;flex:1;min-height:0;overflow:hidden}
+.hrow{display:flex;align-items:center;gap:7px;font-size:12px;min-width:0;color:var(--txt)}
+.hrow .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hrow .sub{color:var(--mut);font-size:11px;flex:0 0 auto}
+.hdot{width:7px;height:7px;border-radius:50%;flex:0 0 7px;background:var(--mut)}
+.hdot.ok{background:var(--ok)}
+.hdot.bad{background:var(--bad)}
+.hdot.warn{background:var(--warn);animation:blink 1.2s ease-in-out infinite}
+.hmore{font-size:12px;color:var(--acc);cursor:pointer;background:none;border:0;padding:0;text-align:left;flex:0 0 auto}
+.hmore:hover{text-decoration:underline}
+.hempty{font-size:12px;color:var(--mut);flex:1;display:flex;align-items:center}
+.dashmeta{display:flex;gap:16px;font-size:12px;color:var(--mut);margin:-8px 0 18px 2px;min-height:16px;flex-wrap:wrap}
+
+/* Metrics grid */
+.metrics-grid{display:grid;grid-template-columns:2fr 1fr;gap:14px;margin-bottom:20px}
+@media(max-width:1100px){.metrics-grid{grid-template-columns:1fr}}
+.chart-card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px}
+.chart-header{display:flex;align-items:center;justify-content:space-between;margin-bottom:14px}
+.chart-header h4{font:500 13px var(--body);color:var(--txt);margin:0}
+.chart-tabs{display:flex;gap:4px}
+.chart-tab{padding:4px 10px;border-radius:6px;font-size:12px;font-weight:500;color:var(--mut);cursor:pointer;border:none;background:none;transition:all 0.15s}
+.chart-tab:hover{color:var(--txt);background:var(--panel2)}
+.chart-tab.active{background:var(--acc-dim);color:var(--acc)}
+.chart-placeholder{height:160px;background:var(--panel2);border-radius:8px;position:relative;overflow:hidden}
+.chart-line{position:absolute;bottom:0;left:0;right:0;height:100%;background:linear-gradient(180deg,var(--acc-dim) 0%,transparent 100%);clip-path:polygon(0% 70%,10% 60%,20% 75%,30% 50%,40% 60%,50% 35%,60% 50%,70% 30%,80% 45%,90% 25%,100% 40%,100% 100%,0% 100%)}
+.usage-bars{display:flex;flex-direction:column;gap:12px}
+.usage-row{display:flex;align-items:center;gap:10px}
+.usage-row .ulabel{width:60px;font-size:12px;color:var(--mut);text-align:right}
+.usage-row .ubar{flex:1;height:8px;background:var(--panel3);border-radius:4px;overflow:hidden}
+.usage-row .ufill{height:100%;background:var(--acc);border-radius:4px;transition:width 0.5s ease,background 0.3s}
+.usage-row .ufill.warn{background:var(--warn)}
+.usage-row .ufill.danger{background:var(--bad)}
+.usage-row .upct{width:40px;font-size:12px;font-family:var(--mono);color:var(--mut)}
+
+/* Activity list */
+.activity-list{display:flex;flex-direction:column;gap:2px}
+.activity-item{display:flex;align-items:center;gap:12px;padding:10px 12px;border-radius:8px;transition:background 0.15s}
+.activity-item:hover{background:var(--panel2)}
+.activity-icon{width:32px;height:32px;border-radius:8px;display:flex;align-items:center;justify-content:center;font-size:14px;flex-shrink:0}
+.activity-icon.scale{background:var(--acc-dim);color:var(--acc)}
+.activity-icon.create{background:var(--ok-dim,#d9ebe6);color:var(--ok)}
+.activity-icon.delete{background:var(--bad-dim,#f3ddd5);color:var(--bad)}
+.activity-icon.start{background:var(--ok-dim,#d9ebe6);color:var(--ok)}
+.activity-icon.stop{background:var(--warn-dim,#f4e6c6);color:var(--warn)}
+.activity-info{flex:1;min-width:0}
+.activity-info .title{font-size:13px;font-weight:500}
+.activity-info .time{font-size:12px;color:var(--mut)}
+
+/* Section headers */
+.section-header{display:flex;align-items:center;justify-content:space-between;margin-bottom:14px}
+.section-header h3{font:500 12px var(--body);color:var(--mut);text-transform:uppercase;letter-spacing:0.06em;margin:0}
+
+/* Resource cards grid */
+.resources-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:14px}
+.resource-card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px;transition:all 0.2s ease;cursor:pointer}
+.resource-card:hover{border-color:var(--line);box-shadow:var(--shadow);transform:translateY(-2px)}
+.resource-header{display:flex;align-items:flex-start;justify-content:space-between;margin-bottom:14px}
+.resource-info h4{font:600 15px/1.3 var(--disp);margin:0 0 3px}
+.resource-info .type{font-size:12px;color:var(--mut);font-family:var(--mono)}
+.resource-metrics{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:14px}
+.resource-metric{background:var(--panel2);border-radius:8px;padding:10px}
+.resource-metric .mlabel{font-size:10px;color:var(--mut);text-transform:uppercase;letter-spacing:0.05em;margin-bottom:4px}
+.resource-metric .mvalue{font:600 15px var(--mono)}
+.metric-bar{height:4px;background:var(--panel3);border-radius:2px;margin-top:6px;overflow:hidden}
+.metric-bar-fill{height:100%;border-radius:2px;transition:width 0.3s ease}
+.metric-bar-fill.low{background:var(--ok)}
+.metric-bar-fill.medium{background:var(--warn)}
+.metric-bar-fill.high{background:var(--bad)}
+.autoscale-row{display:flex;align-items:center;gap:8px;padding:8px 12px;background:var(--panel2);border-radius:8px;font-size:12px;border:1px solid var(--line2)}
+.autoscale-row .icon{width:16px;height:16px;color:var(--acc)}
+.autoscale-row .range{color:var(--mut)}
+.autoscale-row .current{font-weight:600;color:var(--txt);font-family:var(--mono)}
+.resource-actions{display:flex;gap:8px;margin-top:12px;padding-top:12px;border-top:1px solid var(--line2)}
+
+/* Colors that might be missing */
+:root{--ok-dim:#d9ebe6;--bad-dim:#f3ddd5;--warn-dim:#f4e6c6}
+
+/* Hide old layout elements when new layout is active */
+#clientRoot .statrow{display:none}
+#clientRoot #lowBal:empty{display:none}
+
 .pill.t_open,.pill.t_in_progress{background:var(--panel3);color:var(--mut)}
 .pill.t_resolved{background:#d9ebe6;color:var(--ok)}
 .pill.t_closed{background:#f3ddd5;color:var(--bad)}
@@ -112,16 +262,22 @@ tr.rowdead td:first-child b{font-weight:400;text-decoration:line-through}
 
 .stat{display:flex;flex-direction:column;gap:2px;padding:12px 14px;background:var(--panel);
   border:1px solid var(--line);border-radius:12px}
-.stat .k{font-size:11px;color:var(--mut);text-transform:uppercase;letter-spacing:.07em}
+.stat .k{font-size:12px;color:var(--mut);text-transform:uppercase;letter-spacing:.07em}
 .stat .v{font:700 24px/1.1 var(--disp);letter-spacing:-.02em}
 .stat .v small{font:500 13px var(--body);color:var(--mut)}
-.stat .pct{font-size:11px;color:var(--mut)}
+.stat .pct{font-size:12px;color:var(--mut)}
 .statrow{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px}
 .lowbal{margin-top:10px;padding:10px 14px;border-radius:12px;font-size:13px;background:#f4e6c6;
   border:1px solid var(--warn);color:var(--warn)}
 
 .msg{font-size:13px;margin-top:10px;min-height:0}
 .msg.err{color:var(--bad)} .msg.ok{color:var(--ok)} .msg.info{color:var(--mut)}
+/* ── banner: sin claves públicas SSH ── */
+.keybanner{display:flex;align-items:center;gap:10px;margin:0 0 16px;padding:10px 14px;
+  background:var(--panel);border:1px solid var(--line);border-left:4px solid var(--warn);
+  border-radius:10px;color:var(--txt);font-size:13px;cursor:pointer}
+.keybanner:hover{border-color:var(--warn);box-shadow:var(--shadow)}
+.keybanner .kb-cta{margin-left:auto;font-weight:600;color:var(--acc);white-space:nowrap}
 .muted{color:var(--mut)}
 .warn{color:var(--warn)}
 .empty{color:var(--mut);font-size:13px;padding:14px 4px;text-align:center}
@@ -162,10 +318,10 @@ footer.colab{padding:26px 20px 30px;text-align:center}
 .colab .cw,.colab .sw{font:600 13px var(--disp);letter-spacing:.14em;color:var(--mut);text-transform:uppercase}
 .colab .sw{font-family:'Orbit',var(--disp)}
 .colab svg.mklogo{height:26px;width:auto;display:block}
-.buildline{display:block;margin-top:10px;font:400 11px/1.4 var(--disp);letter-spacing:.02em;color:var(--mut);}
+.buildline{display:block;margin-top:10px;font:400 12px/1.4 var(--disp);letter-spacing:.02em;color:var(--mut);}
 
 /* ── modal ── */
-.modal{position:fixed;inset:0;background:rgba(0,12,14,.72);z-index:50;display:none;animation:fadein .15s ease-out}
+.modal{position:fixed;inset:0;background:rgba(0,12,14,.72);z-index:50;display:none;animation:fadein .1s ease-out}
 .modal.show{display:block}
 .modal .box{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);
   width:min(920px,94vw);height:min(580px,86vh);background:var(--panel);
@@ -181,6 +337,8 @@ footer.colab{padding:26px 20px 30px;text-align:center}
 .modal .cbox p{margin:0 0 16px;color:var(--mut);font-size:13px}
 .modal .cbox .cbtns{display:flex;gap:10px;justify-content:flex-end}
 @keyframes fadein{from{opacity:0}to{opacity:1}}
+.modal .cbox{animation:slideup .12s ease-out}
+@keyframes slideup{from{transform:translate(-50%,-48%);opacity:0}to{transform:translate(-50%,-50%);opacity:1}}
 
 /* ── filters ── */
 .filt{display:flex;gap:4px;margin-bottom:10px}
@@ -197,8 +355,25 @@ footer.colab{padding:26px 20px 30px;text-align:center}
 pre.codebox{background:var(--panel2);padding:10px 12px;border-radius:8px;overflow:auto;
   font:12px/1.55 var(--mono);margin:6px 0;position:relative}
 .copybtn{position:absolute;top:8px;right:8px;background:var(--panel3);border:1px solid var(--line);
-  color:var(--mut);border-radius:6px;font-size:11px;padding:3px 9px;cursor:pointer}
+  color:var(--mut);border-radius:6px;font-size:12px;padding:6px 12px;min-height:40px;cursor:pointer}
 .copybtn:hover{color:var(--txt);border-color:var(--mut)}
+.codeblock{margin:6px 0}
+.codebar{display:flex;align-items:center;justify-content:space-between;background:var(--panel3);
+  border:1px solid var(--line);border-bottom:0;border-radius:8px 8px 0 0;padding:6px 10px}
+.codebar-t{font:12px var(--mono);color:var(--mut)}
+.codebar .copybtn{position:static}
+.codeblock .codebox{border-radius:0 0 8px 8px;margin:0}
+.mb{display:inline-block;padding:2px 8px;border-radius:6px;font-size:12px;font-weight:600;white-space:nowrap}
+.mb-get{background:#d9ebe6;color:#0a7a5f}
+.mb-post{background:var(--acc-dim);color:var(--acc)}
+.mb-delete{background:#f3ddd5;color:#b3452f}
+.mb-patch,.mb-put{background:#f4e6c6;color:#9a6b12}
+.linkbtn{background:none;border:0;color:var(--acc);font:500 13px var(--body);cursor:pointer;padding:0;text-decoration:underline}
+details.card>summary{cursor:pointer;font:500 15px var(--body);color:var(--txt);padding:2px 0;list-style:none}
+details.card>summary::-webkit-details-marker{display:none}
+details.card>summary:before{content:"+";color:var(--mut);margin-right:8px;font-weight:600}
+details.card[open]>summary:before{content:"−"}
+details.card[open]>summary{margin-bottom:10px}
 
 .hint{font-size:12px;color:var(--mut);margin-top:8px}
 
@@ -229,7 +404,7 @@ pre.codebox{background:var(--panel2);padding:10px 12px;border-radius:8px;overflo
 .clDrawer .dh b{font:600 16px/1.3 var(--disp)}
 .clDrawer .dh button{margin-left:auto;background:none;border:0;color:var(--mut);font-size:16px;cursor:pointer}
 .clDrawer .sec{margin-top:14px}
-.clDrawer .sec .k{font-size:11px;color:var(--mut);text-transform:uppercase;letter-spacing:.07em;margin-bottom:3px}
+.clDrawer .sec .k{font-size:12px;color:var(--mut);text-transform:uppercase;letter-spacing:.07em;margin-bottom:3px}
 .clDrawer .sec .v{font-size:14px}
 .clDrawer .dacts{display:flex;gap:8px;flex-wrap:wrap;margin-top:18px}
 #clDrawerOv{position:fixed;inset:0;background:rgba(0,12,14,.45);z-index:44;display:none}
@@ -248,12 +423,19 @@ pre.codebox{background:var(--panel2);padding:10px 12px;border-radius:8px;overflo
 .sklrow .skl{flex:1;height:16px;margin:0}
 .costbox{background:var(--panel2);border:1px solid var(--line);border-radius:9px;
   padding:10px 12px;margin-top:14px}
-.costbox .ck{font-size:11px;color:var(--mut);text-transform:uppercase;letter-spacing:.07em}
+.costbox .ck{font-size:12px;color:var(--mut);text-transform:uppercase;letter-spacing:.07em}
 .costbox .cv{font:600 15px var(--disp);color:var(--acc)}
 @media (max-width:720px){
   .tabs{margin-left:0} header{flex-wrap:wrap}
   .tagline{display:none}
   main{padding:12px}
+  #clApiPane .row>div{flex:1 1 100%!important;width:100%!important}
+  #clApiPane .row input,#clApiPane .row select{height:44px;font-size:14px}
+  #clApiPane .row button{width:100%;height:44px}
+  #clApiPane .tblwrap button.sm{min-width:40px;min-height:40px}
+  #clApiPane .codebar .copybtn{min-height:44px}
+  #tokensList table th:nth-child(4),#tokensList table td:nth-child(4){display:none}
+  #tokensList td{padding:9px 6px}
 }
 /* ── layout: sidebar colapsable ─────────────────────────────
    feat/layout-consola: reemplaza las tabs superiores por un sidebar
@@ -272,7 +454,7 @@ body.has-nav #sidebar{display:flex}
 .navbrand svg{display:block;flex:0 0 auto}
 .navbrand .nm{font:700 17px/1 var(--disp);letter-spacing:-.02em;color:var(--txt)}
 .navbrand .nm b{color:var(--acc);font-weight:700}
-.navbrand .nt{font-size:11px;color:var(--mut);margin-top:3px}
+.navbrand .nt{font-size:12px;color:var(--mut);margin-top:3px}
 body.rail .navbrand{justify-content:center;padding:13px 0}
 body.rail .navbrandtx{display:none}
 #navList{flex:1;overflow-y:auto;padding:8px;display:flex;flex-direction:column;gap:2px}
@@ -309,6 +491,209 @@ body.has-nav #contentWrap{margin-left:var(--nav-w);transition:margin-left .18s e
   #burger{display:inline-flex;align-items:center}
   #railBtn{display:none}
 }
+
+/* ── AI Endpoints: catálogo y ciclo de vida de modelos autocontenidos ── */
+.ai-hero{display:flex;align-items:center;gap:22px;padding:22px 24px;
+  border:1px solid color-mix(in srgb,var(--acc) 28%,var(--line));
+  border-radius:14px;background:
+    radial-gradient(circle at 90% 0%,color-mix(in srgb,var(--acc) 12%,transparent),transparent 48%),
+    var(--panel);box-shadow:var(--shadow)}
+.ai-hero-copy{flex:1;min-width:0}
+.ai-eyebrow{font-size:12px;font-weight:750;letter-spacing:.12em;text-transform:uppercase;
+  color:var(--acc);margin-bottom:7px}
+.ai-hero h2{font:650 24px/1.15 var(--disp);letter-spacing:-.025em;margin:0 0 7px}
+.ai-hero p{margin:0;max-width:700px;color:#5f5360;font-size:13px;line-height:1.55}
+.ai-hero .ai-primary{flex:0 0 auto;min-height:44px;padding:10px 17px;font-weight:650}
+.ai-refresh{min-height:44px}
+.ai-primary{display:inline-flex;align-items:center;justify-content:center;gap:6px;border:1px solid var(--acc);
+  border-radius:8px;background:var(--acc);color:#fff;cursor:pointer;font:600 13px var(--body);
+  min-height:44px;transition:background .15s,border-color .15s,transform .05s}
+.ai-primary:hover:not(:disabled){background:var(--acc);border-color:var(--acc)}
+.ai-primary:active:not(:disabled){transform:translateY(1px)}
+.ai-primary:disabled{opacity:.48;cursor:not-allowed}
+.ai-primary:focus-visible,.ai-card button:focus-visible,.ai-hero button:focus-visible,
+.ai-modal button:focus-visible,.ai-image-card input:focus-visible+.ai-image-body{
+  outline:2px solid var(--acc);outline-offset:2px}
+.ai-steps{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin:12px 0 16px}
+.ai-step{display:flex;gap:10px;align-items:flex-start;background:var(--panel);border:1px solid var(--line);
+  border-radius:11px;padding:12px 13px}
+.ai-step-n{display:grid;place-items:center;flex:0 0 24px;width:24px;height:24px;border-radius:50%;
+  background:var(--acc-dim);color:var(--acc);font:700 12px var(--body)}
+.ai-step b{display:block;font-size:12px;margin-bottom:2px}
+.ai-step span{font-size:12px;line-height:1.45;color:#655963}
+.ai-stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-bottom:16px}
+.ai-stat{background:var(--panel);border:1px solid var(--line);border-radius:11px;padding:13px 15px}
+.ai-stat-k{font-size:12px;color:#6b5f68}
+.ai-stat-v{font:650 22px/1.15 var(--disp);margin-top:4px;color:var(--txt)}
+.ai-stat-s{font-size:12px;color:var(--mut);margin-top:3px}
+.ai-section-head{display:flex;align-items:center;gap:12px;margin:18px 0 10px}
+.ai-section-head h2,.ai-section-head h3{margin:0;flex:1;font-size:15px}
+.ai-section-head .hint{margin:0}
+.ai-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:14px}
+.ai-card{background:var(--panel);border:1px solid var(--line);border-radius:13px;padding:16px;
+  display:flex;flex-direction:column;gap:13px;min-width:0}
+.ai-card:hover{border-color:color-mix(in srgb,var(--acc) 34%,var(--line))}
+.ai-card-top{display:flex;align-items:flex-start;gap:10px}
+.ai-card-title{min-width:0;flex:1}
+.ai-card h3{font:650 16px var(--disp);margin:0 0 3px;overflow-wrap:anywhere}
+.ai-card h1.ai-card-model{font:650 17px var(--disp);margin:0;overflow-wrap:anywhere}
+.ai-card h2.ai-card-engine{font:650 13px var(--disp);margin:3px 0 0;color:var(--mut);overflow-wrap:anywhere}
+.ai-card-engine .ai-card-ver{color:var(--acc)}
+.ai-model{font-size:12px;color:var(--mut);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ai-status{display:inline-flex;align-items:center;gap:6px;border-radius:999px;padding:4px 9px;
+  font-size:12px;font-weight:650;white-space:nowrap;background:var(--panel3);color:var(--mut)}
+.ai-status:before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor}
+.ai-status.running{color:var(--ok);background:color-mix(in srgb,var(--ok) 11%,transparent)}
+.ai-status.provisioning{color:var(--warn);background:color-mix(in srgb,var(--warn) 12%,transparent)}
+.ai-status.provisioning:before{animation:ai-pulse 1.2s ease-in-out infinite}
+.ai-status.failed{color:var(--bad);background:color-mix(in srgb,var(--bad) 11%,transparent)}
+.ai-status.stopped{color:var(--mut);background:var(--panel2)}
+@keyframes ai-pulse{50%{opacity:.3}}
+.ai-chips{display:flex;flex-wrap:wrap;gap:6px}
+.ai-chip{display:inline-flex;align-items:center;gap:4px;border:1px solid var(--line2);
+  border-radius:6px;background:var(--panel2);padding:3px 7px;font-size:12px;color:var(--mut)}
+.ai-chip b{color:var(--txt);font-weight:600}
+.ai-disclosure{border-top:1px solid var(--line2);padding-top:4px;min-width:0}
+.ai-disclosure>summary{cursor:pointer;min-height:44px;display:flex;align-items:center;gap:7px;color:var(--acc);font-size:12px;font-weight:650;list-style:none}
+.ai-disclosure>summary::-webkit-details-marker{display:none}
+.ai-disclosure>summary::before{content:'+';display:grid;place-items:center;width:18px;height:18px;border:1px solid var(--line);border-radius:5px;font-size:13px;line-height:1;flex:0 0 auto}
+.ai-disclosure[open]>summary::before{content:'−'}
+.ai-disclosure>summary:focus-visible{outline:2px solid var(--acc);outline-offset:2px;border-radius:5px}
+.ai-disclosure>div{padding:0 0 4px;min-width:0}
+.ai-disclosure .ai-chips{margin-top:6px}
+.ai-tech .ai-facts{margin-top:10px}
+.ai-how{margin:0 0 16px}
+.ai-how .ai-steps{margin:4px 0 0}
+.ai-card-summary{margin:0;color:var(--mut);font-size:12px;line-height:1.5}
+.ai-model-review .ai-disclosure{margin-top:3px;border-top:0;padding-top:0}
+.ai-created-connect{margin:12px 0}
+.ai-connect{border-top:1px solid var(--line2);padding-top:11px}
+.ai-connect-label{display:block;font-size:12px;text-transform:uppercase;letter-spacing:.07em;
+  color:var(--mut);font-weight:700;margin-bottom:5px}
+.ai-copyline{display:flex;align-items:center;gap:7px;background:var(--panel2);border:1px solid var(--line2);
+  border-radius:8px;padding:5px 6px 5px 9px;min-width:0}
+.ai-copyline code{font:12px var(--mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+  flex:1;min-width:0;color:var(--txt)}
+.ai-copyline .sm{flex:0 0 auto}
+.ai-facts{display:grid;grid-template-columns:1fr 1fr;gap:9px 12px;margin:0}
+.ai-facts div{min-width:0}
+.ai-facts dt{font-size:12px;text-transform:uppercase;letter-spacing:.05em;color:#6b5f68;margin-bottom:2px}
+.ai-facts dd{font-size:12px;margin:0;color:var(--txt);overflow-wrap:anywhere}
+.ai-actions{display:flex;align-items:center;gap:7px;flex-wrap:wrap;border-top:1px solid var(--line2);padding-top:11px;margin-top:auto}
+.ai-actions .spacer{flex:1}
+.ai-actions .sm{min-height:44px;display:inline-flex;align-items:center;justify-content:center}
+.ai-error-detail{font-size:12px;color:var(--bad);background:color-mix(in srgb,var(--bad) 7%,transparent);
+  border-radius:8px;padding:8px 10px;overflow-wrap:anywhere}
+.ai-error-detail summary{cursor:pointer;min-height:44px;display:flex;align-items:center}
+/* Controles de AI: área táctil mínima de 44 px (incluye modal y chat). */
+.ai-actions button,.ai-chat-form button,.ai-chat-form input,
+.modal .cbox.ai-modal button,
+.modal .cbox.ai-modal input:not([type=radio]):not([type=checkbox]){min-height:44px}
+.modal .cbox.ai-modal>.x{width:44px;height:44px}
+.ai-empty{text-align:center;padding:34px 22px;background:var(--panel);border:1px dashed var(--line);
+  border-radius:13px}
+.ai-empty-icon{width:44px;height:44px;margin:0 auto 11px;display:grid;place-items:center;
+  border-radius:12px;background:var(--acc-dim);color:var(--acc)}
+.ai-empty h3{margin:0 0 6px;font:650 17px var(--disp)}
+.ai-empty p{max-width:480px;margin:0 auto 15px;color:var(--mut);font-size:12px;line-height:1.55}
+.ai-load-error{padding:16px;background:var(--panel);border:1px solid var(--line);border-radius:12px}
+.ai-load-error p{margin:0 0 10px;color:var(--bad);font-size:13px}
+.ai-minichat{margin-top:12px;border-top:1px solid var(--line);padding-top:10px}
+.ai-minichat-label{display:block;font-size:12px;font-weight:650;margin-bottom:6px;color:var(--mut)}
+.ai-chat-log{max-height:230px;min-height:56px;overflow:auto;display:flex;flex-direction:column;gap:6px;padding:8px;border:1px solid var(--line);border-radius:8px;background:var(--panel2)}
+.ai-chat-msg{font-size:12.5px;line-height:1.45;padding:6px 9px;border-radius:8px;max-width:88%;white-space:pre-wrap;word-break:break-word}
+.ai-chat-msg.user{align-self:flex-end;background:var(--acc);color:#fff}
+.ai-chat-msg.assistant{align-self:flex-start;background:var(--panel3);color:var(--txt)}
+.ai-chat-msg.error{align-self:flex-start;background:var(--acc-dim);color:var(--bad)}
+.ai-chat-form{display:flex;gap:6px;margin-top:8px}
+.ai-chat-form input{flex:1;min-width:0}
+.ai-chat-thinking{opacity:.65;font-style:italic}
+.modal .cbox.ai-modal{width:min(760px,94vw);max-height:90vh;overflow:auto}
+.ai-modal h3{margin-bottom:5px;padding-right:32px}
+.ai-modal>.x{position:absolute;top:12px;right:12px;width:30px;height:30px;min-height:30px;padding:0;
+  display:grid;place-items:center;border:1px solid var(--line);border-radius:7px;background:var(--panel);
+  color:var(--mut);font-size:19px;line-height:1;z-index:1}
+.ai-modal>.x:hover{background:var(--panel3);color:var(--txt);border-color:var(--mut)}
+.ai-modal input::placeholder{color:#9b8d96;opacity:1}
+.ai-modal-intro{margin:0 0 16px;color:var(--mut);font-size:12px;line-height:1.5}
+.ai-image-list{display:grid;grid-template-columns:1fr;gap:7px;border:0;padding:0;margin:0 0 16px;min-width:0}
+.ai-image-list legend{font-size:12px;font-weight:650;color:var(--txt);padding:0;margin-bottom:7px}
+.ai-image-card{position:relative;display:block;margin:0;cursor:pointer}
+.ai-image-card input{position:absolute;opacity:0;pointer-events:none}
+.ai-image-body{display:grid;grid-template-columns:minmax(160px,.9fr) minmax(220px,1.1fr);gap:3px 14px;
+  align-items:center;height:100%;min-height:44px;box-sizing:border-box;border:1px solid var(--line);
+  border-radius:10px;background:var(--panel2);padding:10px 12px;transition:border-color .15s,background .15s}
+.ai-image-card:hover .ai-image-body{border-color:var(--line)}
+.ai-image-card input:checked+.ai-image-body{border-color:var(--acc);background:var(--acc-dim);
+  box-shadow:0 0 0 1px var(--acc)}
+.ai-image-card input:focus-visible+.ai-image-body{outline:2px solid var(--acc);outline-offset:2px}
+.ai-image-card:has(input:disabled){opacity:.82;cursor:not-allowed;background:var(--bg);border-style:dashed}
+.ai-image-card input:disabled~.ai-image-body{cursor:not-allowed}
+.ai-image-card:has(input:disabled) .ai-image-body{background:var(--bg);border-style:dashed}
+.ai-image-name{grid-column:1;grid-row:1;display:flex;align-items:center;flex-wrap:wrap;gap:6px;
+  font-weight:650;font-size:12px;color:var(--txt)}
+.ai-image-check{display:grid;place-items:center;width:16px;height:16px;border:1px solid var(--line);
+  border-radius:50%;font-size:12px;color:transparent;flex:0 0 auto}
+.ai-image-card input:checked+.ai-image-body .ai-image-check{background:var(--acc);border-color:var(--acc);color:#fff}
+.ai-image-model{grid-column:1;grid-row:2;font-size:12px;color:var(--mut);margin:0;overflow-wrap:anywhere}
+.ai-image-body>.ai-chips{grid-column:2;grid-row:1/span 2}
+.ai-image-body>.ai-image-desc{display:block;grid-column:1/-1;grid-row:2;margin:2px 0 0;font-size:12px;color:var(--mut)}
+.ai-image-body>.ai-unavailable{grid-column:1/-1;grid-row:3;display:block;font-size:12px;color:#8a3c4c;
+  font-weight:500;line-height:1.45;margin:4px 0 0}
+.ai-image-desc{font-size:12px;color:var(--mut);line-height:1.45;margin:8px 0 0}
+.ai-model-review{display:flex;align-items:flex-start;gap:14px;border:1px solid color-mix(in srgb,var(--acc) 35%,var(--line));
+  background:var(--acc-dim);border-radius:10px;padding:12px 13px;margin-bottom:14px}
+.ai-model-review-copy{display:flex;flex:1;min-width:0;flex-direction:column;gap:5px}
+.ai-model-review-copy strong{font-size:15px;line-height:1.3}
+.ai-model-review .ai-image-model{margin:0;grid-column:auto;grid-row:auto}
+.ai-model-review button{flex:0 0 auto;min-height:40px}
+.ai-form-row{display:grid;grid-template-columns:1fr 190px;gap:12px;align-items:start}
+.ai-form-row .fld{margin:0}
+.ai-form-row label{font-size:12px}
+.ai-field-help{font-size:12px;color:var(--mut);line-height:1.45;margin:5px 0 0}
+.ai-deploy-note{display:flex;gap:8px;align-items:flex-start;background:var(--panel2);border-radius:8px;
+  padding:9px 11px;margin-top:13px;font-size:12px;color:var(--mut);line-height:1.5}
+.ai-key-warning{border:1px solid color-mix(in srgb,var(--warn) 35%,var(--line));
+  background:color-mix(in srgb,var(--warn) 8%,transparent);border-radius:9px;padding:11px 12px;
+  color:var(--txt);font-size:12px;line-height:1.5;margin-bottom:13px}
+.ai-credential{margin-bottom:11px}
+.ai-credential label{display:block;font-size:12px;font-weight:650;margin-bottom:4px}
+.ai-credential .ai-copyline code{user-select:all}
+.ai-snippet{position:relative;margin-top:13px}
+.ai-snippet pre{margin:0;padding:12px;background:#0d1420;color:#d6eef0;border-radius:9px;
+  font:12px/1.55 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere}
+.ai-snippet .copybtn{position:absolute;right:7px;top:7px}
+.ai-modal .ai-success-icon{width:38px;height:38px;border-radius:50%;display:grid;place-items:center;
+  color:var(--ok);background:color-mix(in srgb,var(--ok) 12%,transparent);font-size:20px;margin-bottom:9px}
+.ai-modal .ai-success-icon.pending{color:var(--warn);background:color-mix(in srgb,var(--warn) 12%,transparent)}
+.ai-modal .ai-success-icon.failed{color:var(--bad);background:color-mix(in srgb,var(--bad) 12%,transparent)}
+.ai-sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;
+  clip:rect(0,0,0,0);white-space:nowrap;border:0}
+@media(max-width:900px){
+  .ai-steps,.ai-stats{display:none}
+  .ai-hero{padding:16px;gap:12px}
+  .ai-hero h2{font-size:21px}
+  .ai-hero p{font-size:12px}
+  .ai-section-head{margin-top:14px}
+  .ai-eyebrow,.ai-status,.ai-chip,.ai-facts dt,.ai-connect-label,
+  .ai-error-detail,.ai-minichat-label,.ai-image-model{font-size:12px}
+}
+@media(max-width:800px){
+  .ai-hero{align-items:flex-start;flex-direction:column}
+  .ai-hero .ai-primary{width:100%;min-height:46px}
+  .ai-grid{grid-template-columns:1fr}
+  .ai-image-body{grid-template-columns:1fr}
+  .ai-image-body>.ai-chips{grid-column:1;grid-row:auto}
+  .ai-image-name{font-size:13px}
+  .ai-image-desc,.ai-field-help,.ai-deploy-note,.ai-key-warning{font-size:12px}
+  .ai-form-row{grid-template-columns:1fr}
+  .ai-model-review{flex-direction:column}
+  .ai-model-review button{width:100%;min-height:44px}
+  .ai-modal h3{font-size:19px}
+  .ai-modal-intro{font-size:13px}
+  .ai-credential label,.ai-snippet label{font-size:12px}
+}
+@media(prefers-reduced-motion:reduce){.ai-status.provisioning:before{animation:none}}
 </style>
 </head>
 <body>
@@ -317,7 +702,7 @@ body.has-nav #contentWrap{margin-left:var(--nav-w);transition:margin-left .18s e
     <svg width="26" height="26" viewBox="0 0 100 100" aria-hidden="true"><polygon points="0,30 33.3,6 66.7,30 100,6 100,24 66.7,48 33.3,24 0,48" fill="#d63f86"/><polygon points="0,56 33.3,32 66.7,56 100,32 100,50 66.7,74 33.3,50 0,74" fill="#2aa39a"/><polygon points="0,82 33.3,58 66.7,82 100,58 100,76 66.7,100 33.3,76 0,100" fill="#e2a73a"/></svg>
     <div class="navbrandtx">
       <div class="nm">nube<b>cita</b></div>
-      <div class="nt">nube self-service</div>
+      <div class="nt">cómputo elástico</div>
     </div>
   </div>
   <nav id="navList" aria-label="Secciones"></nav>
@@ -342,7 +727,7 @@ body.has-nav #contentWrap{margin-left:var(--nav-w);transition:margin-left .18s e
     <svg width="44" height="44" viewBox="0 0 100 100" aria-hidden="true"><polygon points="0,30 33.3,6 66.7,30 100,6 100,24 66.7,48 33.3,24 0,48" fill="#d63f86"/><polygon points="0,56 33.3,32 66.7,56 100,32 100,50 66.7,74 33.3,50 0,74" fill="#2aa39a"/><polygon points="0,82 33.3,58 66.7,82 100,58 100,76 66.7,100 33.3,76 0,100" fill="#e2a73a"/></svg>
     <div>
       <div class="name">nube<b>cita</b></div>
-      <div class="sub">Tu nube, al tamaño que necesites</div>
+      <div class="sub">Ingresá a tu cuenta</div>
     </div>
   </div>
   <div class="card">
@@ -411,9 +796,9 @@ body.has-nav #contentWrap{margin-left:var(--nav-w);transition:margin-left .18s e
 
 <script>
 let session=null;      // {role, token, clientId?}
-let brand={name:"nubecita",domain:"nubecita.surus.lat"};
+let brand={name:"nubecita",domain:"nubecita.lat"};
 let adminTab="overview";
-let clientFilter="active";
+let clientFilter="all";
 const $=s=>document.querySelector(s);
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 // F-021 (08/12): escape para valores DENTRO de strings JS de atributos
@@ -423,7 +808,7 @@ const jsq=s=>esc(JSON.stringify(String(s??"")));
 const fdate=s=>s?String(s).slice(0,10):"—";
 const fmtCr=x=>(Math.round((+x||0)*100)/100).toLocaleString("es-AR",{maximumFractionDigits:2});
 function vmIp(ref,subnet){const v=parseInt(ref);return isNaN(v)||!subnet?"—":`10.20.${subnet}.${v-6100+2}`;}
-const sshDom=()=>brand.ssh_domain||"ssh.surus.lat";
+const sshDom=()=>brand.ssh_domain||"ssh.nubecita.lat";
 
 async function api(path,method="GET",body,role){
   const r=await fetch(path,{method,headers:{
@@ -568,6 +953,9 @@ document.addEventListener("keydown",e=>{
     else if($("#clDrawer").classList.contains("open"))closeClDrawer();
     else if($("#confirmModal").classList.contains("show"))closeConfirm(false);
     else if($("#sshModal").classList.contains("show"))closeSsh();
+    else if($("#aiDeployModal")?.classList.contains("show"))aiCloseDeploy();
+    else if($("#aiKeyModal")?.classList.contains("show"))aiCloseKey();
+    else if($("#aiConnectModal")?.classList.contains("show"))aiCloseConnect();
     else if(document.body.classList.contains("nav-open"))closeMobileNav();
   }
   if(e.key==="Enter"&&$("#login").style.display!=="none"){doLogin($("#loginBtn"));}
@@ -582,6 +970,7 @@ document.addEventListener("keydown",e=>{
      de admin sigue renderizándose en #app con app-admin.js sin cambios. */
 const _sw='viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"';
 const ICO={
+  flask:`<svg ${_sw}><path d="M8 2.3h4M9.2 2.3v4.4L4.9 14.4c-.7 1.4.3 2.9 1.8 2.9h6.6c1.5 0 2.5-1.5 1.8-2.9L10.8 6.7V2.3"/><path d="M6.6 12.6h6.8"/></svg>`,
   dash:`<svg ${_sw}><rect x="3" y="3" width="6" height="6" rx="1.5"/><rect x="11" y="3" width="6" height="6" rx="1.5"/><rect x="3" y="11" width="6" height="6" rx="1.5"/><rect x="11" y="11" width="6" height="6" rx="1.5"/></svg>`,
   vm:`<svg ${_sw}><rect x="3" y="4" width="14" height="5" rx="1.5"/><rect x="3" y="11" width="14" height="5" rx="1.5"/><path d="M6 6.5h.01M6 13.5h.01"/></svg>`,
   coin:`<svg ${_sw}><path d="M4 15.5V9M8 15.5V4.5M12 15.5v-5M16 15.5V7.5"/></svg>`,
@@ -589,12 +978,14 @@ const ICO={
   user:`<svg ${_sw}><circle cx="10" cy="7" r="3.2"/><path d="M4 16.5c1.4-2.9 3.7-4.3 6-4.3s4.6 1.4 6 4.3"/></svg>`,
   help:`<svg ${_sw}><path d="M4 4.5h12v8.5H9.5L6 16v-3H4z"/></svg>`,
   node:`<svg ${_sw}><circle cx="10" cy="4.5" r="1.8"/><circle cx="4.5" cy="15" r="1.8"/><circle cx="15.5" cy="15" r="1.8"/><path d="M10 6.3v3.4M9.2 10.4L5.6 13.4M10.8 10.4l3.6 3"/></svg>`,
+  ai:`<svg ${_sw}><rect x="5" y="5" width="10" height="10" rx="2.5"/><path d="M8 1.8v3.2M12 1.8v3.2M8 15v3.2M12 15v3.2M1.8 8H5M1.8 12H5M15 8h3.2M15 12h3.2"/><circle cx="8.5" cy="9" r=".8" fill="currentColor" stroke="none"/><circle cx="11.5" cy="9" r=".8" fill="currentColor" stroke="none"/><path d="M8.3 12c.8.7 2.6.7 3.4 0"/></svg>`,
   users:`<svg ${_sw}><circle cx="7.5" cy="7" r="2.6"/><path d="M3 15.5c1-2.3 2.7-3.4 4.5-3.4s3.5 1.1 4.5 3.4"/><circle cx="14.5" cy="8" r="2"/><path d="M13 12.6c.6-.2 1.1-.3 1.5-.3 1.3 0 2.6.9 3.3 2.6"/></svg>`
 };
 const CLIENT_NAV=[
-  {k:"res",lbl:"Resumen",icon:"dash",hint:"Cuota, uso y saldo"},
-  {k:"vms",lbl:"VMs y servicios",icon:"vm",hint:"Creá y operá tus máquinas"},
-  {k:"llm",lbl:"AI endpoints",icon:"node",hint:"LLMs, VLMs, ASR, TTS, OCR e imagen"},
+  {k:"res",lbl:"Resumen",icon:"dash",hint:"Salud y uso de tus unidades"},
+  {k:"ai",lbl:"AI endpoints",icon:"ai",hint:"Modelos publicados como API"},
+  {k:"vms",lbl:"Computo",icon:"vm",hint:"VMs, servicios y clústeres Slurm"},
+  {k:"llm",lbl:"Runtimes LLM",icon:"node",hint:"Despliegue hardware-agnóstico: bare-metal, vLLM y llama.cpp"},
   {k:"credits",lbl:"Costos y créditos",icon:"coin",hint:"Consumo de los últimos 30 días"},
   {k:"api",lbl:"API y tokens",icon:"api",hint:"Integración y credenciales"},
   {k:"cfg",lbl:"Cuenta",icon:"user",hint:"SSH y claves"},
@@ -622,6 +1013,30 @@ function setNav(k){
   closeMobileNav();
 }
 function navFromHash(){const m=String(location.hash||"").match(/^#\/([A-Za-z0-9_-]+)/);return m?m[1]:null;}
+
+// Prefill email from hash (federation redirect: #email=user@org.edu)
+function prefillEmailFromHash(){
+  const hash = location.hash || "";
+  const m = hash.match(/[#&]email=([^&]+)/);
+  if(m){
+    const email = decodeURIComponent(m[1]);
+    const userInput = document.getElementById("user");
+    if(userInput){
+      userInput.value = email;
+      // Focus en password
+      const passInput = document.getElementById("pass");
+      if(passInput) passInput.focus();
+    }
+    // Limpiar el hash para que no quede visible
+    try{history.replaceState(null,"","#/");}catch(e){}
+  }
+}
+// Ejecutar al cargar
+if(document.readyState==="loading"){
+  document.addEventListener("DOMContentLoaded",prefillEmailFromHash);
+}else{
+  prefillEmailFromHash();
+}
 function writeHash(k){try{history.replaceState(null,"","#/"+k);}catch(e){}}
 window.addEventListener("hashchange",()=>{
   if(!session)return;
@@ -680,7 +1095,7 @@ async function doLogin(btn){
   finally{unbusy(btn);}
 }
 $("#logoutBtn").onclick=()=>{
-  session=null;sessionStorage.removeItem("nubecita");
+  aiStopStatusPoll();session=null;sessionStorage.removeItem("nubecita");
   if(evWs){evWsAlive=false;try{evWs.close()}catch(e){}evWs=null;}setSyncDot();
   $("#app").style.display="none";$("#app").innerHTML="";
   document.body.classList.remove("has-nav","nav-open");
@@ -691,6 +1106,9 @@ $("#logoutBtn").onclick=()=>{
 };
 
 async function enterApp(){
+  // Preload common data for faster modal opening
+  cachedApi("/me/rates",300000).catch(()=>{});
+  cachedApi("/api/gpus",300000).catch(()=>{});
   $("#login").style.display="none";$("#app").style.display="";
   $("#logoutBtn").style.display="";
   $("#who").textContent=session.role==="admin"?"admin · "+brand.domain:session.clientId+" · "+brand.domain;
@@ -732,10 +1150,51 @@ function connectEvents(){
   ws.onclose=()=>{evWsAlive=false;evWs=null;setSyncDot();setTimeout(connectEvents,10000);};
   ws.onerror=()=>{try{ws.close()}catch(err){}};
 }
+// Activity feed for dashboard
+const activityLog=[];
+function addActivity(type,title,time){
+  activityLog.unshift({type,title,time:time||new Date()});
+  if(activityLog.length>10)activityLog.pop();
+  renderActivityFeed();
+}
+function renderActivityFeed(){
+  const el=$("#activityFeed");if(!el)return;
+  if(!activityLog.length){
+    el.innerHTML=`<div class="activity-item"><div class="activity-icon create">—</div><div class="activity-info"><div class="title">Sin actividad reciente</div><div class="time">Los eventos aparecen aquí</div></div></div>`;
+    return;
+  }
+  el.innerHTML=activityLog.slice(0,5).map(a=>{
+    const icon=a.type==="create"?"+":(a.type==="delete"?"✕":(a.type==="scale"?"⚡":"●"));
+    const ago=timeAgo(a.time);
+    return `<div class="activity-item"><div class="activity-icon ${a.type}">${icon}</div><div class="activity-info"><div class="title">${esc(a.title)}</div><div class="time">${ago}</div></div></div>`;
+  }).join("");
+}
+function timeAgo(date){
+  const s=Math.floor((Date.now()-new Date(date).getTime())/1000);
+  if(s<60)return "hace "+s+"s";
+  if(s<3600)return "hace "+Math.floor(s/60)+"m";
+  if(s<86400)return "hace "+Math.floor(s/3600)+"h";
+  return "hace "+Math.floor(s/86400)+"d";
+}
+
 function applyResourceEvent(d){
   // kind del evento: 'vm' | 'svc' (ref = vmid o job_id)
   if(session.role==="client"){
     if(d.client_id!==session.clientId)return; // solo mi rol
+    // Track activity
+    const name=d.name||d.ref;
+    const isVm=d.kind==="vm";
+    if(d.status==="running"&&d.prev_status==="provisioning"){
+      addActivity("create",`${isVm?"VM":"Servicio"} ${name} creado`);
+    }else if(d.status==="running"&&d.prev_status==="stopped"){
+      addActivity("start",`${isVm?"VM":"Servicio"} ${name} arrancado`);
+    }else if(d.status==="stopped"&&d.prev_status==="running"){
+      addActivity("stop",`${isVm?"VM":"Servicio"} ${name} detenido`);
+    }else if(d.status==="deleted"){
+      addActivity("delete",`${isVm?"VM":"Servicio"} ${name} eliminado`);
+    }else if(d.replicas_changed){
+      addActivity("scale",`${name} escaló a ${d.replicas} réplicas`);
+    }
     if(d.kind==="vm"){
       const row=vmsCache.l.find(x=>String(x.ref_id)===String(d.ref));
       if(row)row.status=d.status;
@@ -745,6 +1204,12 @@ function applyResourceEvent(d){
       if(row)row.status=d.status;
       drawSvcs(svcsCache.l); // re-dibuja solo la tabla de servicios
     }
+    // Debounce resource cards update to avoid excessive re-renders
+    clearTimeout(window._resCardsDebounce);
+    window._resCardsDebounce=setTimeout(()=>{
+      const resCards=$("#resourceCards");
+      if(resCards&&clientTab==="res")clientData();
+    },500);
   }else if(session.role==="admin"){
     // admin: re-dibuja solo la pestaña de recursos si está visible
     if(adminBundleP&&adminTab==="resources"&&$("#resList"))renderResources();
@@ -769,7 +1234,10 @@ function loadAdminBundle(){
 function setTab(t){adminTab=t;renderNav();render();writeHash(t);}
 function autoRefresh(){
   if(!session)return;
-  if(session.role==="admin"){if(adminBundleP)adminRender();}else clientData();
+  if(session.role==="admin"){if(adminBundleP)adminRender();}else{
+    clientData();
+    if(clientTab==="ai")aiRender({silent:true});
+  }
   flash($("#syncdot"));
 }
 
@@ -785,6 +1253,7 @@ async function render(){
 async function renderClient(){
   const a=$("#app");
   if(!a.querySelector("#clientRoot")) {a.innerHTML=clientHtml();renderNav();}
+  refreshKeyBanner();
   await clientData();
 }
 
@@ -792,11 +1261,14 @@ async function renderClient(){
    La navegación vive en el sidebar (#navList, módulo NAV); clientTab elige
    el pane visible y dispara el render lazy de cada sección. */
 let clientTab="res";
-const CLIENT_PANES=[["res","#clResPane"],["vms","#clVmsPane"],["llm","#clLlmPane"],["credits","#clCreditsPane"],
+const CLIENT_PANES=[["res","#clResPane"],["ai","#clAiPane"],["vms","#clVmsPane"],
+                    ["llm","#clLlmPane"],["credits","#clCreditsPane"],
                     ["cfg","#clCfgPane"],["api","#clApiPane"],["bugs","#clBugsPane"]];
 function setClientTab(t){
   clientTab=t;
   for(const [k,sel] of CLIENT_PANES){const el=$(sel);if(el)el.style.display=k===t?"":"none";}
+  if(t==="ai"){aiRender();aiStartStatusPoll();}else{aiStopStatusPoll();}
+  if(t==="vms"){hpcRender();hpcStartPoll();}else{hpcStopPoll();hpcSel=null;const _d=$("#hpcDetail");if(_d)_d.style.display="none";}
   if(t==="llm")renderLlmPane();
   if(t==="credits")renderCredits();
   if(t==="cfg")renderCfg();
@@ -804,32 +1276,108 @@ function setClientTab(t){
   if(t==="bugs")renderBugs();
   renderNav();writeHash(t);
 }
-function clientHtml(){return `
+function clientHtml(){
+  return `
   <div id="clientRoot">
+    <div id="keyBanner" class="keybanner" role="button" tabindex="0" style="display:none"
+         title="Ir a Cuenta y cargar claves"
+         onclick="setClientTab('cfg')" onkeydown="if(event.key==='Enter')setClientTab('cfg')">
+      <span>⚠ No tenés claves públicas guardadas — tus máquinas no tendrán acceso SSH hasta que las cargues.</span>
+      <span class="kb-cta">Configurar en Cuenta →</span>
+    </div>
     <div id="clResPane">
-      <div class="statrow" id="quotaStats"></div>
+      <div class="main-topbar">
+        <h2>Dashboard</h2>
+        <div class="topbar-actions">
+          <button class="ghost" onclick="openCreate('vm')">+ Crear VM</button>
+          <button onclick="openCreate('sv')">+ Crear servicio</button>
+        </div>
+      </div>
+      <div class="stats-grid" id="dashStats"></div>
+      <div id="dashMeta" class="dashmeta"></div>
       <div id="lowBal"></div>
+      <div class="metrics-grid">
+        <div class="chart-card">
+          <div class="chart-header">
+            <h4>Uso de recursos</h4>
+            <div class="chart-tabs">
+              <button class="chart-tab active">Ahora</button>
+              <button class="chart-tab">24h</button>
+              <button class="chart-tab">7d</button>
+            </div>
+          </div>
+          <div class="chart-placeholder"><div class="chart-line"></div></div>
+        </div>
+        <div class="chart-card">
+          <div class="chart-header"><h4>Actividad reciente</h4></div>
+          <div class="activity-list" id="activityFeed">
+            <div class="activity-item">
+              <div class="activity-icon create">—</div>
+              <div class="activity-info">
+                <div class="title">Sin actividad reciente</div>
+                <div class="time">Los eventos aparecen aquí en tiempo real</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="section-header">
+        <h3>Mis Recursos</h3>
+        <div style="display:flex;gap:8px;align-items:center">
+          <input id="resSearch" class="srch" placeholder="Buscar..." oninput="clientSearch('all')" style="width:180px">
+          <select id="resFilter" onchange="refreshFilt()" style="padding:6px 10px;border-radius:8px;border:1px solid var(--line);background:var(--panel2);font-size:12px">
+            <option value="all">Todos</option>
+            <option value="running">Running</option>
+            <option value="stopped">Stopped</option>
+          </select>
+        </div>
+      </div>
+      <div class="resources-grid" id="resourceCards"></div>
     </div>
     <div id="clVmsPane" style="display:none">
-      <div class="grid">
-        <div class="card">
-          <div style="display:flex;align-items:center;gap:10px">
-            <h2 style="margin:0;flex:1">Mis VMs</h2>
-            <input id="vmSearch" class="srch" placeholder="Buscar por nombre o IP…" oninput="clientSearch('vm')">
-            <button onclick="openCreate('vm')" style="white-space:nowrap">+ Crear VM</button>
-          </div>
-          <div class="filt" id="vmFilt"></div>
-          <div id="vms" data-err="vms"></div>
+      <div class="main-topbar">
+        <h2>Máquinas Virtuales</h2>
+        <div class="topbar-actions">
+          <input id="vmSearch" class="srch" placeholder="Buscar..." oninput="clientSearch('vm')" style="width:200px">
+          <button onclick="openCreate('vm')">+ Crear VM</button>
         </div>
-        <div class="card">
-          <div style="display:flex;align-items:center;gap:10px">
-            <h2 style="margin:0;flex:1">Mis servicios</h2>
-            <input id="svSearch" class="srch" placeholder="Buscar…" oninput="clientSearch('sv')">
-            <button onclick="openCreate('sv')" style="white-space:nowrap">+ Crear servicio</button>
-          </div>
-          <div class="filt" id="svFilt"></div>
-          <div id="svcs" data-err="svcs"></div>
+      </div>
+      <div class="filt" id="vmFilt"></div>
+      <div id="vms" data-err="vms"></div>
+
+      <div class="main-topbar" style="margin-top:24px">
+        <h2>Servicios</h2>
+        <div class="topbar-actions">
+          <input id="svSearch" class="srch" placeholder="Buscar..." oninput="clientSearch('sv')" style="width:200px">
+          <button onclick="openCreate('sv')">+ Crear servicio</button>
         </div>
+      </div>
+      <div class="filt" id="svFilt"></div>
+      <div id="svcs" data-err="svcs"></div>
+
+      <div class="main-topbar" style="margin-top:24px">
+        <h2 style="display:flex;align-items:center;gap:8px"><span style="color:var(--acc);display:inline-flex">${ICO.flask}</span>Clústeres HPC (Slurm)</h2>
+        <div class="topbar-actions">
+          <button class="ghost" onclick="hpcRender()" aria-label="Actualizar HPC">Actualizar</button>
+          <button onclick="hpcOpenCreate()">+ Crear clúster</button>
+        </div>
+      </div>
+      <p class="muted" style="margin:0 0 4px;font-size:12px">Tu propio clúster Slurm para training, RL, finetuning y datasets: enviás jobs batch o interactivos sin usar la CLI de Slurm. Facturación por job (se reserva el walltime y se reembolsa lo no usado). ⚠ Los logs viven dentro del clúster y desaparecen al borrarlo.</p>
+      <div id="hpcCreateWrap" style="display:none"></div>
+      <div id="hpcRoot" aria-live="polite"><div class="card">Cargando clústeres…</div></div>
+      <div id="hpcDetail" style="display:none"></div>
+    </div>
+    <div id="clAiPane" style="display:none">
+      <div class="main-topbar">
+        <h2>AI Endpoints</h2>
+        <div class="topbar-actions">
+          <button class="ghost ai-refresh" onclick="aiRender()" aria-label="Actualizar AI Endpoints">Actualizar</button>
+        </div>
+      </div>
+      <p class="muted" style="margin:0 12px 4px;font-size:12px">Referencia de la API de endpoints (deploy, start/stop, proxy OpenAI): <a href="#/api">API y tokens</a></p>
+      <p class="muted" style="margin:0 12px 10px;font-size:12px">Para despliegues bare-metal o experimentales: <a href="#/llm">Runtimes LLM</a>.</p>
+      <div id="aiRoot" aria-live="polite" aria-busy="true">
+        <div class="ai-load-error">Cargando modelos y endpoints…</div>
       </div>
     </div>
     <div id="clLlmPane" style="display:none"></div>
@@ -840,24 +1388,122 @@ function clientHtml(){return `
   </div>`;}
 
 function skelTable(){return `<nc-skel-table rows="3" cols="6"></nc-skel-table>`;}
+/* ── health cards del Resumen: indicadores mínimos que escalan de 1 a 100 unidades
+   sin alterar el layout (alto fijo, filas acotadas a HMAX + «+N más») ── */
+function tipIco(t){return `<span class="tip" tabindex="0" role="note" title="${esc(t)}" aria-label="${esc(t)}">?</span>`;}
+function healthOf(st){const s=String(st||"");if(s==="running"||s==="ok"||s==="done")return "ok";if(s==="failed"||s==="error")return "bad";if(s==="stopped"||s==="deleted")return "idle";return "warn";}
+const HMAX=4;
+function hCard(title,items,loadPct,loadCls,tab,emptyTxt){
+  const run=items.filter(i=>i.h==="ok").length;
+  const bad=items.some(i=>i.h==="bad");
+  const rows=items.slice(0,HMAX).map(i=>`<div class="hrow"><span class="hdot ${i.h}"></span><span class="nm">${esc(i.n)}</span>${i.s?`<span class="sub">${esc(i.s)}</span>`:""}</div>`).join("");
+  const more=items.length>HMAX?`<button class="hmore" onclick="event.stopPropagation();setClientTab('${tab}')">+${items.length-HMAX} más →</button>`:"";
+  const body=items.length?rows+more:`<div class="hempty">${esc(emptyTxt||"Sin unidades todavía.")}</div>`;
+  const p=Math.max(0,Math.min(100,Math.round(loadPct||0)));
+  const cls=bad?"bad":(loadCls||"");
+  return `<div class="hcard" onclick="setClientTab('${tab}')" role="button" tabindex="0" aria-label="${esc(title)}: ${run} de ${items.length} activas">
+    <div class="hcard-top"><span class="t">${esc(title)}</span><span class="n">${run}<small>/${items.length} activas</small></span></div>
+    <div class="hload" title="${items.length?`${run} de ${items.length} activas · carga ${p}%`:"sin unidades"}"><i class="${cls}" style="width:${items.length?p:0}%"></i></div>
+    <div class="hrows">${body}</div></div>`;
+}
+function renderHealthCards(vms,svs,eps,q,cr){
+  const el=$("#dashStats");if(!el)return;
+  const qu=q.quota||{},u=q.used||{};
+  const aiItems=(eps||[]).map(e=>({n:e.name||e.id||"endpoint",h:healthOf(e.status),s:e.status==="running"?"":String(e.status||"")}));
+  const vmItems=(vms||[]).filter(v=>v.status!=="deleted").map(v=>({n:v.name||v.ref_id,h:healthOf(v.status),s:v.cpu?`${v.cpu}c`:""}));
+  const svItems=(svs||[]).filter(s=>s.status!=="deleted").map(s=>({n:s.name||s.ref_id,h:healthOf(s.status),s:s.replicas?`${s.replicas}r`:""}));
+  const loadCls=p=>p>80?"bad":p>60?"warn":"";
+  const vmLoad=qu.cpu?u.vm_cpu/qu.cpu*100:0;
+  const svLoad=qu.cpu?u.c_cpu/qu.cpu*100:0;
+  el.innerHTML=
+    hCard("AI nodes",aiItems,aiItems.length?aiItems.filter(i=>i.h==="ok").length/aiItems.length*100:0,"","ai","Desplegá un modelo para verlo acá.")+
+    hCard("VMs",vmItems,vmLoad,loadCls(vmLoad),"vms","Creá una VM para verla acá.")+
+    hCard("Servicios",svItems,svLoad,loadCls(svLoad),"vms","Creá un servicio para verlo acá.");
+}
+
 let clientDataLoaded=false;
 async function clientData(){
+  // Check if private key is loaded (for SSH button state)
+  try{const pk=await cachedApi("/me/ssh-private-key",60000).catch(()=>({has:false}));hasPrivateKey=!!pk.has;}catch(e){hasPrivateKey=false;}
   if(!clientDataLoaded){ // primera carga: skeletons mientras llegan los datos
     const v=$("#vms"),s=$("#svcs");
     if(v)v.innerHTML=skelTable();
     if(s)s.innerHTML=skelTable();
   }
-  const [q,vms,svs,cr]=await Promise.all([cachedApi("/quota",15000),api("/vm"),api("/service"),cachedApi("/me/credits",15000).catch(()=>null)]);
+  const [q,vms,svs,cr,eps]=await Promise.all([cachedApi("/quota",15000),api("/vm"),api("/service"),cachedApi("/me/credits",15000).catch(()=>null),api("/ai/endpoints").catch(()=>[])]);
   clientDataLoaded=true;
   const u=q.used,qu=q.quota;
   const pct=(a,b)=>b?Math.round(a/b*100)+"%":"—";
+  // Resumen: 3 health cards (AI nodes / VMs / Servicios) + línea de contexto.
+  renderHealthCards(vms,svs,Array.isArray(eps)?eps:(eps?.endpoints||[]),q,cr);
+  const metaEl=$("#dashMeta");
+  if(metaEl)metaEl.innerHTML=cr
+    ?`<span>Consumo ${fmtCr(cr.cost_per_hour||0)} cr/h${cr.hours_left?` · ~${Math.round(cr.hours_left)} h de saldo`:""}</span><span>CPU ${u.vm_cpu+u.c_cpu}/${qu.cpu} cores</span>`
+    :"";
+  // Credits are shown in the stats grid now
+  // Resource cards
+  const resCardsEl=$("#resourceCards");
+  if(resCardsEl){
+    const allRes=[...vms.map(v=>({...v,_type:"vm"})),...svs.map(s=>({...s,_type:"svc"}))].filter(r=>r.status!=="deleted");
+    if(!allRes.length){
+      resCardsEl.innerHTML=`<div class="empty" style="grid-column:1/-1">Sin recursos. <button class="ghost sm" onclick="openCreate('vm')">Crear VM</button> o <button class="ghost sm" onclick="openCreate('sv')">Crear servicio</button></div>`;
+    }else{
+      const RCAP=8,shown=allRes.slice(0,RCAP);
+      const overflow=allRes.length>RCAP?`<div style="grid-column:1/-1"><button class="hmore" onclick="setClientTab('vms')">+${allRes.length-RCAP} recursos más — ver en VMs y servicios →</button></div>`:"";
+      resCardsEl.innerHTML=shown.map(r=>{
+        const isVm=r._type==="vm";
+        const cpuPct=r.cpu&&qu.cpu?Math.round(r.cpu/qu.cpu*100):0;
+        const ramPct=r.ram_mb&&qu.ram_mb?Math.round(r.ram_mb/qu.ram_mb*100):0;
+        return `<div class="resource-card" onclick="${isVm?`openVmDetail('${esc(r.ref_id)}')`:`openSvLogs('${esc(r.ref_id)}','${esc(r.name)}')`}">
+          <div class="resource-header">
+            <div class="resource-info">
+              <h4>${esc(r.name||r.ref_id)}</h4>
+              <div class="type">${isVm?`${r.cpu||"—"}c · ${r.ram_mb?Math.round(r.ram_mb/1024)+"GB":"—"} · ${r.disk_gb||"—"}GB`:`${r.image||"container"} · ${r.replicas||1} réplica${(r.replicas||1)>1?"s":""}`}</div>
+            </div>
+            ${pill(r.status)}
+          </div>
+          <div class="resource-metrics">
+            <div class="resource-metric"><div class="mlabel">CPU</div><div class="mvalue">${r.cpu||"—"}</div><div class="metric-bar"><div class="metric-bar-fill ${cpuPct>80?"high":cpuPct>50?"medium":"low"}" style="width:${cpuPct}%"></div></div></div>
+            <div class="resource-metric"><div class="mlabel">RAM</div><div class="mvalue">${r.ram_mb?Math.round(r.ram_mb/1024)+"G":"—"}</div><div class="metric-bar"><div class="metric-bar-fill ${ramPct>80?"high":ramPct>50?"medium":"low"}" style="width:${ramPct}%"></div></div></div>
+            <div class="resource-metric"><div class="mlabel">${isVm?"Disco":"Puerto"}</div><div class="mvalue">${isVm?(r.disk_gb?r.disk_gb+"G":"—"):(Array.isArray(r.ports)&&r.ports[0]?r.ports[0]:"—")}</div></div>
+          </div>
+          ${!isVm&&r.min_replicas!=null&&r.max_replicas?`<div class="autoscale-row"><span class="icon">⚡</span><span class="range">Autoscale:</span><span class="current">${r.min_replicas} → ${r.max_replicas}</span></div>`:""}
+          <div class="resource-actions" onclick="event.stopPropagation()">
+            ${r.status==="running"?`<button class="ghost sm" onclick="${isVm?`vmPower('${esc(r.ref_id)}','stop',this)`:`svPower('${esc(r.ref_id)}','stop',this)`}">⏸ Detener</button>`
+              :r.status==="stopped"?`<button class="ghost sm" onclick="${isVm?`vmPower('${esc(r.ref_id)}','start',this)`:`svPower('${esc(r.ref_id)}','start',this)`}">▶ Arrancar</button>`
+              :`<span class="muted" style="font-size:12px">preparando...</span>`}
+            ${isVm?(hasPrivateKey?`<button class="ghost sm" onclick="openSsh('${esc(r.ref_id)}','${esc(r.name)}')">🖥 SSH</button>`:`<button class="ghost sm" disabled title="Cargá tu clave privada en Cuenta para usar SSH en navegador">🖥 SSH</button>`):`<button class="ghost sm" onclick="openSvLogs('${esc(r.ref_id)}','${esc(r.name)}')">📄 Logs</button>`}
+            <button class="danger sm" style="margin-left:auto" onclick="${isVm?`delVm('${esc(r.ref_id)}','${esc(r.name)}',this)`:`delSv('${esc(r.ref_id)}','${esc(r.name)}',this)`}">✕</button>
+          </div>
+        </div>`;
+      }).join("")+overflow;
+    }
+  }
+  // Update usage bars
+  const setBar=(id,used,total)=>{
+    const bar=$("#"+id+"Bar"),pct=$("#"+id+"Pct");
+    if(!bar||!pct||!total)return;
+    const p=Math.round(used/total*100);
+    bar.style.width=p+"%";
+    bar.classList.remove("warn","danger");
+    if(p>80)bar.classList.add("danger");
+    else if(p>60)bar.classList.add("warn");
+    pct.textContent=p+"%";
+  };
+  setBar("cpu",u.vm_cpu+u.c_cpu,qu.cpu);
+  setBar("ram",(u.vm_ram+u.c_ram)/1024,qu.ram_mb/1024);
+  setBar("disk",u.vm_disk+u.c_disk,qu.disk_gb);
+  setBar("vms",u.vms,qu.max_vms);
+  setBar("svcs",u.containers,qu.max_containers);
+  // Keep old stats for backward compat (hidden)
   const used=(k,uk,qq,unit="")=>`<div class="stat"><span class="k">${k}</span>
     <span class="v">${uk}<small> / ${qq}${unit}</small></span>${bar(uk,qq)}
     <span class="pct">${pct(uk,qq)} usado</span></div>`;
   const crStat=cr?`<div class="stat"><span class="k">Créditos</span>
     <span class="v">${fmtCr(cr.credits)}</span>
     <span class="pct">${cr.cost_per_hour>0?`${fmtCr(cr.cost_per_hour)} cr/h · ~${cr.hours_left} h restantes`:"sin consumo (VMs detenidas)"}</span></div>`:"";
-  $("#quotaStats").innerHTML=
+  const quotaStatsEl=$("#quotaStats");
+  if(quotaStatsEl)quotaStatsEl.innerHTML=
     used("CPU",u.vm_cpu+u.c_cpu,qu.cpu," cores")+
     used("RAM",(u.vm_ram+u.c_ram)/1024,qu.ram_mb/1024," GB")+
     used("Disco",u.vm_disk+u.c_disk,qu.disk_gb," GB")+
@@ -871,7 +1517,7 @@ async function clientData(){
 }
 
 
-/* ── pestaña AI endpoints (deployment rápido bare-metal + catálogo DL) ── */
+/* ── pestaña Runtimes LLM (bare-metal + catálogo DL; complementa AI endpoints) ── */
 const LLM_PRESETS=[
   {id:"qwen3-bm",label:"Qwen3 0.6B (Bare-Metal)",model:"Qwen/Qwen3-0.6B",pipeline:"text-generation",fmt:"asmbin",quant:"Q8_0",bytes:643469504,vram:1650,mmproj:false,gated:false,desc:"llm-asm-cpu-os T1 · 0 GB disco"},
   {id:"minicpm5",label:"MiniCPM5 15B (Chat)",model:"openbmb/MiniCPM5-15B-A2.5B",pipeline:"text-generation",fmt:"safetensors",quant:"BF16",bytes:16000000000,vram:18000,mmproj:false,gated:false,desc:"vLLM · 1x 24 GB VRAM"},
@@ -888,8 +1534,9 @@ async function renderLlmPane(){
   lp.innerHTML=`
     <div class="grid">
       <div class="card">
-        <h2>Despliegue rápido de AI endpoint</h2>
+        <h2>Despliegue rápido de runtime LLM</h2>
         <p class="muted small">Pegá un <code>model_id</code> de Hugging Face / ModelScope o elegí un campeón del catálogo DL. Usa <code>llm-asm-cpu-os</code> (0 GB disco, T1) cuando el artefacto es <code>.asmbin</code> y degrada a <code>vLLM</code> / <code>diffusers</code> / <code>audio-onnx</code> según tipo de modelo.</p>
+        <p class="muted small">Los endpoints productivos se administran en <a href="#/ai">AI endpoints</a>; esta vista expone el plano de runtimes y el despliegue bare-metal/experimental.</p>
         <div class="presetrow" id="llmPresets" style="flex-wrap:wrap">
           ${LLM_PRESETS.map(x=>`<button class="${x.id===llmSelPreset.id?"on":""}" onclick="pickLlmPreset('${x.id}',this)" title="${esc(x.desc)}">${esc(x.label)}</button>`).join("")}
         </div>
@@ -908,7 +1555,7 @@ async function renderLlmPane(){
         <div id="llmMsg" class="msg"></div>
       </div>
       <div class="card">
-        <h2>Mis AI endpoints</h2>
+        <h2>Mis runtimes LLM</h2>
         <div id="llmList"><span class="muted small">Cargando…</span></div>
       </div>
     </div>
@@ -968,7 +1615,7 @@ async function loadLlmEndpoints(){
   const el=$("#llmList"); if(!el)return;
   try{
     const rows=await api("/endpoints");
-    if(!rows.length){el.innerHTML=`<div class="muted small">Sin AI endpoints activos todavía.</div>`;return;}
+    if(!rows.length){el.innerHTML=`<div class="muted small">Sin runtimes LLM activos todavía.</div>`;return;}
     el.innerHTML=`<table><thead><tr><th>Nombre</th><th>Modelo</th><th>Motor</th><th>Tier</th><th>Placement</th><th>Ruta</th><th></th></tr></thead><tbody>`+
       rows.map(r=>`<tr><td><strong>${esc(r.name)}</strong></td><td><code>${esc(r.model_id)}</code></td><td>${esc(r.engine_id)}</td><td>${esc(r.achieved_tier)}</td><td class="small">${esc(r.placement_action||"-")}${r.lease_id?`<br>Lease <code>${esc(r.lease_id)}</code> · slot ${r.slot_id} · ${r.vram_quota_mb||0} MiB`:""}</td><td><code>${esc(r.api_endpoint)}</code></td><td><button class="ghost" onclick="delLlmEndpoint(${jsq(r.id)})">Borrar</button></td></tr>`).join("")+
       `</tbody></table>`;
@@ -996,6 +1643,9 @@ function renderCredits(){
     <div class="card"><h2>Consumo de créditos (últimos 30 días)</h2>
       <div id="usageDaily" data-err="usageDaily"></div>
       <div id="usageByRes"></div>
+    </div>
+    <div class="card mt"><h2>Cómo se factura</h2>
+      <p class="muted" style="margin:0">Se factura por hora <b>mientras la VM está prendida</b> (tick de 60 s). Con saldo en 0 las VMs se apagan solas y no se pueden crear. <code>GET /me/credits</code> muestra el saldo.</p>
     </div>`;
   loadUsage();
 }
@@ -1012,6 +1662,7 @@ function renderCfg(){
   IdentityFile ~/.ssh/id_ed25519
   ProxyCommand cloudflared access ssh --hostname %h<button class="copybtn" onclick="copyText(document.getElementById('sshCfg').innerText,this)">📋 copiar</button></pre>
       <p class="hint" style="margin:4px 0 2px">3 · Conectá: <code>ssh {host_id}@${esc(sshDom())}</code> (el usuario es el SSH hostname de tu VM).</p>
+      <p class="hint" style="margin:4px 0 2px">Subir archivos: <code>rsync -a mis-archivos/ {host_id}@${esc(sshDom())}:/tmp/</code></p>
       <p class="hint warn">⚠ Sin cloudflared: usá la terminal 🖥 SSH del navegador (requiere cargar tu clave privada abajo), o SSH a la IP interna si estás en la red del cluster.</p>
     </div>
     <div class="card mt"><h2>Mis claves SSH</h2>
@@ -1025,6 +1676,16 @@ function renderCfg(){
       <div class="msg" id="privMsg"></div>
       <div class="hint warn">⚠ La clave privada queda en el backend solo para abrir la sesión SSH. Usala solo para tus propias VMs.</div>
       <div class="row" style="margin-top:8px"><button class="ghost" id="btnPriv" onclick="savePrivKey(this)">Guardar clave privada</button></div>
+    </div>
+    <div class="card mt"><h2>Cambiar contraseña</h2>
+      <label>Contraseña actual</label>
+      <input id="pwdCur" type="password" autocomplete="current-password">
+      <label>Contraseña nueva (mínimo 8 caracteres)</label>
+      <input id="pwdNew" type="password" autocomplete="new-password">
+      <label>Repetí la contraseña nueva</label>
+      <input id="pwdNew2" type="password" autocomplete="new-password">
+      <div class="msg" id="pwdMsg"></div>
+      <div class="row" style="margin-top:8px"><button id="btnPwd" onclick="savePassword(this)">Cambiar contraseña</button></div>
     </div>`;
   loadCfgData();
 }
@@ -1076,33 +1737,53 @@ async function loadTokens(){
   catch(e){host.innerHTML=`<div class="msg err">${esc(e.message)}</div>`;return;}
   tokensCache=d.tokens;
   host.innerHTML=d.tokens.length
-    ?`<div class="tblwrap"><table><tr><th>Token</th><th>Creado</th><th>Último uso</th><th></th></tr>
-      ${d.tokens.map(t=>`<tr>
+    ?`<div class="tblwrap"><table><tr><th>Token</th><th>Permisos</th><th>Límite</th><th>Creado</th><th></th></tr>
+      ${d.tokens.map(t=>{
+        const scopesTxt = t.scopes ? t.scopes.join(", ") : "todos";
+        const limitTxt = t.spend_limit != null
+          ? `${(t.spent||0).toFixed(2)}/${t.spend_limit.toFixed(2)} cr`
+          : "∞";
+        const repTxt = t.max_replicas != null ? ` · max ${t.max_replicas} réplicas` : "";
+        return `<tr>
         <td class="mono" style="font-size:12px">${esc(t.label||"sin etiqueta")}${t.is_current?' <span class="pill other">este navegador</span>':""}</td>
+        <td class="muted" style="font-size:12px">${esc(scopesTxt)}</td>
+        <td class="muted" style="font-size:12px">${esc(limitTxt)}${esc(repTxt)}</td>
         <td class="muted" style="font-size:12px">${fdate(t.created_at)}</td>
-        <td class="muted" style="font-size:12px">${t.last_used_at?String(t.last_used_at).slice(0,16).replace("T"," ")+" UTC":"nunca"}</td>
         <td style="white-space:nowrap;text-align:right">
           <button class="ghost sm" onclick="renameToken('${esc(t.id)}',this)" title="Renombrar">✏️</button>
           ${t.is_current?"":`<button class="danger sm" onclick="revokeToken(${jsq(t.id)},${jsq(t.label||"sin etiqueta")},this)" title="Revocar">✕</button>`}
-        </td></tr>`).join("")}
+        </td></tr>`;}).join("")}
       </table></div>`
-    :`<div class="empty">Sin tokens. Creá uno abajo para usar la API.</div>`;
+    :`<div class="empty">Sin tokens. <button class="linkbtn" onclick="document.getElementById('tokLabel').focus()">Crear el primero</button></div>`;
   renderTokNew();
 }
 function renderTokNew(){
   const box=$("#tokNew"); if(!box)return;
   if(!lastNewToken){box.innerHTML="";return;}
-  box.innerHTML=`<div class="msg ok" style="margin-top:12px">Token «${esc(lastNewToken.label)}» creado. <b>¡Cópialo ahora — no se puede volver a leer!</b></div>
+  const scopeInfo = lastNewToken.scopes ? `Permisos: ${lastNewToken.scopes.join(", ")}` : "Acceso completo";
+  const limitInfo = lastNewToken.spend_limit != null ? ` · Tope: ${lastNewToken.spend_limit} créditos` : "";
+  box.innerHTML=`<div class="msg ok" style="margin-top:12px">Token «${esc(lastNewToken.label)}» creado (${esc(scopeInfo)}${esc(limitInfo)}). <b>¡Cópialo ahora — no se puede volver a leer!</b></div>
     <pre class="codebox" style="margin:0 0 6px">${esc(lastNewToken.token)}<button class="copybtn" onclick="copyText(${JSON.stringify(lastNewToken.token)},this)">📋 copiar</button></pre>
     <div class="hint">Usalo así: <code>curl -H "Authorization: Bearer ${esc(lastNewToken.token)}" https://${esc(brand.domain)}/me/credits</code></div>`;
 }
 async function createToken(btn){
   busy(btn,"Creando…");
   try{
-    const r=await api("/me/tokens","POST",{label:$("#tokLabel").value.trim()});
-    lastNewToken={id:r.id,label:r.label,token:r.token};
+    const scopeVal = $("#tokScope")?.value;
+    const limitVal = $("#tokLimit")?.value;
+    const maxRepVal = $("#tokMaxRep")?.value;
+    const payload = {
+      label: $("#tokLabel").value.trim(),
+      scopes: scopeVal ? [scopeVal, "read"] : null,  // always include read if scoped
+      spend_limit: limitVal ? parseFloat(limitVal) : null,
+      max_replicas: maxRepVal ? parseInt(maxRepVal) : null
+    };
+    const r = await api("/me/tokens", "POST", payload);
+    lastNewToken = {id:r.id, label:r.label, token:r.token, scopes:r.scopes, spend_limit:r.spend_limit};
     const l=$("#tokLabel"); if(l)l.value="";
-    okT("Token creado (el texto se muestra una sola vez)");
+    const s=$("#tokScope"); if(s)s.value="";
+    const lim=$("#tokLimit"); if(lim)lim.value="";
+    const rep=$("#tokMaxRep"); if(rep)rep.value="";
     await loadTokens();
   }catch(e){errT(e.message);}
   finally{unbusy(btn);}
@@ -1179,7 +1860,7 @@ function drawVms(vms){
         ?`${r.status==="stopped"?`<button class="ghost sm" onclick="vmPower('${esc(r.ref_id)}','start',this)" title="Arrancar VM">▶</button>`
           :r.status==="running"?`<button class="ghost sm" onclick="vmPower('${esc(r.ref_id)}','stop',this)" title="Detener VM">⏸</button>`
           :`<span style="color:var(--mut);font-size:12px" title="En preparación — aún no se puede arrancar/detener">—</span>`}
-          <button class="ghost sm" onclick="openSsh('${esc(r.ref_id)}','${esc(r.name)}')" title="Terminal SSH en el navegador">🖥</button>
+          ${hasPrivateKey?`<button class="ghost sm" onclick="openSsh('${esc(r.ref_id)}','${esc(r.name)}')" title="Terminal SSH en el navegador">🖥</button>`:`<button class="ghost sm" disabled title="Cargá tu clave privada en Cuenta para SSH">🖥</button>`}
           <button class="ghost sm" onclick="copyText('ssh ${esc(r.host_id)}@${esc(sshDom())}',this)" title="Copiar comando SSH">📋</button>
           <button class="ghost sm" onclick="refreshKeys('${esc(r.ref_id)}','${esc(r.name)}')" title="Reinyectar mis claves SSH en esta VM">🔑</button>
           <button class="danger sm" onclick="delVm('${esc(r.ref_id)}','${esc(r.name)}',this)">✕</button>`:""}</td></tr>`).join("")}
@@ -1195,10 +1876,13 @@ function drawSvcs(svs){
       :(clientFilter==="all"?"Sin servicios todavía.":"Sin servicios en ese estado.")}</div>`;
     return;
   }
-  host.innerHTML=`<div class="tblwrap"><table><tr><th>Job</th><th>CPU</th><th>RAM</th><th>Puertos</th><th>Estado</th><th></th></tr>
+  host.innerHTML=`<div class="tblwrap"><table><tr><th>Job</th><th>CPU</th><th>RAM</th><th>Réplicas</th><th>Autoscale</th><th>Estado</th><th></th></tr>
     ${vis.map(r=>`<tr class="${r.status==="deleted"?"rowdead":""}">
       <td class="mono" style="font-size:12px">${esc(r.name)}</td><td>${r.cpu??"—"}</td>
-      <td>${r.ram_mb?r.ram_mb+" MB":"—"}</td><td class="mono" style="font-size:12px">${Array.isArray(r.ports)&&r.ports.length?esc(r.ports.join(", ")):"—"}</td><td>${pill(r.status)}</td>
+      <td>${r.ram_mb?r.ram_mb+" MB":"—"}</td>
+      <td class="mono" style="font-size:12px">${r.replicas??"—"}</td>
+      <td>${r.min_replicas!=null&&r.max_replicas?`<span class="autoscale-badge">${r.min_replicas}→${r.max_replicas}</span>`:"-"}</td>
+      <td>${pill(r.status)}</td>
       <td style="text-align:right;white-space:nowrap">${r.status!=="deleted"
         ?`${r.status==="stopped"?`<button class="ghost sm" onclick="svPower('${esc(r.ref_id)}','start',this)" title="Arrancar servicio">▶</button>`
           :r.status==="running"?`<button class="ghost sm" onclick="svPower('${esc(r.ref_id)}','stop',this)" title="Detener servicio">⏸</button>`
@@ -1251,22 +1935,21 @@ function pickPreset(name,btn){
   if(row)row.querySelectorAll("button").forEach(b=>b.classList.remove("on"));
   if(btn)btn.classList.add("on");
 }
-async function openCreate(kind){
+function openCreate(kind){
   closeCreate();
   const isVm=kind==="vm";
-  if(isVm){
-    // Camino moderno: si la isla React está (o se puede cargar), el wizard
-    // React Query toma el modal de VM. Cualquier falla → fallback vanilla.
-    try{
-      if(await ensureIsland()){await openCreateVmIsland();return;}
-    }catch(e){/* fallback vanilla */}
-  }
+  // Show modal immediately - no blocking awaits
   const m=document.createElement("div");m.id="createModal";m.className="modal show";
   m.innerHTML=`<div class="cbox" style="width:min(520px,92vw)">
+    <div class="wizard-steps" style="margin:-16px -18px 14px">
+      <div class="wizard-step done"><span class="num">✓</span><span>Tipo</span></div>
+      <div class="wizard-step active"><span class="num">2</span><span>Config</span></div>
+      <div class="wizard-step"><span class="num">3</span><span>Revisar</span></div>
+    </div>
     <h3>${isVm?"Crear VM":"Crear servicio (contenedor)"}</h3>
     <p class="muted" style="margin-top:0">${isVm
-      ?"Ubuntu 24.04 · IP fija en tu LAN · hostname SSH público propio. Puede tardar ~1 min."
-      :"Nomad + docker en el cluster."}</p>
+      ?"Ubuntu 24.04 · IP fija en tu LAN · SSH propio."
+      :"Contenedor con load balancer incluido."}</p>
     ${isVm?`
       <div class="fld"><label>Nombre</label><input id="cName" placeholder="mi-vm" style="margin-top:0" oninput="namePreview()"></div>
       <div id="cNameOut"></div>
@@ -1282,14 +1965,13 @@ async function openCreate(kind){
         <div class="fld"><label>RAM (GB)</label><input id="cRam" type="number" value="2" min="1"></div>
         <div class="fld"><label>Disco (GB)</label><input id="cDisk" type="number" value="10" min="1"></div>
       </div>
-      <div class="fld"><label>GPU (opcional)</label>
-        <select id="cGpu" style="margin-top:0"><option value="">Sin GPU (contenedor LXC)</option></select>
-        <p class="hint" style="margin:6px 0 0">Con GPU: VM QEMU passthrough, disco mínimo 8 GB. Puede tardar 2-3 min.</p>
+      <div class="fld"><label>GPU${tipIco("Opcional. Con GPU la creación puede tardar 2-3 min.")}</label>
+        <select id="cGpu" style="margin-top:0"><option value="">Sin GPU</option></select>
       </div>
       <div class="fld" style="margin-top:14px">
         <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
           <input type="checkbox" id="cInterruptible" style="width:auto">
-          <span>Interrumpible (más barato: se puede pausar si el dueño de la máquina la necesita)</span>
+          <span>Interrumpible${tipIco("Más barato: el servicio puede pausar tu VM si el dueño de la máquina la necesita.")}</span>
         </label>
       </div>`
       :`
@@ -1301,13 +1983,29 @@ async function openCreate(kind){
         <button data-p="small" class="on" onclick="pickPreset('small',this)">Small 2c/1G/2rep</button>
         <button data-p="medium" onclick="pickPreset('medium',this)">Medium 4c/4G/2rep</button>
       </div>
-      <div class="fld"><label>Imagen</label><input id="cImg" value="nginx:alpine"></div>
+      <div class="fld"><label>Imagen${tipIco("Docker Hub, GitHub (ghcr.io), GitLab o cualquier registry.")}</label><input id="cImg" value="nginx:alpine" placeholder="ej: ghcr.io/org/app:v1"></div>
       <div class="row">
         <div class="fld"><label>Replicas</label><input id="cRep" type="number" value="2" min="1"></div>
         <div class="fld"><label>CPU (cores)</label><input id="cCpu" type="number" value="2" min="1"></div>
         <div class="fld"><label>RAM (MB)</label><input id="cRam" type="number" value="1024" min="1"></div>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <div class="fld"><label>Min réplicas${tipIco("0 = scale-to-zero: escala a cero réplicas cuando no hay tráfico.")}</label><input id="cMinRep" type="number" value="1" min="0"></div>
+        <div class="fld"><label>Max réplicas</label><input id="cMaxRep" type="number" value="10" min="1"></div>
+        <div class="fld"><label>CPU threshold${tipIco("% de CPU que dispara escalar horizontalmente.")}</label><input id="cCpuThresh" type="number" value="70" min="1" max="100"></div>
+        <div class="fld"><label>Cooldown${tipIco("Segundos de espera entre cambios de escala.")}</label><input id="cCooldown" type="number" value="60" min="10"></div>
       </div>`}
     <div class="costbox" id="cCost" style="display:none"></div>
+    <div class="preview-box" id="cPreview" style="display:none">
+      <div class="label">🔮 Preview</div>
+      <div class="preview-visual">
+        <div class="preview-icon">🌐</div>
+        <span style="color:var(--mut)">→</span>
+        <div class="preview-icon">🛡️</div>
+        <span style="color:var(--mut)">→</span>
+        <div class="preview-replicas" id="cPreviewReps"></div>
+      </div>
+    </div>
     <div class="msg" id="cMsg"></div>
     <div class="cbtns">
       <button class="ghost" onclick="closeCreate()">Cancelar</button>
@@ -1315,9 +2013,13 @@ async function openCreate(kind){
     </div></div>`;
   m.addEventListener("click",e=>{if(e.target===m)closeCreate();});
   document.body.appendChild(m);
-  if(isVm)populateGpuOptions(m);
-  attachCostEstimator(m,kind);
-  setTimeout(()=>{const f=m.querySelector("#cName");if(f)f.focus();},60);
+  // Focus immediately, load data async without blocking render
+  requestAnimationFrame(()=>{
+    const f=m.querySelector("#cName");if(f)f.focus();
+    // Load GPU options and cost estimator in background
+    if(isVm)populateGpuOptions(m);
+    attachCostEstimator(m,kind);
+  });
 }
 async function attachCostEstimator(m,kind){
   const box=m.querySelector("#cCost"); if(!box) return;
@@ -1328,15 +2030,25 @@ async function attachCostEstimator(m,kind){
     rates=(r&&(r.rates_per_hour||r.rates))||null;credits=(c&&typeof c.credits==="number")?c.credits:null;}catch(e){}
   if(!rates){box.style.display="none";return;} // sin tasas: ocultar sin romper el modal
   const num=el=>Math.max(0,parseFloat(el&&el.value)||0);
+  const previewBox=m.querySelector("#cPreview");
+  const previewReps=m.querySelector("#cPreviewReps");
   const recalc=()=>{
     let cost=0;
     if(kind==="vm"){
       const cpu=num(m.querySelector("#cCpu")),ram=num(m.querySelector("#cRam")),disk=num(m.querySelector("#cDisk"));
       cost=cpu*(rates.cpu||0)+ram*(rates.ram_gb||0)+disk*(rates.disk_gb||0)
         +((m.querySelector("#cGpu")&&m.querySelector("#cGpu").value)?(rates.gpu||0):0);
+      if(previewBox)previewBox.style.display="none";
     }else{
       const cpu=num(m.querySelector("#cCpu")),ram=num(m.querySelector("#cRam")),rep=num(m.querySelector("#cRep"));
+      const minRep=num(m.querySelector("#cMinRep")),maxRep=num(m.querySelector("#cMaxRep"));
       cost=(cpu*(rates.cpu||0)+ram/1024*(rates.ram_gb||0))*rep;
+      // Update preview
+      if(previewBox&&previewReps){
+        previewBox.style.display="";
+        const n=Math.min(rep||1,8);
+        previewReps.innerHTML=Array.from({length:n},(_,i)=>`<div class="preview-replica">#${i+1}</div>`).join("");
+      }
     }
     let html=`<div class="ck">Costo estimado</div><div class="cv">${fmtCr(cost)} créditos/hora</div>`;
     if(credits!==null){
@@ -1356,7 +2068,7 @@ async function populateGpuOptions(m){
   const sel=m.querySelector("#cGpu"); if(!sel) return;
   try{
     const list=await cachedApi("/api/gpus",300000);
-    sel.innerHTML='<option value="">Sin GPU (contenedor LXC)</option>'+
+    sel.innerHTML='<option value="">Sin GPU</option>'+
       list.map(m=>`<option value="${esc(m)}">${esc(m)}</option>`).join("");
     sel.onchange=()=>{
       if(sel.value && m.querySelector("#cDisk")){
@@ -1389,7 +2101,7 @@ function ensureIsland(){
 async function openCreateVmIsland(){
   const m=document.createElement("div");m.id="createModal";m.className="modal show";
   m.innerHTML=`<div class="cbox" style="width:min(560px,92vw)">
-    <h3>Crear VM <span class="muted" style="font-size:11px">· wizard React</span></h3>
+    <h3>Crear VM <span class="muted" style="font-size:12px">· wizard React</span></h3>
     <nubecita-launch-wizard></nubecita-launch-wizard>
     <div class="cbtns" style="margin-top:12px">
       <button class="ghost" onclick="closeCreate()">Cancelar</button>
@@ -1412,10 +2124,12 @@ function closeCreate(){const m=$("#createModal");if(m)m.remove();}
 function insertVmRow(r){
   vmsCache.l=[...vmsCache.l.filter(x=>x.ref_id!==r.ref_id),r];
   drawVms(vmsCache.l);
+  if(r.status==="provisioning")addActivity("create",`VM ${r.name||r.ref_id} en creación`);
 }
 function insertSvcRow(r){
   svcsCache.l=[...svcsCache.l.filter(x=>x.ref_id!==r.ref_id),r];
   drawSvcs(svcsCache.l);
+  addActivity("create",`Servicio ${r.name||r.ref_id} creado`);
 }
 async function submitCreate(kind,btn){
   const isVm=kind==="vm";
@@ -1423,7 +2137,11 @@ async function submitCreate(kind,btn){
   try{
     if(isVm){
       const gpuModel=$("#cGpu").value||"";
-      const r=await api("/vm","POST",{name:$("#cName").value.trim()||null,
+      const vmName=$("#cName").value.trim();
+      // F-030: el backend exige name — validar acá también para dar el error
+      // en el modal en vez de un 422 tardío.
+      if(!vmName){errT("Poné un nombre para la VM (campo obligatorio)");const f=$("#cName");if(f)f.focus();unbusy(btn);return;}
+      const r=await api("/vm","POST",{name:vmName,
         cpu:+$("#cCpu").value,ram_gb:+$("#cRam").value,disk_gb:+$("#cDisk").value,
         gpu:!!gpuModel,gpu_model:gpuModel,
         interruptible:!!$("#cInterruptible")?.checked});
@@ -1436,15 +2154,19 @@ async function submitCreate(kind,btn){
         disk_gb:r.disk_gb,status:"provisioning",host_id:r.host_id||null,
         subnet:ip?parseInt(ip.split(".")[2]):null,
         gpu_mapping:r.gpu?r.gpu_model||"gpu":null,gpu_model:r.gpu_model||null});
-      okT(`VM en preparación${r.gpu?` · GPU ${r.gpu_model||""}`.trim():""} · ${r.name}${r.ip?` · ${r.ip}`:""} — aparece como «provisioning» y pasa a running en ~1 min${r.gpu?" (2-3 min con GPU)":""}.`);
+      okT(r.duplicate
+        ? `Ya existe una VM con ese nombre (${r.name} · ${r.vmid}) — no se creó otra (doble envío detectado).`
+        : `VM en preparación${r.gpu?` · GPU ${r.gpu_model||""}`.trim():``} · ${r.name}${r.ip?` · ${r.ip}`:""} — aparece como «provisioning» y pasa a running en ~1 min${r.gpu?" (2-3 min con GPU)":""}.`);
       closeCreate();
       cacheBust("/me/");cacheBust("/quota");cacheBust("/vm");
       await clientData();
     }else{
       const r=await api("/service","POST",{name:$("#cName").value.trim(),image:$("#cImg").value.trim(),
-        cpu:+$("#cCpu").value,ram_mb:+$("#cRam").value,replicas:+$("#cRep").value});
+        cpu:+$("#cCpu").value,ram_mb:+$("#cRam").value,replicas:+$("#cRep").value,
+        min_replicas:+$("#cMinRep").value,max_replicas:+$("#cMaxRep").value,
+        scale_cpu_threshold:+$("#cCpuThresh").value,scale_cooldown_seconds:+$("#cCooldown").value});
       insertSvcRow({ref_id:r.job_id,name:r.name,cpu:r.cpu,ram_mb:r.ram_mb,status:"running"});
-      okT(`Servicio ${r.job_id} creado`);
+      okT(`Servicio ${r.job_id} creado (autoscaling: ${$("#cMinRep").value}-${$("#cMaxRep").value} replicas)`);
       closeCreate();
       cacheBust("/me/");cacheBust("/quota");cacheBust("/vm");
       await clientData();
@@ -1473,12 +2195,12 @@ async function openVmDetail(refId){
       <button onclick="closeClDrawer()" title="Cerrar (Esc)">✕</button></div>
     <div class="sec"><div class="k">Especificaciones</div>
       <div class="v">${row.cpu??"—"} cores · ${row.ram_mb?Math.round(row.ram_mb/1024)+" GB":"—"} RAM · ${row.disk_gb?row.disk_gb+" GB":"—"} disco</div>
-      ${row.gpu_mapping?`<div class="v" style="margin-top:4px"><span style="font-size:11px;background:var(--acc-dim);color:var(--warm);padding:1px 6px;border-radius:8px">GPU${row.gpu_model?" "+esc(row.gpu_model):""}</span></div>`:""}</div>
+      ${row.gpu_mapping?`<div class="v" style="margin-top:4px"><span style="font-size:12px;background:var(--acc-dim);color:var(--warm);padding:1px 6px;border-radius:8px">GPU${row.gpu_model?" "+esc(row.gpu_model):""}</span></div>`:""}</div>
     <div class="sec"><div class="k">Red</div>
       <div class="v mono" style="font-size:13px">${ip!=="—"&&ip?esc(ip):"—"}<br>${row.host_id?esc(row.host_id+"@"+sshDom()):"—"}</div></div>
     ${cost!==null?`<div class="sec"><div class="k">Costo estimado</div><div class="v">${fmtCr(cost)} cr/h</div></div>`:""}
     <div class="dacts">${powerBtn}
-      <button class="ghost" onclick="openSsh('${esc(row.ref_id)}','${esc(row.name)}')">🖥 Terminal SSH</button>
+      ${hasPrivateKey?`<button class="ghost" onclick="openSsh('${esc(row.ref_id)}','${esc(row.name)}')">🖥 Terminal SSH</button>`:`<button class="ghost" disabled title="Cargá tu clave privada en Cuenta → Mis claves SSH">🖥 SSH (sin clave)</button>`}
       <button class="ghost" onclick="copyText('ssh ${esc(row.host_id)}@${esc(sshDom())}',this)">📋 Copiar SSH</button>
       <button class="ghost" onclick="refreshKeys('${esc(row.ref_id)}','${esc(row.name)}')">🔑 Reinyectar claves</button>
       <button class="danger" onclick="delVm('${esc(row.ref_id)}','${esc(row.name)}',this)">✕ Borrar</button></div>`;
@@ -1581,12 +2303,34 @@ async function refreshKeys(v,n){
   try{await api("/vm/"+v+"/ssh-keys","PUT");okT(`Claves reinyectadas en «${n}»`);}
   catch(e){errT(e.message);}
 }
+/* Banner superior: visible sólo si el cliente no tiene claves públicas. */
+async function refreshKeyBanner(){
+  const el=$("#keyBanner"); if(!el)return;
+  try{
+    const k=await api("/me/ssh-keys");
+    const n=(k.ssh_key||"").split("\n").filter(s=>s.trim()).length;
+    el.style.display=n?"none":"";
+  }catch(e){}
+}
+async function savePassword(btn){
+  const msg=$("#pwdMsg");
+  const cur=$("#pwdCur").value, nw=$("#pwdNew").value, nw2=$("#pwdNew2").value;
+  if(nw!==nw2){setMsg(msg,"Las contraseñas nuevas no coinciden","err");return;}
+  busy(btn,"Guardando…");
+  try{
+    await api("/me/password","PUT",{current:cur,new:nw});
+    setMsg(msg,"✔ Contraseña actualizada (tu sesión sigue activa).","ok");
+    $("#pwdCur").value="";$("#pwdNew").value="";$("#pwdNew2").value="";
+  }catch(e){setMsg(msg,"❌ "+e.message,"err");}
+  finally{unbusy(btn);}
+}
 async function saveKeys(btn){
   busy(btn,"Guardando…");
   try{
     const r=await api("/me/ssh-keys","PUT",{ssh_key:$("#keyEdit").value});
     okT(`${r.n_keys} clave(s) guardadas. Para aplicarla a una VM existente usá 🔑.`);
     await clientData();
+    refreshKeyBanner();
   }catch(e){errT(e.message);}
   finally{unbusy(btn);}
 }
@@ -1606,38 +2350,752 @@ async function copyText(txt,btn){
   }catch(e){prompt("Copiá manualmente:",txt);}
 }
 
+/* ── AI Endpoints: modelos autocontenidos, sin exponer infraestructura ── */
+document.addEventListener("keydown",e=>{
+  if(e.key!=="Tab")return;
+  const modal=document.querySelector(".modal.show .ai-modal");
+  if(!modal)return;
+  const focusable=[...modal.querySelectorAll('button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),a[href],[tabindex]:not([tabindex="-1"])')]
+    .filter(el=>el.offsetParent!==null);
+  if(!focusable.length)return;
+  const first=focusable[0],last=focusable[focusable.length-1];
+  if(e.shiftKey&&document.activeElement===first){e.preventDefault();last.focus();}
+  else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first.focus();}
+});
+/* AI_TESTABLE_BEGIN */
+const aiState={images:[],endpoints:[],loaded:false,loading:false,deploying:false,lastFocus:null,createdId:null};
+const AI_STATUS={
+  running:["Activo","running"],
+  starting:["Arrancando…","provisioning"],
+  provisioning:["Desplegando","provisioning"],
+  stopped:["Detenido","stopped"],
+  failed:["Error","failed"]
+};
+function aiRestoreFocus(){
+  const el=aiState.lastFocus;aiState.lastFocus=null;
+  try{
+    if(el&&document.contains(el))el.focus();
+    else $("#aiRoot .ai-primary")?.focus();
+  }catch(e){}
+}
+function aiStatus(s){return AI_STATUS[s]||[s||"Desconocido","stopped"];}
+function aiRam(mb){
+  const n=+mb||0;
+  if(!n)return "—";
+  if(n>=1024&&n%1024===0)return `${n/1024} GB`;
+  if(n>=1024)return `${(n/1024).toFixed(1)} GB`;
+  return `${n} MB`;
+}
+function aiDate(s){
+  if(!s)return "—";
+  try{return new Date(+s*1000).toLocaleDateString("es-AR",{day:"2-digit",month:"short",year:"numeric"});}catch(e){return "—";}
+}
+function aiAgo(s){
+  if(!s)return "Sin requests todavía";
+  const sec=Math.max(0,Math.floor(Date.now()/1000-(+s||0)));
+  if(sec<60)return "recién";
+  const min=Math.floor(sec/60);if(min<60)return `hace ${min} min`;
+  const h=Math.floor(min/60);if(h<24)return `hace ${h} h`;
+  const d=Math.floor(h/24);if(d<30)return `hace ${d} d`;
+  return aiDate(s);
+}
+function aiDisplayName(im){
+  const name=String(im.name||im.id||"");
+  const engine=String(im.engine||"").trim();
+  const suffix=engine?` en ${engine}`:"";
+  const clean=suffix&&name.toLowerCase().endsWith(suffix.toLowerCase())?name.slice(0,-suffix.length):name;
+  return clean.replace(/\s+embeddings$/i,"");
+}
+function aiApiLabel(api){
+  if(api==="openai"||api==="chat_completions")return "OpenAI · Chat Completions";
+  return "OpenAI · Responses";
+}
+function aiEndpointUrl(e){
+  const u=e&&(e.url||e.public_url||"");
+  return u?String(u).replace(/\/$/,""):"";
+}
+function aiCopyEl(id,btn){
+  const el=document.getElementById(id);
+  if(el)copyText(el.textContent,btn);
+}
+function aiSetError(msg){
+  const root=$("#aiRoot");if(!root)return;
+  root.setAttribute("aria-busy","false");
+  root.innerHTML=`<section class="ai-load-error" role="alert">
+    <p><strong>No pudimos cargar AI Endpoints.</strong> ${esc(msg||"Error de conexión.")}</p>
+    <button onclick="aiRender()">Reintentar</button>
+  </section>`;
+}
+/* Status en vivo (22/12): fetch de /ai/endpoints cada 2 s mientras la pestaña
+   AI está abierta.  Solo re-dibuja cuando un endpoint cambió de verdad; el WS
+   /ws/events refuerza en tiempo real y el auto-refresh de 30 s cubre el resto. */
+let aiStatusTimer=null;
+const aiLastSig={};
+function aiStartStatusPoll(){aiStopStatusPoll();aiStatusTimer=setInterval(aiPollStatus,2000);}
+function aiStopStatusPoll(){if(aiStatusTimer){clearInterval(aiStatusTimer);aiStatusTimer=null;}}
+async function aiPollStatus(){
+  if(!session||clientTab!=="ai"||aiState.loading||document.hidden)return;
+  let endpoints;
+  try{endpoints=await api("/ai/endpoints");}catch(e){return;}
+  const list=Array.isArray(endpoints)?endpoints:(endpoints&&Array.isArray(endpoints.endpoints)?endpoints.endpoints:[]);
+  const seen={};let changed=false;
+  for(const e of list){
+    seen[e.id]=1;
+    const sig=[e.status,e.error||"",e.vmid||0,e.last_request_at||""].join("|");
+    if(aiLastSig[e.id]===undefined){aiLastSig[e.id]=sig;continue;}
+    if(aiLastSig[e.id]!==sig){aiLastSig[e.id]=sig;changed=true;}
+  }
+  for(const id of Object.keys(aiLastSig)){if(!seen[id]){delete aiLastSig[id];changed=true;}}
+  if(changed){aiState.endpoints=list;aiDraw();aiSyncCreated();}
+}
+async function aiRender(opts={}){
+  const root=$("#aiRoot");if(!root||aiState.loading)return;
+  aiState.loading=true;
+  if(!aiState.loaded&&!opts.silent){
+    root.setAttribute("aria-busy","true");
+    root.innerHTML=`<div class="ai-load-error" role="status">Cargando modelos y endpoints…</div>`;
+  }
+  try{
+    const [images,endpoints]=await Promise.all([api("/ai/images"),api("/ai/endpoints")]);
+    aiState.images=Array.isArray(images)?images:(images&&Array.isArray(images.images)?images.images:[]);
+    aiState.endpoints=Array.isArray(endpoints)?endpoints:(endpoints&&Array.isArray(endpoints.endpoints)?endpoints.endpoints:[]);
+    aiState.loaded=true;
+    aiDraw();
+    aiSyncCreated();
+    root.setAttribute("aria-busy","false");
+  }catch(e){
+    if(!aiState.loaded||!opts.silent)aiSetError(e.message);
+  }finally{aiState.loading=false;}
+}
+function aiResourceValues(r){
+  return {
+    gpu: r.gpu_model||r.gpu_name||"GPU",
+    cpu: r.cpu??r.vcpu??"—",
+    ram: r.ram_mb!=null?aiRam(r.ram_mb):(r.ram_gb!=null?`${r.ram_gb} GB`:"—"),
+    disk: r.disk_gb??"—"
+  };
+}
+function aiResourceChips(r){
+  const v=aiResourceValues(r);
+  return [
+    r.gpu?`${esc(v.gpu)}${r.gpu>1?` ×${r.gpu}`:""}`:"CPU",
+    `${esc(v.cpu)} vCPU`,
+    `${esc(v.ram)} RAM`,
+    `${esc(v.disk)} GB disco`
+  ];
+}
+function aiEndpointCard(e){
+  const [label,cls]=aiStatus(e.status);
+  const r=e.resources||{};
+  const running=e.status==="running";
+  const provisioning=e.status==="provisioning";
+  const failed=e.status==="failed";
+  const starting=e.status==="starting";
+  const usage=e.usage_credits??e.credits_used;
+  const chips=aiResourceChips(r);
+  const summary=running?"Listo para conectar tu aplicación.":(provisioning||starting)?"Estamos preparando el modelo. Cuando termine, vas a poder usarlo.":failed?"No pudimos dejarlo listo. Podés reintentar o revisar el detalle.":"Está detenido y no consume cómputo. Podés arrancarlo cuando quieras.";
+  let actions="";
+  if(running){
+    actions=`<button class="ghost sm" onclick="aiOpenConnect(${jsq(e.id)})">Cómo usarlo</button>
+      <span class="spacer"></span>
+      <button class="ghost sm" onclick="aiStop(${jsq(e.id)},${jsq(e.name)},this)">Detener</button>
+      <button class="danger sm" onclick="aiDelete(${jsq(e.id)},${jsq(e.name)},this)" aria-label="Eliminar ${esc(e.name)}">Eliminar</button>`;
+  }else if(provisioning){
+    actions=`<span class="hint">Buscando capacidad y levantando el modelo…</span>
+      <span class="spacer"></span>
+      <button class="danger sm" onclick="aiCancelDeploy(${jsq(e.id)},${jsq(e.name)},this)">Cancelar despliegue</button>`;
+  }else if(starting){
+    actions=`<span class="hint">Arrancando el modelo…</span>
+      <span class="spacer"></span>
+      <button class="ghost sm" onclick="aiStop(${jsq(e.id)},${jsq(e.name)},this)">Detener</button>
+      <button class="danger sm" onclick="aiDelete(${jsq(e.id)},${jsq(e.name)},this)" aria-label="Eliminar ${esc(e.name)}">Eliminar</button>`;
+  }else{
+    const stopped=e.status==="stopped";
+    actions=`${failed?`<button class="ai-primary" onclick="aiOpenDeploy(${jsq(e.image_id)})">Reintentar</button>`:stopped?`<button class="ai-primary" onclick="aiStart(${jsq(e.id)},${jsq(e.name)},this)">Arrancar</button>`:`<button class="ai-primary" onclick="aiOpenDeploy(${jsq(e.image_id)})">Desplegar de nuevo</button>`}
+      <span class="spacer"></span>
+      <button class="danger sm" onclick="aiDelete(${jsq(e.id)},${jsq(e.name)},this)" aria-label="Eliminar ${esc(e.name)}">Eliminar</button>`;
+  }
+  return `<article class="ai-card" aria-label="Endpoint ${esc(e.name)}">
+    <div class="ai-card-top">
+      <div class="ai-card-title">
+        <h3>${esc(e.name)}</h3>
+      </div>
+      <span class="ai-status ${cls}">${esc(label)}</span>
+    </div>
+    <p class="ai-card-summary">${summary}</p>
+    <dl class="ai-facts">
+      <div><dt>Apagado automático</dt><dd>${+e.autostop_minutes>0?`Tras ${e.autostop_minutes} min sin uso`:"Desactivado"}</dd></div>
+      ${usage!=null?`<div><dt>Consumo</dt><dd>${fmtCr(usage)} créditos</dd></div>`:""}
+    </dl>
+    ${e.error?`<details class="ai-error-detail"><summary>Ver detalle del error</summary><div style="margin-top:6px">${esc(e.error)}</div></details>`:""}
+    <div class="ai-actions">${actions}</div>
+    <details class="ai-disclosure ai-tech">
+      <summary aria-label="Detalles técnicos de ${esc(e.name||e.id||"endpoint")}">Detalles técnicos</summary>
+      <div>
+        <div class="ai-model" title="${esc(e.model||e.image_id||"")}">${esc(e.model||e.image_id||e.image||"")}</div>
+        <div class="ai-chips" aria-label="Recursos asignados">
+          ${chips.map(c=>`<span class="ai-chip">${c}</span>`).join("")}
+          <span class="ai-chip">${esc(e.engine||"motor incluido")}</span>
+        </div>
+        <dl class="ai-facts">
+          <div><dt>Compatibilidad</dt><dd>${esc(aiApiLabel(e.api))}</dd></div>
+          <div><dt>Última actividad</dt><dd>${e.last_request_at?aiAgo(e.last_request_at):"Sin requests todavía"}</dd></div>
+          <div><dt>Creado</dt><dd>${aiDate(e.created_at)}</dd></div>
+        </dl>
+      </div>
+    </details>
+  </article>`;
+}
+function aiCard(e){return aiEndpointCard(e);}
+function aiIsTechnicalText(text){
+  return /\b(?:gpus?|vram|cpus?|cuda|docker|drivers?|nodos?|nodes?|engines?|motores|artifacts?|registry|registro|rag|multimodales?|embeddings?|servers?)\b/i.test(String(text||""));
+}
+function aiVisibleDescription(im){
+  const desc=String(im.description||"").trim();
+  if(!desc)return "";
+  const sentences=desc.match(/[^.!?]+[.!?]+|[^.!?]+$/g)||[desc];
+  const visible=sentences.map(s=>s.trim()).filter(s=>s&&!aiIsTechnicalText(s)).join(" ");
+  if(visible)return visible;
+  const hint=`${im.id||""} ${im.name||""} ${desc}`;
+  if(/\b(?:whisper|transcripci\w*)\b/i.test(hint))return "Para convertir audio en texto.";
+  if(/\b(?:bge|embeddings?|rag)\b/i.test(hint))return "Para encontrar información por significado en tus documentos.";
+  if(/\b(?:vision|multimodal\w*|im[aá]genes?)\b/i.test(hint))return "Para trabajar con texto e imágenes.";
+  if(/\b(?:qwen|llama|mistral|chat|instruct)\b/i.test(hint))return "Para asistentes, clasificación y respuestas rápidas.";
+  return "Para usar en tus aplicaciones.";
+}
+function aiUnavailableMessage(im){
+  const reason=String(im.unavailable_reason||"").trim();
+  if(reason&&!aiIsTechnicalText(reason))return reason;
+  return "No disponible para desplegar ahora. Volvé a intentarlo más tarde.";
+}
+function aiImageVersion(im){
+  const tag=String(im.image||"").split(":")[1]||"";
+  return tag.replace(/^v/i,"");
+}
+function aiImageCard(im){
+  const r=im.resources||{};
+  const chips=aiResourceChips(r);
+  const badge=im.available?"":"No disponible";
+  const visibleDesc=aiVisibleDescription(im);
+  const fullDesc=String(im.description||"").trim();
+  const hiddenDesc=fullDesc&&fullDesc!==visibleDesc?fullDesc:"";
+  const ver=aiImageVersion(im);
+  const engine=String(im.engine||"").trim();
+  const actions=im.available
+    ?`<button class="ai-primary" onclick="aiOpenDeploy(${jsq(im.id)})">Desplegar</button>`
+    :`<span class="hint">${esc(aiUnavailableMessage(im))}</span>`;
+  return `<article class="ai-card" aria-label="Modelo ${esc(aiDisplayName(im))}">
+    <div class="ai-card-top">
+      <div class="ai-card-title">
+        <h1 class="ai-card-model">${esc(aiDisplayName(im))}</h1>
+        ${engine||ver?`<h2 class="ai-card-engine">${esc(engine||"engine")}${ver?` <span class="ai-card-ver">v${esc(ver)}</span>`:""}</h2>`:""}
+      </div>
+      ${badge?`<span class="ai-status stopped">${badge}</span>`:""}
+    </div>
+    ${visibleDesc?`<p class="ai-image-desc">${esc(visibleDesc)}</p>`:""}
+    <div class="ai-actions">${actions}</div>
+    <details class="ai-disclosure ai-tech ai-catalog-tech">
+      <summary aria-label="Detalles del modelo y engine de ${esc(aiDisplayName(im))}">Detalles del modelo y engine</summary>
+      <div>
+        <div class="ai-model" title="${esc(im.model||"")}">Modelo: ${esc(im.model||"Modelo incluido")}${engine?` · Engine: ${esc(engine)}${ver?` v${esc(ver)}`:""}`:""}</div>
+        <div class="ai-chips" aria-label="Requerimientos">
+          ${chips.map(c=>`<span class="ai-chip">${c}</span>`).join("")}
+          <span class="ai-chip">${esc(aiApiLabel(im.api))}</span>
+        </div>
+        ${hiddenDesc?`<p class="ai-image-desc">${esc(hiddenDesc)}</p>`:""}
+        ${!im.available&&im.unavailable_reason&&aiUnavailableMessage(im)!==im.unavailable_reason?`<p class="ai-image-desc">${esc(im.unavailable_reason)}</p>`:""}
+      </div>
+    </details>
+  </article>`;
+}
+function aiDraw(){
+  const root=$("#aiRoot");if(!root)return;
+  const images=aiState.images;
+  const endpoints=aiState.endpoints;
+  const available=images.filter(i=>i.available).length;
+  const sorted=[...endpoints].sort((a,b)=>{
+    const rank={running:0,provisioning:1,failed:2,stopped:3};
+    return (rank[a.status]??9)-(rank[b.status]??9)||(+b.created_at||0)-(+a.created_at||0);
+  });
+  root.innerHTML=`
+    <section class="ai-hero" aria-labelledby="aiHeroTitle">
+      <div class="ai-hero-copy">
+        <div class="ai-eyebrow">Modelos del catálogo</div>
+        <h2 id="aiHeroTitle">Desplegá un modelo</h2>
+        <p>Elegí un modelo del catálogo y pedí su despliegue. Al terminar vas a recibir una URL y una clave para usarlo desde tu aplicación.</p>
+      </div>
+      <button class="ai-primary" onclick="aiOpenDeploy()" ${!available?"disabled title=\"No hay imágenes disponibles para desplegar\"":""}>+ Desplegar modelo</button>
+    </section>
+    <details class="ai-disclosure ai-how"><summary>Cómo funciona</summary>
+      <div>
+        <div class="ai-steps" aria-label="Cómo funciona">
+          <div class="ai-step"><span class="ai-step-n" aria-hidden="true">1</span><div><b>Elegí un modelo</b><span>El catálogo explica para qué sirve cada opción.</span></div></div>
+          <div class="ai-step"><span class="ai-step-n" aria-hidden="true">2</span><div><b>Desplegalo</b><span>El despliegue puede tardar unos minutos.</span></div></div>
+          <div class="ai-step"><span class="ai-step-n" aria-hidden="true">3</span><div><b>Conectá tu aplicación</b><span>Usá la URL y la clave con cualquier cliente compatible.</span></div></div>
+        </div>
+      </div>
+    </details>
+    ${endpoints.length?`<div class="ai-section-head"><h2>Mis endpoints</h2><span class="hint">${endpoints.length} endpoint${endpoints.length===1?"":"s"}</span></div>
+    <div class="ai-grid">${sorted.map(aiEndpointCard).join("")}</div>`:""}
+    <div class="ai-section-head"><h2>Catálogo de modelos</h2><span class="hint">${images.length?`${images.length} modelo${images.length===1?"":"s"} para desplegar`:"Sin modelos en el catálogo"}</span></div>
+    ${images.length?`<div class="ai-grid">${aiImageOptions().map(aiImageCard).join("")}</div>`:`<div class="ai-empty">
+      <div class="ai-empty-icon" aria-hidden="true">${ICO.ai}</div>
+      <h3>Sin modelos disponibles</h3>
+      <p>Todavía no hay imágenes publicadas en el catálogo. Cuando haya una disponible vas a poder desplegarla desde acá.</p>
+    </div>`}
+  `;
+}
+function aiImageOptions(){
+  return [...aiState.images].sort((a,b)=>Number(!!b.available)-Number(!!a.available)||String(a.name).localeCompare(String(b.name)));
+}
+function aiImageOption(im,selectedId){
+  const disabled=!im.available;
+  const checked=!disabled&&im.id===selectedId;
+  const visibleDesc=aiVisibleDescription(im);
+  return `<label class="ai-image-card">
+    <input type="radio" name="aiImage" value="${esc(im.id)}" ${checked?"checked":""} ${disabled?"disabled":""} onchange="aiImageChanged(true)">
+    <span class="ai-image-body">
+      <span class="ai-image-name"><span class="ai-image-check" aria-hidden="true">✓</span>${esc(aiDisplayName(im))}${disabled?`<span class="ai-status stopped">No disponible</span>`:""}</span>
+      ${visibleDesc?`<span class="ai-image-desc">${esc(visibleDesc)}</span>`:""}
+      ${disabled?`<span class="ai-image-desc ai-unavailable">${esc(aiUnavailableMessage(im))}</span>`:""}
+    </span>
+  </label>`;
+}
+function aiPickerContent(first,images,pickerOpen){
+  if(pickerOpen){
+    return `<fieldset class="ai-image-list">
+      <legend>1. Elegí una imagen</legend>
+      ${images.map(im=>aiImageOption(im,first?.id)).join("")}
+    </fieldset>`;
+  }
+  const r=first.resources||{};
+  const chips=aiResourceChips(r);
+  return `<div class="ai-model-review">
+    <input type="hidden" name="aiImage" value="${esc(first.id)}">
+    <div class="ai-model-review-copy">
+      <span class="ai-connect-label">Modelo elegido</span>
+      <strong>${esc(aiDisplayName(first))}</strong>
+      <details class="ai-disclosure ai-tech ai-deploy-tech">
+        <summary aria-label="Detalles técnicos del modelo ${esc(aiDisplayName(first))}">Detalles técnicos</summary>
+        <div>
+          <span class="ai-image-model">${esc(first.model||"Modelo incluido")}${first.engine?` · ${esc(first.engine)}`:""}</span>
+          <span class="ai-chips">
+            ${chips.map(c=>`<span class="ai-chip">${c}</span>`).join("")}
+            <span class="ai-chip">${aiApiLabel(first.api)}</span>
+          </span>
+        </div>
+      </details>
+    </div>
+    <button type="button" class="ghost sm" onclick="aiShowModelPicker()">Cambiar modelo</button>
+  </div>`;
+}
+function aiAutostopHelp(){
+  return "Tras esos minutos sin uso, se apaga y deja de facturar. Hoy, para volver a usarlo, hay que crear otro endpoint. 0 = nunca se detiene.";
+}
+function aiDeployContent(first,images,pickerOpen){
+  return `<div id="aiModelPicker">${aiPickerContent(first,images,pickerOpen)}</div>
+    <div class="ai-form-row">
+      <div class="fld">
+        <label for="aiName">Nombre${tipIco("Minúsculas, números y guiones. Se usa en la URL. Si lo dejás vacío, generamos uno.")}</label>
+        <input id="aiName" name="name" maxlength="48" autocomplete="off" placeholder="ej.: mi-modelo" pattern="[a-z0-9](?:[a-z0-9-]{0,46}[a-z0-9])?">
+      </div>
+      <div class="fld">
+        <label for="aiAutostop">Apagado automático${tipIco(aiAutostopHelp())}</label>
+        <div style="display:flex;align-items:center;gap:7px"><input id="aiAutostop" type="number" min="0" max="10080" step="1" value="${first.autostop_minutes??15}" style="width:90px"><span class="rangehint">min sin uso</span></div>
+      </div>
+    </div>
+    ${aiEngineParamsRow(first)}
+    <div class="ai-deploy-note" id="aiDeployNote"><span aria-hidden="true">ⓘ</span><span>Tarda unos minutos. La API key se muestra una sola vez al finalizar.</span></div>`;
+}
+function aiEngineParamsRow(im){
+  const L=im?.limits||{};
+  const ctx=L.max_context, run=L.max_running;
+  if(!ctx&&!run)return "";
+  const fmtCtx=v=>v>=1024?`${Math.round(v/1024)}k`:String(v);
+  const ctxTip=`Ventana de contexto en tokens (${ctx.min.toLocaleString("es-AR")}–${ctx.max.toLocaleString("es-AR")}, default ${fmtCtx(ctx.default)}). Pedir más de lo que el modelo y la GPU permiten deprime el rendimiento: parte del modelo termina en RAM.`;
+  let h=`<div class="ai-form-row">
+      <div class="fld">
+        <label>Contexto${ctx?tipIco(ctxTip):""}</label>
+        <div style="display:flex;align-items:center;gap:7px">`;
+  if(ctx){
+    h+=`<input id="aiMaxContext" type="number" min="${ctx.min}" max="${ctx.max}" step="1" value="${ctx.default}" style="width:110px" title="${esc(ctxTip)}"><span class="rangehint">${fmtCtx(ctx.min)}–${fmtCtx(ctx.max)}</span>`;
+  }
+  h+=`</div>`;
+  h+=`</div>`;
+  if(run){
+    const runTip=`Consultas simultáneas que atiende el modelo (${run.min}–${run.max}, default ${run.default}). Más de lo permitido encola; menos reparte el throughput entre menos conversaciones.`;
+    h+=`<div class="fld">
+        <label>Concurrencia${tipIco(runTip)}</label>
+        <div style="display:flex;align-items:center;gap:7px"><input id="aiMaxRunning" type="number" min="${run.min}" max="${run.max}" step="1" value="${run.default}" style="width:90px" title="${esc(runTip)}"><span class="rangehint">${run.min}–${run.max}</span></div>
+      </div>`;
+  }
+  return h+`</div>`;
+}
+function aiOpenDeploy(preId){
+  if($("#aiDeployModal"))return;
+  aiState.lastFocus=document.activeElement;
+  const images=aiImageOptions();
+  const requested=preId&&images.find(i=>i.id===preId&&i.available);
+  const first=requested||images.find(i=>i.available);
+  if(!first){errT("No hay imágenes disponibles para desplegar.");return;}
+  const pickerOpen=!requested;
+  const host=document.createElement("div");
+  host.id="aiDeployModal";host.className="modal show";
+  host.innerHTML=`<div class="cbox ai-modal" role="dialog" aria-modal="true" aria-labelledby="aiDeployTitle">
+    <button class="x" type="button" onclick="aiCloseDeploy()" aria-label="Cerrar">×</button>
+    <h3 id="aiDeployTitle">Desplegar un modelo</h3>
+    <form id="aiDeployForm" onsubmit="aiSubmit(event)">
+      ${aiDeployContent(first,images,pickerOpen)}
+      <div class="mfoot">
+        <span class="msg" id="aiDeployMsg" role="status"></span>
+        <button type="button" class="ghost" onclick="aiCloseDeploy()">Cancelar</button>
+        <button type="submit" class="primary" id="aiDeployBtn">Desplegar modelo</button>
+      </div>
+    </form>
+  </div>`;
+  document.body.appendChild(host);
+  aiState.deploying=false;
+  setTimeout(()=>{
+    const target=pickerOpen?host.querySelector('input[name="aiImage"]:checked'):$("#aiName");
+    target?.focus();
+  },0);
+}
+function aiShowModelPicker(){
+  const wrap=$("#aiModelPicker");if(!wrap)return;
+  const current=$("#aiModelPicker input[name=aiImage]")?.value;
+  const images=aiImageOptions();
+  const first=images.find(i=>i.id===current)||images.find(i=>i.available);
+  wrap.innerHTML=aiPickerContent(first,images,true);
+  setTimeout(()=>wrap.querySelector('input[name="aiImage"]:checked')?.focus(),0);
+}
+function aiImageChanged(collapse){
+  const checked=document.querySelector('input[name="aiImage"]:checked');
+  const im=aiState.images.find(x=>x.id===checked?.value);
+  if(!im)return;
+  const a=$("#aiAutostop");if(a)a.value=im.autostop_minutes??15;
+  // Los controles de engine dependen de la imagen: se re-renderizan con sus limits.
+  const rowHost=$("#aiMaxContext")?.closest(".ai-form-row")||$("#aiMaxRunning")?.closest(".ai-form-row");
+  if(rowHost)rowHost.outerHTML=aiEngineParamsRow(im);
+  if(collapse){const wrap=$("#aiModelPicker");if(wrap)wrap.innerHTML=aiPickerContent(im,aiImageOptions(),false);}
+}
+function aiCloseDeploy(){
+  if(aiState.deploying)return;
+  $("#aiDeployModal")?.remove();
+  aiRestoreFocus();
+}
+async function aiSubmit(ev){
+  ev.preventDefault();
+  if(aiState.deploying)return;
+  const form=ev.target;
+  const fd=new FormData(form);
+  const imageId=String(fd.get("aiImage")||"");
+  const msg=$("#aiDeployMsg");
+  if(!imageId){setMsg(msg,"Elegí una imagen para continuar.","err");return;}
+  const body={image_id:imageId};
+  const name=String(fd.get("name")||"").trim();
+  if(name)body.name=name;
+  const auto=$("#aiAutostop")?.value;
+  if(auto!==""&&auto!=null){
+    const n=Number(auto);
+    if(!Number.isInteger(n)||n<0||n>10080){setMsg(msg,"El autostop debe estar entre 0 y 10080 minutos.","err");return;}
+    body.autostop_minutes=n;
+  }
+  // Parámetros de engine (opcional): se mandan solo si difieren del default.
+  const im=aiState.images.find(x=>x.id===imageId);
+  const L=im?.limits||{};
+  const params={};
+  const ctxEl=$("#aiMaxContext"), runEl=$("#aiMaxRunning");
+  if(ctxEl&&ctxEl.value!==""){
+    const b=L.max_context||{}, n=Number(ctxEl.value);
+    if(!Number.isInteger(n)||n<b.min||n>b.max){setMsg(msg,`El contexto debe estar entre ${b.min} y ${b.max} tokens.`,"err");return;}
+    if(n!==b.default)params.max_context=n;
+  }
+  if(runEl&&runEl.value!==""){
+    const b=L.max_running||{}, n=Number(runEl.value);
+    if(!Number.isInteger(n)||n<b.min||n>b.max){setMsg(msg,`La concurrencia debe estar entre ${b.min} y ${b.max}.`,"err");return;}
+    if(n!==b.default)params.max_running=n;
+  }
+  if(Object.keys(params).length)body.engine_params=params;
+  aiState.deploying=true;
+  const btn=$("#aiDeployBtn");busy(btn,"Desplegando…");
+  setMsg(msg,"Buscando capacidad y preparando el modelo. Puede tardar unos minutos; no cierres esta ventana.","info");
+  try{
+    const ep=await api("/ai/endpoints","POST",body);
+    aiState.deploying=false;
+    unbusy(btn);
+    $("#aiDeployModal")?.remove();
+    await aiRender({silent:true});
+    aiShowCreated(ep);
+  }catch(e){
+    aiState.deploying=false;unbusy(btn);
+    setMsg(msg,e.message||"No se pudo desplegar el modelo.","err");
+  }
+}
+function aiCreatedTitle(ep){
+  const name=ep?.name||"Tu endpoint";
+  if(ep?.status==="running")return `${name} está listo`;
+  if(ep?.status==="failed")return `${name}: el despliegue falló`;
+  return `${name}: endpoint creado; estamos preparando el modelo`;
+}
+function aiCreatedIntro(ep){
+  if(ep?.status==="running")return "Ya podés conectar tu aplicación con la URL de abajo y tu token de usuario (permiso AI).";
+  if(ep?.status==="failed")return "No pudimos completar el despliegue. Revisá el detalle del error en Mis endpoints.";
+  return "El endpoint ya existe, pero el modelo todavía se está preparando. Cuando figure Activo en Mis endpoints, vas a poder conectar tu aplicación con la URL de abajo y tu token de usuario (permiso AI).";
+}
+function aiCurlSnippet(url,model,apiKey,epId){
+  const key=apiKey||"TU_TOKEN";
+  const payload=JSON.stringify({model:String(model||""),input:"Hola"}).replace(/'/g,"'\\''");
+  const headers=['-H "Authorization: Bearer '+key+'"'];
+  if(epId)headers.push('-H "x-nubecita-ai-endpoint: '+epId+'"');
+  headers.push('-H "Content-Type: application/json"');
+  return 'curl '+url+'/responses \
+  '+headers.join(' \
+  ')+" \
+  -d '"+payload+"'";
+}
+function aiCreatedUrlBlock(ep){
+  const url=aiEndpointUrl(ep);
+  const ready=ep?.status==="running";
+  const label=ready&&url?url:(ready?"La URL no está disponible todavía":"Disponible cuando el endpoint esté activo");
+  return `<div class="ai-credential" id="aiCreatedUrlBlock">
+      <label>URL de la API</label>
+      <div class="ai-copyline"><code id="aiCreatedUrl">${esc(label)}</code>${ready&&url?`<button class="sm" onclick="aiCopyEl('aiCreatedUrl',this)">Copiar</button>`:""}</div>
+    </div>`;
+}
+function aiCreatedTest(ep,key){
+  const ready=ep?.status==="running";
+  const url=aiEndpointUrl(ep);
+  const model=ep?.model||ep?.image_id||"";
+  if(!ready||!url){
+    return `<div class="ai-deploy-note" id="aiCreatedTest"><span aria-hidden="true">ⓘ</span><span>El ejemplo para probar con curl va a aparecer acá cuando el endpoint esté activo.</span></div>`;
+  }
+  return `<div class="ai-snippet" id="aiCreatedTest">
+      <label style="display:block;font-size:12px;font-weight:650;margin-bottom:4px">Probar con curl</label>
+      <pre id="aiCurl">${esc(aiCurlSnippet(url,model,key,ep&&ep.id))}</pre>
+      <button class="ghost sm copybtn" onclick="aiCopyEl('aiCurl',this)">Copiar</button>
+    </div>`;
+}
+function aiCreatedBody(ep){
+  const key=ep.api_key||"";
+  return `<p class="ai-modal-intro" id="aiCreatedIntro">${esc(aiCreatedIntro(ep))}</p>
+    ${key?`<div class="ai-key-warning"><strong>Guardá esta clave: no se vuelve a mostrar.</strong> Si la perdés, vas a tener que eliminar el endpoint y crear uno nuevo.</div>
+    <div class="ai-credential">
+      <label>API key</label>
+      <div class="ai-copyline"><code id="aiCreatedKey">${esc(key)}</code><button class="sm" onclick="aiCopyEl('aiCreatedKey',this)">Copiar</button></div>
+    </div>`:`<div class="ai-deploy-note"><span aria-hidden="true">ⓘ</span><span>Este endpoint se autentica con tu <b>token de usuario</b> (Configuración → Tokens API, permiso <b>AI</b>). Elegilo con el header <code class="mono">x-nubecita-ai-endpoint</code> o con el campo <code class="mono">model</code> (su id o nombre).</span></div>`}
+    <details class="ai-disclosure ai-created-connect">
+      <summary>Ver conexión</summary>
+      <div>${aiCreatedUrlBlock(ep)}${aiCreatedTest(ep,key)}</div>
+    </details>`;
+}
+function aiShowCreated(ep){
+  if(!ep)return;
+  aiState.createdId=ep.id||null;
+  const host=document.createElement("div");
+  host.id="aiKeyModal";host.className="modal show";
+  const state=ep.status==="running"?"ready":ep.status==="failed"?"failed":"pending";
+  host.innerHTML=`<div class="cbox ai-modal" role="dialog" aria-modal="true" aria-labelledby="aiKeyTitle" aria-describedby="aiCreatedIntro">
+    <div class="ai-success-icon${state==="ready"?"":` ${state}`}" aria-hidden="true">${state==="ready"?"✓":state==="failed"?"!":"◷"}</div>
+    <h3 id="aiKeyTitle">${esc(aiCreatedTitle(ep))}</h3>
+    <div id="aiCreatedBody">${aiCreatedBody(ep)}</div>
+    <div class="mfoot"><span class="msg">${ep.api_key?"Guardá la clave antes de cerrar.":"Copiá la URL antes de cerrar."}</span><button class="primary" onclick="aiCloseKey()">Entendido</button></div>
+  </div>`;
+  document.body.appendChild(host);
+  setTimeout(()=>host.querySelector("button.primary")?.focus(),0);
+}
+function aiSyncCreated(){
+  const id=aiState.createdId;
+  if(!id||!$("#aiKeyModal"))return;
+  const ep=aiState.endpoints.find(e=>e.id===id);
+  if(!ep)return;
+  const title=$("#aiKeyTitle"),intro=$("#aiCreatedIntro");
+  if(title)title.textContent=aiCreatedTitle(ep);
+  if(intro)intro.textContent=aiCreatedIntro(ep);
+  const state=ep.status==="running"?"ready":ep.status==="failed"?"failed":"pending";
+  const icon=$("#aiKeyModal .ai-success-icon");
+  if(icon){
+    icon.className=`ai-success-icon${state==="ready"?"":` ${state}`}`;
+    icon.textContent=state==="ready"?"✓":state==="failed"?"!":"◷";
+  }
+  const key=$("#aiCreatedKey")?.textContent||"";
+  const urlBlock=$("#aiCreatedUrlBlock");
+  if(urlBlock)urlBlock.outerHTML=aiCreatedUrlBlock(ep);
+  const testBlock=$("#aiCreatedTest");
+  if(testBlock)testBlock.outerHTML=aiCreatedTest(ep,key);
+}
+function aiCloseKey(){aiState.createdId=null;$("#aiKeyModal")?.remove();aiRestoreFocus();}
+function aiOpenConnect(id){
+  const ep=aiState.endpoints.find(e=>e.id===id);if(!ep)return;
+  aiState.lastFocus=document.activeElement;
+  const url=aiEndpointUrl(ep);
+  const model=ep.model||ep.image_id||"";
+  const host=document.createElement("div");
+  host.id="aiConnectModal";host.className="modal show";
+  host.innerHTML=`<div class="cbox ai-modal" role="dialog" aria-modal="true" aria-labelledby="aiConnectTitle">
+    <button class="x" onclick="aiCloseConnect()" aria-label="Cerrar">×</button>
+    <h3 id="aiConnectTitle">Conectar a ${esc(ep.name)}</h3>
+    <p class="ai-modal-intro">Usá cualquier cliente compatible con OpenAI. Autenticación: tu token de usuario con permiso AI (Configuración → Tokens API).</p>
+    <div class="ai-credential">
+      <label>URL de la API</label>
+      <div class="ai-copyline"><code id="aiConnectUrl">${esc(url)}</code><button class="sm" onclick="aiCopyEl('aiConnectUrl',this)">Copiar</button></div>
+    </div>
+    <div class="ai-credential">
+      <label>Token</label>
+      <div class="ai-copyline"><code>Tu token de usuario (permiso AI)</code></div>
+    </div>
+    <p class="ai-field-help">El endpoint se elige con el header <code class="mono">x-nubecita-ai-endpoint: ${esc(ep.id)}</code> (ya viene en el curl de abajo) o con el campo <code class="mono">model</code> con su id o nombre.</p>
+    <div class="ai-snippet">
+      <label style="display:block;font-size:12px;font-weight:650;margin-bottom:4px">Ejemplo con curl</label>
+      <pre id="aiConnectCurl">${esc(aiCurlSnippet(url,model,"",ep.id))}</pre>
+      <button class="ghost sm copybtn" onclick="aiCopyEl('aiConnectCurl',this)">Copiar</button>
+    </div>
+    <div class="ai-minichat">
+      <label class="ai-minichat-label" for="aiChatInput">Probar en vivo</label>
+      <div class="ai-chat-log" id="aiChatLog" aria-live="polite"></div>
+      <form class="ai-chat-form" onsubmit="return aiChatSend(event,${jsq(ep.id)})">
+        <input id="aiChatInput" type="text" placeholder="Escribí un mensaje para probar el endpoint…" autocomplete="off" maxlength="2000">
+        <button class="sm primary" id="aiChatBtn" type="submit">Probar</button>
+      </form>
+      <p class="ai-field-help">El mensaje va directo al endpoint en vivo; la consola ya está autenticada, no hace falta la API key.</p>
+    </div>
+    <div class="mfoot"><span class="msg">${esc(aiApiLabel(ep.api))}</span><button class="primary" onclick="aiCloseConnect()">Cerrar</button></div>
+  </div>`;
+  document.body.appendChild(host);
+  setTimeout(()=>host.querySelector("button.primary")?.focus(),0);
+}
+function aiCloseConnect(){$("#aiConnectModal")?.remove();aiRestoreFocus();}
+function aiChatAppend(role,text,raw){
+  const log=$("#aiChatLog");if(!log)return null;
+  const d=document.createElement("div");
+  d.className="ai-chat-msg "+role;
+  if(raw)d.innerHTML=text;else d.textContent=text;
+  log.appendChild(d);log.scrollTop=log.scrollHeight;
+  return d;
+}
+async function aiChatSend(ev,id){
+  ev.preventDefault();
+  const input=$("#aiChatInput"),btn=$("#aiChatBtn");
+  if(!input||!btn||btn.disabled)return false;
+  const text=input.value.trim();
+  if(!text)return false;
+  aiChatAppend("user",text,false);
+  input.value="";btn.disabled=true;
+  const old=btn.textContent;btn.textContent="…";
+  const thinking=aiChatAppend("assistant","pensando…",true);
+  thinking.classList.add("ai-chat-thinking");
+  try{
+    const r=await api("/ai/endpoints/"+encodeURIComponent(id)+"/chat","POST",{message:text});
+    thinking.remove();
+    aiChatAppend("assistant",r.reply||"(respuesta vacía)",false);
+  }catch(e){
+    thinking.remove();
+    aiChatAppend("error",e.message||"El endpoint no respondió.",false);
+  }
+  btn.disabled=false;btn.textContent=old;input.focus();
+  return false;
+}
+async function aiStop(id,name,btn){
+  if(!confirm(`¿Detener “${name}”?\n\nDeja de consumir cómputo y de facturarse. Podés arrancarlo de nuevo cuando quieras.`))return;
+  busy(btn,"Deteniendo…");
+  try{
+    await api(`/ai/endpoints/${encodeURIComponent(id)}/stop`,"POST");
+    okT(`${name}: detenido`);
+    await aiRender({silent:true});
+  }catch(e){errT(e.message);unbusy(btn);}
+}
+async function aiDelete(id,name,btn){
+  if(!confirm(`¿Eliminar “${name}”?\n\nSe detiene y se elimina el endpoint. Esta acción no se puede deshacer.`))return;
+  busy(btn,"Eliminando…");
+  try{
+    await api(`/ai/endpoints/${encodeURIComponent(id)}`,"DELETE");
+    okT(`${name}: eliminado`);
+    await aiRender({silent:true});
+  }catch(e){errT(e.message);unbusy(btn);}
+}
+async function aiCancelDeploy(id,name,btn){
+  if(!confirm(`¿Cancelar el despliegue de “${name}”?\n\nSe detiene la preparación y se libera la capacidad reservada.`))return;
+  busy(btn,"Cancelando…");
+  try{
+    await api(`/ai/endpoints/${encodeURIComponent(id)}`,"DELETE");
+    okT(`${name}: despliegue cancelado`);
+    await aiRender({silent:true});
+  }catch(e){errT(e.message);unbusy(btn);}
+}
+async function aiStart(id,name,btn){
+  busy(btn,"Arrancando…");
+  try{
+    await api(`/ai/endpoints/${encodeURIComponent(id)}/start`,"POST");
+    okT(`${name}: en marcha`);
+    await aiRender({silent:true});
+  }catch(e){errT(e.message);unbusy(btn);}
+}
+/* AI_TESTABLE_END */
 /* ── pestaña Documentación API ── */
 function apiRow(m,path,desc){
-  return `<tr><td class="mono" style="font-size:12px;white-space:nowrap">${m}</td><td class="mono" style="font-size:12px">${esc(path)}</td><td>${desc}</td></tr>`;
+  return `<tr><td style="white-space:nowrap"><span class="mb mb-${m.toLowerCase()}">${m}</span></td><td class="mono" style="font-size:12px">${esc(path)}</td><td>${esc(desc)}</td></tr>`;
 }
+function apiRowKV(a,b){return `<tr><td class="mono" style="font-size:12px;white-space:nowrap">${a}</td><td>${esc(b)}</td></tr>`;}
 function apiCurl(id,txt){
-  return `<pre id="${id}" class="codebox">${esc(txt)}<button class="copybtn" onclick="copyText(document.getElementById('${id}').innerText,this)">📋 copiar</button></pre>`;
+  const kind=id.startsWith("apiSshCfg")?"ssh_config":"curl";
+  return `<div class="codeblock"><div class="codebar"><span class="codebar-t">${kind}</span><button class="copybtn" onclick="copyText(document.getElementById('${id}').innerText,this)">📋 copiar</button></div><pre id="${id}" class="codebox">${esc(txt)}</pre></div>`;
 }
 function renderApi(){
   const el=$("#clApiPane"); if(!el)return;
   const base=location.origin;
-  const ssh=esc(sshDom());
   el.innerHTML=`
   <div class="card"><h2>Tokens API</h2>
     <p class="muted" style="margin:0 0 8px">Para usar el servicio por API: <code>Authorization: Bearer &lt;token&gt;</code> contra <code>https://${esc(brand.domain)}/</code> (ej. <code>GET /me/credits</code>, <code>GET /vm</code>).
     El texto de un token solo se muestra al crearlo — guardalo en un lugar seguro. Documentación interactiva (Swagger): <a href="/docs" target="_blank">/docs</a>.</p>
     <div id="tokensList" data-err="tokens"></div>
-    <div class="row" style="margin-top:12px;align-items:flex-end">
-      <div style="max-width:260px;flex:1"><label>Etiqueta</label><input id="tokLabel" placeholder="ej. notebook, CI, script…"></div>
-      <button onclick="createToken(this)" style="white-space:nowrap">+ Crear token</button>
+    <div style="margin-top:12px">
+      <div class="row" style="gap:12px;flex-wrap:wrap;align-items:flex-end">
+        <div style="flex:1;min-width:140px"><label>Etiqueta</label><input id="tokLabel" placeholder="ej. notebook, CI…"></div>
+        <div style="width:160px"><label>Permisos</label>
+          <select id="tokScope"><option value="">Todos (sin límite)</option><option value="read">Solo lectura</option><option value="service">Solo servicios</option><option value="vm">Solo VMs</option><option value="ai">Solo AI</option></select>
+        </div>
+        <div style="width:100px"><label>Tope créditos</label><input id="tokLimit" type="number" min="0" step="0.01" placeholder="sin límite"></div>
+        <div style="width:100px"><label>Max réplicas</label><input id="tokMaxRep" type="number" min="1" max="100" placeholder="sin límite"></div>
+        <button onclick="createToken(this)" style="white-space:nowrap">+ Crear token</button>
+      </div>
+      <p class="hint" style="margin:4px 0 0">Permisos: <b>read</b> = solo consultar, <b>service</b> = crear/manejar servicios, <b>vm</b> = crear/manejar VMs. Todos = acceso total.</p>
     </div>
     <div id="tokNew"></div>
   </div>
-  <div class="card mt"><h2>API de nubecita</h2>
+  <details class="card mt"><summary>API de nubecita</summary>
     <p class="muted" style="margin:0 0 6px">Todos los recursos del servicio están disponibles por API REST (JSON). Base: <code>${esc(base)}</code> · Documentación interactiva generada automáticamente: <a href="/docs" target="_blank"><code>${esc(base)}/docs</code></a></p>
     <h3 style="margin-top:12px">Autenticación</h3>
-    <p class="muted" style="margin:0 0 6px">Creá un token arriba, en <b>Tokens API</b> (o con <code>POST /me/tokens</code>) y usalo en cada request con la cabecera <code>Authorization: Bearer &lt;token&gt;</code>. El texto del token solo se muestra una vez, al crearlo.</p>
+    <p class="muted" style="margin:0 0 6px">Cabecera <code>Authorization: Bearer &lt;token&gt;</code> en cada request. El token se crea en <b>Tokens API</b> (card de arriba) y su texto se muestra una sola vez.</p>
     ${apiCurl("apiAuthLogin","curl -X POST ${base}/api/login -H 'Content-Type: application/json' -d '{\"username\":\"tu_usuario\",\"password\":\"***\"}'")}
-  </div>
-  <div class="card mt"><h2>Ejemplo completo: crear → usar → borrar</h2>
+  </details>
+  <details class="card mt"><summary>Ejemplo completo: crear → usar → borrar</summary>
     ${apiCurl("apiC1","# 1) Crear una VM (responde al instante; pasa de 'provisioning' a 'running' en ~15s)\ncurl -X POST ${base}/vm \\\n  -H 'Authorization: Bearer <TOKEN>' -H 'Content-Type: application/json' \\\n  -d '{\"name\":\"mi-vm\",\"cpu\":2,\"ram_gb\":4,\"disk_gb\":20}'\n\n# 2) Listar mis VMs (incluye host_id para SSH y estado)\ncurl ${base}/vm -H 'Authorization: Bearer <TOKEN>'\n\n# 3) Prender / apagar\ncurl -X POST ${base}/vm/6177/start -H 'Authorization: Bearer <TOKEN>'\ncurl -X POST ${base}/vm/6177/stop  -H 'Authorization: Bearer <TOKEN>'\n\n# 4) Destruir (borrado real en el cluster; libera recursos y créditos)\ncurl -X DELETE ${base}/vm/6177 -H 'Authorization: Bearer <TOKEN>'")}
+  </details>
+  <details class="card mt"><summary>API para Agentes</summary>
+    <p class="muted" style="margin:0 0 8px">Endpoints de discovery y planning para integración programática sin leer docs.</p>
+    <div class="tblwrap"><table>
+      <tr><th>Método</th><th>Ruta</th><th>Qué hace</th></tr>
+      ${apiRow("GET","/.well-known/nubecita.json","Discovery: capabilities, rates, límites, contratos — un agente lee esto y sabe qué puede pedir")}
+      ${apiRow("GET","/llms.txt","Descripción plain-text para agentes LLM")}
+      ${apiRow("POST","/service/plan","Dry-run: costo estimado, quota check, URL del servicio — sin gastar créditos")}
+    </table></div>
+    <p class="muted" style="margin:8px 0 0;font-size:12px">Los errores 4xx incluyen <code>{"code", "detail", "next"}</code> con acción sugerida para que el agente se desbloquee solo.</p>
   </div>
-  <div class="card mt"><h2>Endpoints de cliente</h2>
+  <div class="card mt"><h2>AI endpoints (servicio independiente)</h2>
+    <p class="muted" style="margin:0 0 6px">Los modelos IA se despliegan y manejan por su propia API, separada de la de VMs. Cada endpoint corre en una VM de soporte que no aparece en <code>/vm</code>.</p>
+    <div class="tblwrap"><table>
+      <tr><th>Método</th><th>Ruta</th><th>Qué hace</th></tr>
+      ${apiRow("GET","/ai/images","Catálogo de imágenes IA (modelo, engine, recursos)")}
+      ${apiRow("POST","/ai/endpoints","Desplegar un endpoint. Body: image_id, name, autostop_minutes (opcional). Los endpoints no generan API key: se llaman con token de usuario (scope AI)")}
+      ${apiRow("GET","/ai/endpoints","Listar tus endpoints AI")}
+      ${apiRow("GET","/ai/endpoints/{id}","Detalle de un endpoint AI")}
+      ${apiRow("POST","/ai/endpoints/{id}/start","Arrancar un endpoint detenido: levanta su VM de soporte y espera a que el motor responda")}
+      ${apiRow("POST","/ai/endpoints/{id}/stop","Detener el endpoint (deja de facturar; la VM queda parada)")}
+      ${apiRow("DELETE","/ai/endpoints/{id}","Eliminar el endpoint (destruye la VM de soporte y libera recursos)")}
+      ${apiRow("POST","/ai/endpoints/{id}/chat","Chat de prueba contra el endpoint")}
+      ${apiRow("GET · POST","/ai/v1/{path}","Proxy compatible con OpenAI. Auth: token de usuario con scope 'ai' (+ header x-nubecita-ai-endpoint o model con el id/nombre) o API key legacy del endpoint")}
+    </table></div>
+  </details>
+  <details class="card mt"><summary>Endpoints de cliente</summary>
     <div class="tblwrap"><table>
       <tr><th>Método</th><th>Ruta</th><th>Qué hace</th></tr>
       ${apiRow("POST","/api/login","Login → devuelve token (sin Bearer)")}
@@ -1645,43 +3103,37 @@ function renderApi(){
       ${apiRow("GET","/me/credits","Saldo, costo por hora de tus VMs y horas restantes")}
       ${apiRow("GET","/me/rates","Tasas de crédito por recurso (vCPU, RAM, disco, GPU)")}
       ${apiRow("GET","/me/usage?days=30","Consumo diario de créditos y desglose por recurso")}
-      ${apiRow("POST","/vm","Crear VM. Body: name, cpu, ram_gb, disk_gb, gpu (bool), gpu_model (opcional). Async: responde con status 'provisioning'")}
-      ${apiRow("GET","/vm","Listar tus VMs (vmid, host_id, ip, estado, GPU)")}
+      ${apiRow("POST","/vm","Crear VM. Body: name, cpu, ram_gb, disk_gb, gpu, gpu_model, ssh_keys (opcional: string o array de pubkeys)")}
+      ${apiRow("GET","/vm","Listar tus VMs (vmid, host_id, ip, estado, GPU). No incluye las VMs de soporte de AI endpoints")}
       ${apiRow("POST","/vm/{id}/start","Encender VM")}
       ${apiRow("POST","/vm/{id}/stop","Apagar VM (deja de facturar)")}
       ${apiRow("DELETE","/vm/{id}","Destruir VM en el cluster y liberar recursos/créditos")}
       ${apiRow("PUT","/vm/{id}/ssh-keys","Reinyectar tus claves SSH en una VM existente")}
-      ${apiRow("POST","/service","Crear servicio contenedor: name, image, cpu, ram_mb, replicas, port")}
+      ${apiRow("POST","/service","Crear servicio: name, image, cpu, ram_mb, replicas, port, ssh_keys (opcional)")}
       ${apiRow("GET","/service","Listar tus servicios")}
       ${apiRow("DELETE","/service/{job_id}","Destruir servicio")}
       ${apiRow("POST","/service/job/start · /stop · /scale","Prender / apagar / escalar un servicio")}
       ${apiRow("GET","/service/job/logs?job=&lines=","Logs de un servicio")}
       ${apiRow("GET","/me/tokens","Listar tus tokens API (sin el texto)")}
-      ${apiRow("POST","/me/tokens","Crear token {label} — el texto se devuelve UNA vez")}
+      ${apiRow("POST","/me/tokens","Crear token {label, scopes?, spend_limit?, max_replicas?} — el texto se devuelve UNA vez")}
       ${apiRow("PATCH","/me/tokens/{id}","Renombrar token · DELETE para revocar")}
       ${apiRow("PUT","/me/ssh-keys","Guardar claves públicas SSH (una por línea), inyectadas al crear VMs")}
       ${apiRow("POST","/tickets","Abrir ticket {title, description, category} · GET /tickets para listar")}
       ${apiRow("GET","/api/gpus","Modelos de GPU disponibles en el pool")}
       ${apiRow("GET","/api/brand · /api/health","Nombre/dominio del servicio · health check (sin Bearer)")}
     </table></div>
-  </div>
-  <div class="card mt"><h2>Conectar por SSH a tu VM</h2>
-    <p class="muted" style="margin:0 0 6px">El usuario SSH es el <code>host_id</code> que aparece en la lista de VMs. Desde tu computadora (requiere <a href="https://developers.cloudflare.com/tunnel/downloads/" target="_blank">cloudflared</a>):</p>
-    ${apiCurl("apiSshCfg","Host ${ssh}\n  IdentityFile ~/.ssh/id_ed25519\n  ProxyCommand cloudflared access ssh --hostname %h")}
-    ${apiCurl("apiSshGo","# {host_id} = columna SSH hostname de la VM\nssh {host_id}@${ssh}\nrsync -a mis-archivos/ {host_id}@${ssh}:/tmp/   # subir archivos también anda")}
-  </div>
-  <div class="card mt"><h2>Créditos y errores</h2>
-    <p class="muted" style="margin:0 0 6px">Se factura por hora <b>mientras la VM está prendida</b> (tick de 60 s). Con saldo en 0 las VMs se apagan solas y no se pueden crear. <code>GET /me/credits</code> muestra el saldo.</p>
+  </details>
+  <details class="card mt"><summary>Códigos de error HTTP</summary>
     <div class="tblwrap"><table>
       <tr><th>Código</th><th>Significado</th></tr>
-      ${apiRow("401","token inválido o revocado (creá uno nuevo en Tokens API)")}
-      ${apiRow("402","créditos insuficientes para crear la VM pedida (costo estimado en el mensaje)")}
-      ${apiRow("403","no autorizado")}
-      ${apiRow("404","recurso inexistente o que no es tuyo")}
-      ${apiRow("409","cuota superada o no hay GPU libre del modelo pedido")}
-      ${apiRow("400","datos inválidos (ej. GPU con disk &lt; 8 GB, nombre inválido)")}
+      ${apiRowKV("401","token inválido o revocado (creá uno nuevo en Tokens API)")}
+      ${apiRowKV("402","créditos insuficientes para crear la VM pedida (costo estimado en el mensaje)")}
+      ${apiRowKV("403","no autorizado")}
+      ${apiRowKV("404","recurso inexistente o que no es tuyo")}
+      ${apiRowKV("409","cuota superada o no hay GPU libre del modelo pedido")}
+      ${apiRowKV("400","datos inválidos (ej. GPU con disk &lt; 8 GB, nombre inválido)")}
     </table></div>
-  </div>`;
+  </details>`;
   loadTokens();
 }
 /* ── SSH navegador ── */
@@ -1823,6 +3275,204 @@ async function sendBugReply(tid,btn){
   }catch(e){errT(e.message);}
   finally{if(btn)unbusy(btn);}
 }
+/* ═══ HPC (clústeres Slurm por usuario) ═══
+   Consola sobre la API REST /hpc/* — el usuario nunca toca la CLI de Slurm.
+   Vive dentro de la pestaña "Computo" (mismo sector que VMs y servicios).
+   Estados: queued→provisioning→running→succeeded|failed|canceled|preempted */
+/* HPC_TESTABLE_BEGIN */
+const HPC_PILL={provisioning:"provisioning",running:"running",stopped:"stopped",
+                failed:"deleted",deleting:"provisioning",deleted:"other",
+                queued:"provisioning",succeeded:"running",canceled:"other",
+                preempted:"stopped"};
+let hpcSel=null,hpcTimer=null;
+function hpcPill(st){return `<span class="pill ${HPC_PILL[st]||"other"}">${esc(st||"")}</span>`;}
+function hpcStopPoll(){if(hpcTimer){clearInterval(hpcTimer);hpcTimer=null;}}
+function hpcStartPoll(){hpcStopPoll();hpcTimer=setInterval(()=>{if(clientTab==="vms")hpcRender(true);},5000);}
+async function hpcRender(quiet){
+  const root=$("#hpcRoot");if(!root)return;
+  try{
+    const d=await api("/hpc/clusters");
+    const cls=d.clusters||[];
+    if(hpcSel&&!cls.some(c=>c.id===hpcSel)){hpcSel=null;const w=$("#hpcDetail");if(w)w.style.display="none";}
+    root.innerHTML=cls.length?cls.map(hpcClusterCard).join(""):
+      `<div class="card"><p class="muted" style="margin:0">Todavía no tenés clústeres. Creá uno (1 controladora + N nodos compute) y enviá jobs batch o interactivos — nubecita maneja Slurm por vos.</p></div>`;
+    if(hpcSel){
+      const w=$("#hpcDetail");
+      // El polling no debe borrar el formulario ni los logs que está mirando
+      // el usuario: si ya está abierto el detalle del mismo clúster, sólo
+      // refrescamos la tabla de jobs y el acceso SSH.
+      if(w&&w.dataset.cluster===hpcSel&&document.getElementById("hpcJCmd")){
+        await hpcRefreshJobs(hpcSel);
+        const ctl=$("#hpcCtl");
+        const c=cls.find(x=>x.id===hpcSel);
+        if(ctl&&c)ctl.innerHTML=hpcCtlHtml(c);
+      }else{
+        await hpcRenderCluster(hpcSel);
+      }
+    }
+  }catch(e){if(!quiet)root.innerHTML=`<div class="card"><p class="muted" style="margin:0">HPC: ${esc(e.message)}</p></div>`;}
+}
+function hpcCtlHtml(c){
+  const ctl=(c&&c.controller)||{};
+  const ssh=ctl.ssh||"";
+  return `<span class="muted" style="font-size:12px">Controladora${
+    ctl.ip?` <code>${esc(ctl.ip)}</code>`:""}</span>${
+    ssh?`<button class="ghost" style="margin-left:6px" data-copy="${esc(ssh)}"
+      onclick="copyText(this.dataset.copy,this)"
+      title="Copiar acceso SSH a la controladora">SSH</button>`:""}`;
+}
+function hpcClusterCard(c){
+  const sel=c.id===hpcSel;
+  const gpu=c.gpu>0?` · ${c.gpu}×GPU ${esc(c.gpu_model||"")}`:"";
+  return `<div class="card" style="cursor:pointer;${sel?"outline:2px solid var(--acc)":""};margin-bottom:10px" onclick="hpcSelect('${esc(c.id)}')">
+    <div style="display:flex;justify-content:space-between;gap:8px;align-items:center">
+      <b>${esc(c.name)}</b>${hpcPill(c.status)}</div>
+    <p class="muted" style="margin:6px 0 0;font-size:12px">${c.compute_count} nodo(s) × ${c.cpu} vCPU · ${c.ram_gb}GB${gpu} · <code>${esc(c.id)}</code></p>
+    ${c.error?`<p style="color:var(--bad);font-size:12px;margin:4px 0 0">${esc(c.error)}</p>`:""}
+    <div style="margin-top:8px;display:flex;gap:6px" onclick="event.stopPropagation()">
+      ${c.status==="stopped"?`<button class="ghost" onclick="hpcAction('${esc(c.id)}','start',this)">Prender</button>`:""}
+      ${c.status==="running"?`<button class="ghost" onclick="hpcAction('${esc(c.id)}','stop',this)">Apagar</button>`:""}
+      <button class="ghost" style="color:var(--bad)" onclick="hpcDelete('${esc(c.id)}')">Borrar</button>
+    </div></div>`;
+}
+function hpcSelect(id){
+  hpcSel=(hpcSel===id)?null:id;
+  if(!hpcSel){
+    const w=$("#hpcDetail");
+    if(w){w.style.display="none";delete w.dataset.cluster;}
+  }
+  hpcRender();
+}
+async function hpcAction(id,action,btn){
+  if(btn)busy(btn,"...");
+  try{await api(`/hpc/clusters/${id}/${action}`,"POST",{});cacheBust("/hpc");await hpcRender(true);}
+  catch(e){errT(e.message);}
+  finally{if(btn)unbusy(btn);}
+}
+async function hpcDelete(id){
+  if(!confirm("¿Borrar el clúster? Los jobs y sus logs se descartan."))return;
+  try{await api(`/hpc/clusters/${id}`,"DELETE");cacheBust("/hpc");hpcSel=null;await hpcRender(true);}
+  catch(e){errT(e.message);}
+}
+function hpcOpenCreate(){
+  const w=$("#hpcCreateWrap");if(!w)return;
+  w.style.display="";
+  w.innerHTML=`<div class="card"><h2>Crear clúster HPC</h2>
+    <p class="muted" style="font-size:12px;margin:0 0 8px">Cada clúster es tuyo: 1 VM de control + N VMs compute idénticas, todas interrumpibles (más baratas). Se prenden al crear y se apagan solas tras ${""}idle.</p>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px">
+      <label>Nombre<br><input id="hpcCName" placeholder="mi-cluster" style="width:100%"></label>
+      <label>Nodos compute<br><input id="hpcCCount" type="number" value="2" min="1" max="16" style="width:100%"></label>
+      <label>vCPU por nodo<br><input id="hpcCCpu" type="number" value="4" min="1" max="64" style="width:100%"></label>
+      <label>RAM GB por nodo<br><input id="hpcCRam" type="number" value="8" min="1" style="width:100%"></label>
+      <label>Disco GB por nodo<br><input id="hpcCDisk" type="number" value="20" min="8" style="width:100%"></label>
+      <label>GPU por nodo<br><input id="hpcCGpu" type="number" value="0" min="0" max="8" style="width:100%"></label>
+      <label>Modelo GPU<br><input id="hpcCGpuModel" placeholder="rtx-4090" style="width:100%"></label>
+    </div>
+    <div style="margin-top:10px;display:flex;gap:8px">
+      <button onclick="hpcCreate(this)">Crear</button>
+      <button class="ghost" onclick="document.getElementById('hpcCreateWrap').style.display='none'">Cancelar</button>
+    </div><div id="hpcCreateErr" style="color:var(--bad);font-size:12px;margin-top:6px"></div></div>`;
+}
+async function hpcCreate(btn){
+  if(btn)busy(btn,"Creando…");
+  const $v=id=>document.getElementById(id);
+  try{
+    const d=await api("/hpc/clusters","POST",{
+      name:$v("hpcCName").value.trim(),
+      compute_count:parseInt($v("hpcCCount").value,10)||2,
+      cpu:parseInt($v("hpcCCpu").value,10)||4,
+      ram_gb:parseInt($v("hpcCRam").value,10)||8,
+      disk_gb:parseInt($v("hpcCDisk").value,10)||20,
+      gpu:parseInt($v("hpcCGpu").value,10)||0,
+      gpu_model:$v("hpcCGpuModel").value.trim()});
+    $v("hpcCreateWrap").style.display="none";
+    cacheBust("/hpc");hpcSel=d.id;await hpcRender();
+  }catch(e){const el=$("#hpcCreateErr");if(el)el.textContent=e.message;}
+  finally{if(btn)unbusy(btn);}
+}
+async function hpcRefreshJobs(id){
+  const box=$("#hpcJobs");
+  if(!box)return;
+  try{
+    const jobs=(await api(`/hpc/clusters/${id}/jobs`)).jobs||[];
+    box.innerHTML=hpcJobsTable(jobs);
+  }catch(e){}
+}
+async function hpcRenderCluster(id){
+  const wrap=$("#hpcDetail");if(!wrap)return;
+  wrap.style.display="";
+  wrap.dataset.cluster=id;
+  let jobs=[];
+  try{jobs=(await api(`/hpc/clusters/${id}/jobs`)).jobs||[];}catch(e){}
+  let detail={};
+  try{detail=await api(`/hpc/clusters/${id}`);}catch(e){}
+  wrap.innerHTML=`<div class="card">
+    <div style="display:flex;justify-content:space-between;gap:8px;align-items:center;flex-wrap:wrap">
+      <h2 style="margin:0">Jobs del clúster <code style="font-size:12px">${esc(id)}</code></h2>
+      <div id="hpcCtl">${hpcCtlHtml(detail)}</div>
+    </div>
+    <div style="height:10px"></div>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:8px">
+      <label style="grid-column:1/-1">Comando<br><input id="hpcJCmd" placeholder="python train.py --epochs 3" style="width:100%"></label>
+      <label>vCPU<br><input id="hpcJCPUs" type="number" value="1" min="1" style="width:100%"></label>
+      <label>Mem MB<br><input id="hpcJMem" type="number" value="512" min="64" style="width:100%"></label>
+      <label>GPUs<br><input id="hpcJGpus" type="number" value="0" min="0" style="width:100%"></label>
+      <label>Walltime s<br><input id="hpcJWT" type="number" value="3600" min="60" style="width:100%"></label>
+      <label style="display:flex;align-items:end;gap:6px"><input id="hpcJInt" type="checkbox" style="width:auto"> interactivo</label>
+    </div>
+    <div style="margin-top:8px"><button onclick="hpcSubmit('${esc(id)}',this)">Enviar job</button>
+      <span class="muted" style="font-size:12px">se retiene walltime×tasa interrumpible; al terminar se cobra lo real y se reembolsa el resto</span></div>
+    <div id="hpcJobs" style="margin-top:10px">${hpcJobsTable(jobs)}</div>
+    <div id="hpcLogs"></div></div>`;
+}
+function hpcJobsTable(jobs){
+  if(!jobs.length)return `<p class="muted" style="font-size:12px;margin:0">Sin jobs todavía.</p>`;
+  return `<table style="width:100%;font-size:12px;border-collapse:collapse">
+    <tr style="text-align:left;border-bottom:1px solid var(--panel3)"><th>job</th><th>tipo</th><th>estado</th><th>recursos</th><th>créditos (hold/cargo/reemb)</th><th></th></tr>
+    ${jobs.map(j=>`<tr style="border-bottom:1px solid var(--panel3)">
+      <td class="mono">${esc(j.id)}<br><span class="muted">${esc(j.name||"")}</span></td>
+      <td>${esc(j.kind)}${j.kind==="interactive"?`<br><span class="muted">${j.access&&j.access.tmux_session?esc(j.access.tmux_session):"tmux pendiente"}</span>`:""}</td>
+      <td>${hpcPill(j.state)}${j.reason?`<br><span class="muted">${esc(j.reason)}</span>`:""}</td>
+      <td>${j.cpus} vCPU · ${j.mem_mb}MB${j.gpus>0?` · ${j.gpus}×GPU`:""}<br><span class="muted">${j.walltime_s}s</span></td>
+      <td class="mono">${(j.credits_held||0).toFixed(3)} / ${(j.credits_charged||0).toFixed(3)} / ${(j.credits_refunded||0).toFixed(3)}</td>
+      <td style="white-space:nowrap">
+        ${["queued","provisioning","running"].includes(j.state)?`<button class="ghost" onclick="hpcCancel('${esc(j.id)}')">Cancelar</button>`:""}
+        ${j.access&&(j.access.ssh||j.access.attach)?`<button class="ghost"
+          data-copy="${esc(j.access.ssh||j.access.attach)}"
+          onclick="copyText(this.dataset.copy,this)" title="${
+          j.access.ssh?"Copiar SSH + tmux attach":"Copiar tmux attach (ejecutar dentro de la controladora)"}">${
+          j.access.ssh?"SSH+tmux":"tmux"}</button>`:""}
+        <button class="ghost" onclick="hpcShowLogs('${esc(j.id)}')">Logs</button></td>
+    </tr>`).join("")}</table>`;
+}
+async function hpcSubmit(cid,btn){
+  if(btn)busy(btn,"Enviando…");
+  const $v=id=>document.getElementById(id);
+  try{
+    await api(`/hpc/clusters/${cid}/jobs`,"POST",{
+      command:$v("hpcJCmd").value,
+      cpus:parseInt($v("hpcJCPUs").value,10)||1,
+      mem_mb:parseInt($v("hpcJMem").value,10)||512,
+      gpus:parseInt($v("hpcJGpus").value,10)||0,
+      walltime_s:parseInt($v("hpcJWT").value,10)||3600,
+      interactive:$v("hpcJInt").checked});
+    cacheBust("/hpc");await hpcRender(true);
+  }catch(e){errT(e.message);}
+  finally{if(btn)unbusy(btn);}
+}
+async function hpcCancel(jid){
+  try{await api(`/hpc/jobs/${jid}/cancel`,"POST",{});cacheBust("/hpc");if(hpcSel)await hpcRender(true);}
+  catch(e){errT(e.message);}
+}
+async function hpcShowLogs(jid){
+  const box=$("#hpcLogs");if(!box)return;
+  box.innerHTML=`<p class="muted" style="font-size:12px;margin:8px 0 0">cargando logs…</p>`;
+  try{
+    const d=await api(`/hpc/jobs/${jid}/logs?tail=400`);
+    box.innerHTML=`<pre class="codebox" style="max-height:260px;overflow:auto;margin-top:8px">${esc(d.text||"(vacío)")}</pre>`;
+  }catch(e){box.innerHTML=`<p style="color:var(--bad);font-size:12px">${esc(e.message)}</p>`;}
+}
+/* HPC_TESTABLE_END */
 /* ── boot ── */
 (async()=>{
   try{const b=await fetch("/api/brand");const d=await b.json();if(d&&d.domain)brand=d;}catch(e){}

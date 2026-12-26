@@ -34,9 +34,22 @@ case "$BIN" in
     ok=1 ;;
   git)
     case "${ARGS[0]:-}" in server|-C*) ok=1 ;; esac ;;
+  tmux)
+    # HPC interactivo: el cliente ejecuta `ssh -t <host> tmux attach -t <ses>`.
+    # Permitimos SOLO attach/attach-session de una sesión nubjob-<job>; nada de
+    # comandos tmux arbitrarios (new-session -d '...' / send-keys / etc).
+    if [ "${#TOKS[@]}" -eq 4 ] \
+       && [[ "${TOKS[1]}" =~ ^(attach|attach-session)$ ]] \
+       && [ "${TOKS[2]}" = "-t" ] \
+       && [[ "${TOKS[3]}" =~ ^nubjob-hj-[A-Za-z0-9_-]+$ ]]; then
+      ok=1
+    fi ;;
 esac
 if [ "$ok" != 1 ]; then
-  echo "comando no permitido: solo shell interactiva, rsync, scp, sftp o git por SSH" >&2
+  echo "comando no permitido: solo shell interactiva, tmux attach, rsync, scp, sftp o git por SSH" >&2
   exit 1
 fi
-exec sudo -n /usr/local/bin/gwssh "$USER" -c "$CMD"
+# tmux attach necesita TTY en el salto del gateway; el resto de comandos no.
+TTY_FLAG=""
+if [ "$BIN" = "tmux" ]; then TTY_FLAG="-t"; fi
+exec sudo -n /usr/local/bin/gwssh "$USER" $TTY_FLAG -c "$CMD"

@@ -127,7 +127,7 @@ Ver detalle completo en `docs/cluster-field-tests-2026-12-08.md`.
 
 - `ModelManifest` y `EngineCapability` soportan `pipeline_tag`, `requires_mmproj`, `gated`, `min_gpus`, `shm_mb` y `api_endpoint`, junto con dos motores adicionales en `EngineRegistry`: `diffusers-container` (`text-to-image`) y `audio-onnx-container` (`automatic-speech-recognition`, `text-to-speech`, `image-to-text`, `feature-extraction`).
 - `EngineCapability.compatible_accelerator()` agrega VRAM multi-GPU (`min_gpus=2|4|8`) para modelos `32-70B+` del catálogo DL (`Qwen4-35B-A3B`, `Amazon-FMR/Ergo`, `DeepSeek-V4.1-Flash`).
-- `app.py` expone `GET /runtimes`, `GET /models/resolve`, `POST /endpoints`, `GET /endpoints` y `DELETE /endpoints/{ep_id}`, consumidos por la pestaña `AI endpoints` en `ResourceLaunchWizard.tsx` y `web/index.html`.
+- `app.py` expone `GET /runtimes`, `GET /models/resolve`, `POST /endpoints`, `GET /endpoints` y `DELETE /endpoints/{ep_id}`. En `web/index.html` esta superficie se presenta como **Runtimes LLM**, separada de la pestaña **AI endpoints** que administra los endpoints OCI productivos.
 
 ## 9. Integración gpu-mux: `GpuHostLease` + `EndpointSlot` (2026-12-09, PR #20)
 
@@ -162,3 +162,23 @@ puro, `dependencies=[]`): el paquete se importa desde `gpu-mux/src` (path insert
 Tests: `TestGpuMuxIntegration` en `test_issue_19_runtimes.py` (Stage 1/2/3, probe, launch builder,
 wire contract del cliente admin, API boot→reuse→`/leases`→reclaim). Regresión `test_issue_19_contracts.py`
 intacta.
+
+## 10. Convivencia con los AI endpoints administrados (actualización 2026-12-26)
+
+`main` incorporó después del plan original los **AI endpoints administrados**: imágenes OCI
+(motor + modelo), manifiesto validado, VM QEMU, proxy OpenAI (`/ai/v1`), API keys, cuotas,
+facturación, autostop y warm pool. Este PR actualiza su rama contra `main` y conserva esa
+superficie completa; no la reemplaza ni crea una segunda API pública con el mismo nombre.
+
+| Superficie | Responsabilidad |
+|---|---|
+| **AI endpoints** (`/ai/endpoints`, `/ai/v1`) | Producto administrado para clientes: manifest OCI, ciclo de vida, proxy, auth, cuotas y warm pool. |
+| **Runtimes LLM** (`/runtimes`, `/models/resolve`, `/endpoints`, `/leases`) | Plano de ejecución y diagnóstico de este RFC: selección empírica de runtime, fallback T0/T1, bare-metal y gpu-mux. |
+| **`gpu-mux/`** | Submódulo de `surus-lat/gpu-mux`; aporta leases/slots sin vendorizar código en el superproyecto. |
+
+En la consola, **AI endpoints** y **Runtimes LLM** son pestañas separadas y enlazadas entre sí:
+el operador puede administrar el producto existente o inspeccionar/desplegar un runtime sin
+mezclar contratos, tablas ni ciclos de facturación. La unificación de ejecución —por ejemplo,
+que un AI endpoint administrado pueda elegir `runtime=gpumux` y heredar el mismo proxy y
+billing— queda como incremento posterior; este PR sólo declara la convivencia y el contrato de
+coexistencia, no ese puente como implementado.

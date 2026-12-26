@@ -1,0 +1,14 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: gp-smoke2
+spec:
+  runtimeClassName: nvidia
+  restartPolicy: Never
+  containers:
+  - name: sm
+    image: debian:bookworm-slim
+    command: ["/bin/sh","-c","nvidia-smi -L; echo SMOKE_RC=$?; sleep 120"]
+    env:
+    - name: NVIDIA_VISIBLE_DEVICES
+      value: "all"

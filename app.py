@@ -516,8 +516,6 @@ async def credit_billing_loop():
             for r in rows:
                 managed_hpc = str(r["managed_by"]) if "managed_by" in r.keys() else ""
                 if r["kind"] == "vm" and managed_hpc.startswith("hpc:"):
-                    # Clústeres HPC: se factura POR JOB (hold+refund en
-                    # hpc_backend), no por uptime de la VM soporte.
                     continue
                 ref_key = f"{r['kind']}:{r['ref_id']}"
                 with db() as c:
@@ -8713,7 +8711,5 @@ import sys as _sys
 ai_endpoints_backend.install(_sys.modules[__name__])
 ai_warm_pool.install(_sys.modules[__name__])
 
-# HPC/Slurm: clústeres por usuario con interfaz REST (sin CLI de Slurm).
-# Ver hpc_backend.py y docs/hpc-slurm.md.
 import hpc_backend
 hpc_backend.install(_sys.modules[__name__])

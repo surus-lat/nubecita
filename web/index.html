@@ -2016,10 +2016,6 @@ async function sendBugReply(tid,btn){
   }catch(e){errT(e.message);}
   finally{if(btn)unbusy(btn);}
 }
-/* ═══ HPC (clústeres Slurm por usuario) ═══
-   Consola sobre la API REST /hpc/* — el usuario nunca toca la CLI de Slurm.
-   Vive dentro de la pestaña "Computo" (mismo sector que VMs y servicios).
-   Estados: queued→provisioning→running→succeeded|failed|canceled|preempted */
 /* HPC_TESTABLE_BEGIN */
 const HPC_PILL={provisioning:"provisioning",running:"running",stopped:"stopped",
                 failed:"deleted",deleting:"provisioning",deleted:"other",

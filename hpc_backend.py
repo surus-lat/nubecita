@@ -1,37 +1,12 @@
 #!/usr/bin/env python3
-"""HPC / Slurm: clústeres por usuario con interfaz 100% REST (sin CLI).
+"""HPC/Slurm: clústeres por usuario con API REST (billing hold-and-refund).
 
-Modelo de producto (decisiones 24/12, ver docs/hpc-slurm.md):
-  * El usuario crea SU clúster (1 VM controladora + N VMs compute).  El
-    clúster es cálido desde el alta ("cluster creation warms the resources"):
-    las VMs nacen con Slurm + el nubecita-slurm-shim instalados.
-  * Los jobs (batch e interactivos) se envían por REST:
-        POST /hpc/clusters/{id}/jobs
-    La API/consola hablan Slurm a través del shim; la CLI de Slurm nunca es
-    necesaria para el usuario ni para agentes.
-  * Facturación: al enviar un job se CALCULA y RETIENE el estimado
-    (walltime × tasa interrumpible de los recursos pedidos); al terminar se
-    cobra el walltime real y se REEMBOLSA la diferencia (ledger credit_events:
-    hold / settle / refund).
-  * Todos los nodos son INTERRUPTABLES (descuento W6): los jobs pueden ser
-    preempted y el estado lo dice (`preempted` + reason).
-  * GPUs: asignación física por el inventario existente (reserva por VM);
-    el placement de jobs GPU usa best-fit de VRAM con el contrato de
-    gpu-mux (lease = GPU del nodo compute, slot = job).  Integración plena
-    con el planner de gpu-mux: backlog (docs/hpc-slurm.md §9).
-  * Los logs viven en las VMs del clúster: desaparecen al borrar el clúster
-    (la API lo dice con 410 `logs_gone`).
-
-Vocabulario de estados (idéntico para clústeres y jobs):
-  clúster: provisioning -> running <-> stopped, failed, deleting -> deleted
-  job:     queued -> provisioning -> running ->
-           succeeded | failed | canceled | preempted
+Ver docs/hpc-slurm.md.
 """
 from __future__ import annotations
 
 import asyncio
 import base64
-import json
 import logging
 import os
 import re
@@ -43,12 +18,10 @@ from typing import Any, Optional
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
-import slurm_bridge
-from slurm_bridge import HttpSlurmBridge, MemorySlurmBridge, SlurmBridgeError
+from slurm_bridge import HttpSlurmBridge, SHIM_PORT, SlurmBridgeError
 
 log = logging.getLogger(__name__)
 
-# Se setea en install() con el módulo app (mismo patrón que ai_endpoints).
 _m = None
 
 HPC_INTERVAL = float(os.environ.get("NUBECITA_HPC_INTERVAL", "10"))
@@ -58,7 +31,6 @@ HPC_IDLE_STOP_MIN = float(os.environ.get("NUBECITA_HPC_IDLE_STOP_MIN", "120"))
 HPC_MAX_WALLTIME_S = int(os.environ.get("NUBECITA_HPC_MAX_WALLTIME_S", str(72 * 3600)))
 HPC_MAX_CLUSTERS_PER_USER = int(os.environ.get("NUBECITA_HPC_MAX_CLUSTERS", "3"))
 HPC_MAX_COMPUTE = int(os.environ.get("NUBECITA_HPC_MAX_COMPUTE", "16"))
-SHIM_PORT = slurm_bridge.SHIM_PORT
 
 # Override de bridge para tests: {cluster_id: bridge} ocallable(row)->bridge.
 _BRIDGE_OVERRIDE: Any = None
@@ -97,11 +69,6 @@ class JobCreate(BaseModel):
     gpus: int = Field(default=0, ge=0, le=8)
     walltime_s: int = Field(default=3600, ge=60, le=HPC_MAX_WALLTIME_S)
     interactive: bool = False
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Helpers básicos
-# ─────────────────────────────────────────────────────────────────────────────
 
 def _app():
     if _m is None:
@@ -207,13 +174,7 @@ def _serialize_job(row: dict) -> dict:
                      "path": f"/hpc/jobs/{row['id']}"}
     return d
 
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Créditos: hold al submit, settle+refund al terminar
-# ─────────────────────────────────────────────────────────────────────────────
-
 def job_hourly(cpus: int, mem_mb: int, gpus: int, gpu_model: str) -> float:
-    """Tasa/hora de un job = tasa de VM equivalente, SIEMPRE interrumpible."""
     return _app().vm_hourly_cost(cpus, mem_mb, 0, gpus, gpu_model or "",
                                  interruptible=True)
 
@@ -224,8 +185,12 @@ def estimate_job_credits(job: dict) -> float:
     return round(hourly * job["walltime_s"] / 3600.0, 6)
 
 
+def _credit_event(c, username: str, delta: float, reason: str) -> None:
+    c.execute("INSERT INTO credit_events (username, delta, reason) "
+              "VALUES (?,?,?)", (username, delta, reason))
+
+
 def _hold_credits(client: dict, job_id: str, amount: float) -> None:
-    """Retención atómica: BEGIN IMMEDIATE + check + débito + ledger."""
     m = _app()
     with m.db() as c:
         c.execute("BEGIN IMMEDIATE")
@@ -241,14 +206,11 @@ def _hold_credits(client: dict, job_id: str, amount: float) -> None:
                          "path": "/me/credits"}})
         c.execute("UPDATE users SET credits = credits - ? WHERE username=?",
                   (amount, client["id"]))
-        c.execute("INSERT INTO credit_events (username, delta, reason) "
-                  "VALUES (?,?,?)",
-                  (client["id"], -amount, f"hpc hold {job_id}"))
+        _credit_event(c, client["id"], -amount, f"hpc hold {job_id}")
 
 
 def settle_job(job_id: str, *, final_state: str, reason: str = "",
                runtime_s: Optional[float] = None) -> None:
-    """Cierra un job: cobra walltime real, reembolsa el resto del hold."""
     m = _app()
     with m.db() as c:
         row = c.execute("SELECT * FROM hpc_jobs WHERE id=?", (job_id,)).fetchone()
@@ -270,25 +232,11 @@ def settle_job(job_id: str, *, final_state: str, reason: str = "",
         if refund > 0:
             c.execute("UPDATE users SET credits = credits + ? WHERE username=?",
                       (refund, job["client_id"]))
-            c.execute("INSERT INTO credit_events (username, delta, reason) "
-                      "VALUES (?,?,?)",
-                      (job["client_id"], refund, f"hpc refund {job_id}"))
+            _credit_event(c, job["client_id"], refund, f"hpc refund {job_id}")
         log.info("hpc job %s -> %s (charge=%.4f refund=%.4f)", job_id,
                  final_state, charge, refund)
 
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Placement de jobs GPU (contrato gpu-mux: lease=GPU del nodo, slot=job)
-# ─────────────────────────────────────────────────────────────────────────────
-
 def plan_gpu_node(job: dict, vms: list[dict], active_jobs: list[dict]) -> Optional[str]:
-    """Best-fit de VRAM entre nodos compute con GPU libres (contrato gpu-mux).
-
-    Devuelve el NodeName a constrainear (sbatch --nodelist) o None si el job
-    no pide GPU / no hay nodo que satisfaga la VRAM (entonces Slurm decide).
-    Best-fit = el nodo con MENOS VRAM libre suficiente, para dejar las GPUs
-    grandes libres (misma política que gpu-mux BestFitLeasePlanner).
-    """
     if int(job.get("gpus") or 0) <= 0:
         return None
     need_mb = int(job.get("gpu_vram_mb") or 0)
@@ -309,18 +257,12 @@ def plan_gpu_node(job: dict, vms: list[dict], active_jobs: list[dict]) -> Option
     candidates.sort()  # best-fit: capacidad suficiente más chica primero
     return candidates[0][1]
 
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Generación de configs Slurm + cloud-init (puras: testeables)
-# ─────────────────────────────────────────────────────────────────────────────
-
 def _shim_source_b64() -> str:
     src = Path(__file__).resolve().parent / "deploy" / "hpc" / "slurm_shim.py"
     return base64.b64encode(src.read_bytes()).decode()
 
 
 def slurm_conf(cluster_id: str, vms: list[dict], controller_ip: str) -> str:
-    """slurm.conf con las IPs reales (se aplica cuando todas las VMs tienen IP)."""
     cid = _safe_name(cluster_id)[-8:]
     compute = [v for v in vms if v["role"] == "compute"]
     lines = [
@@ -421,11 +363,6 @@ def compute_user_data(cluster: dict, vms: list[dict], shim_token: str) -> str:
     lines += _shim_unit_and_start("compute", shim_token)
     return "\n".join(lines) + "\n"
 
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Bridge por clúster
-# ─────────────────────────────────────────────────────────────────────────────
-
 def _bridge_for(cluster: dict):
     if _BRIDGE_OVERRIDE is not None:
         ov = _BRIDGE_OVERRIDE
@@ -438,7 +375,6 @@ def _bridge_for(cluster: dict):
 
 
 def _bridge_for_vm(vm: dict, cluster: dict):
-    """Bridge hacia la shim de UNA VM (compute también recibe config)."""
     if _BRIDGE_OVERRIDE is not None:
         ov = _BRIDGE_OVERRIDE
         return ov(cluster) if callable(ov) else ov
@@ -449,18 +385,12 @@ def _bridge_for_vm(vm: dict, cluster: dict):
 
 
 def note_vm_ip(vmid, ip: str) -> None:
-    """Hook llamado por app._provision_vm_bg cuando una VM HPC obtiene IP."""
     if not ip:
         return
     with _app().db() as c:
         c.execute("INSERT INTO hpc_vm_ips (vmid, ip) VALUES (?,?) "
                   "ON CONFLICT(vmid) DO UPDATE SET ip=excluded.ip",
                   (str(vmid), ip.split("/")[0]))
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# API: clústeres
-# ─────────────────────────────────────────────────────────────────────────────
 
 async def _create_cluster_impl(body: ClusterCreate, client: dict) -> dict:
     m = _app()
@@ -510,7 +440,7 @@ async def _create_cluster_impl(body: ClusterCreate, client: dict) -> dict:
                 image=HPC_VM_IMAGE,
                 gpu=bool(plan["gpus"]),
                 gpu_model=plan["gpu_model"],
-                interruptible=True,   # decisión 24/12: todo interrumpible
+                interruptible=True,
                 template=HPC_VM_TEMPLATE,
                 ssh_keys=[],
             )
@@ -570,7 +500,6 @@ async def _delete_cluster_impl(cluster_id: str, client: dict) -> dict:
     if cluster["status"] in ("deleting", "deleted"):
         return {"id": cluster_id, "status": "deleted", "already_deleted": True}
     _update_cluster(cluster_id, status="deleting")
-    # Jobs activos: cancelar + liquidar (reembolso parcial).
     with m.db() as c:
         active = c.execute("SELECT * FROM hpc_jobs WHERE cluster_id=? "
                            "AND state IN ('queued','provisioning','running')",
@@ -626,11 +555,6 @@ async def _nodes_impl(cluster_id: str, client: dict) -> dict:
     return {"cluster_id": cluster_id, "cluster_status": cluster["status"],
             "nodes": out}
 
-
-# ─────────────────────────────────────────────────────────────────────────────
-# API: jobs
-# ─────────────────────────────────────────────────────────────────────────────
-
 async def _submit_job_impl(cluster_id: str, body: JobCreate, client: dict) -> dict:
     m = _app()
     cluster = _get_cluster(cluster_id, client)
@@ -639,8 +563,6 @@ async def _submit_job_impl(cluster_id: str, body: JobCreate, client: dict) -> di
         raise HTTPException(409, f"el clúster está {status}; los jobs sólo se "
                                  f"aceptan en clústeres activos")
     if status == "stopped":
-        # Clúster tibio: el job despierta el clúster y queda en cola. El
-        # dispatcher lo envía a Slurm apenas el clúster vuelva a 'running'.
         await _vm_action_impl(cluster_id, client, "start")
         waking = True
     else:
@@ -669,13 +591,11 @@ async def _submit_job_impl(cluster_id: str, body: JobCreate, client: dict) -> di
                  body.cpus, body.mem_mb, body.gpus, cluster["gpu_model"],
                  body.walltime_s, estimate, now, now))
     except Exception:
-        # Rollback del hold si el INSERT falla.
         with m.db() as c:
             c.execute("UPDATE users SET credits = credits + ? WHERE username=?",
                       (estimate, client["id"]))
-            c.execute("INSERT INTO credit_events (username, delta, reason) "
-                      "VALUES (?,?,?)",
-                      (client["id"], estimate, f"hpc refund {jid} (rollback)"))
+            _credit_event(c, client["id"], estimate,
+                          f"hpc refund {jid} (rollback)")
         raise
     with m.db() as c:
         job = c.execute("SELECT * FROM hpc_jobs WHERE id=?", (jid,)).fetchone()
@@ -717,9 +637,7 @@ async def _cancel_job_impl(job_id: str, client: dict) -> dict:
 
 async def _logs_impl(job_id: str, client: dict, tail: int = 200) -> dict:
     job = _get_job(job_id, client)
-    # OJO: para logs, un clúster borrado NO es 404 sino 410 logs_gone
-    # (promesa de la consola y de docs/hpc-slurm.md). _get_cluster filtraría
-    # los estados terminales, así que leemos la fila directamente.
+    # clúster borrado => 410 logs_gone; _get_cluster filtraría terminales
     with _app().db() as c:
         crow = c.execute("SELECT * FROM hpc_clusters WHERE id=?",
                          (job["cluster_id"],)).fetchone()
@@ -740,11 +658,6 @@ async def _logs_impl(job_id: str, client: dict, tail: int = 200) -> dict:
         raise HTTPException(502, e.detail)
     return {"job_id": job_id, "state": job["state"], **r}
 
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Worker loop
-# ─────────────────────────────────────────────────────────────────────────────
-
 def _vm_row_status(vmid: int) -> str:
     with _app().db() as c:
         r = c.execute("SELECT status FROM resources WHERE kind='vm' "
@@ -754,7 +667,6 @@ def _vm_row_status(vmid: int) -> str:
 
 
 async def _advance_cluster(cid: str) -> None:
-    """provisioning -> running cuando las VMs están arriba y Slurm responde."""
     m = _app()
     with m.db() as c:
         row = c.execute("SELECT * FROM hpc_clusters WHERE id=?", (cid,)).fetchone()
@@ -773,14 +685,13 @@ async def _advance_cluster(cid: str) -> None:
     if not all(s == "running" for s in states.values()):
         return
     bridge = _bridge_for(cluster)
-    # 1) Aplicar configs reales (IPs + munge key) una sola vez.
     if not cluster["config_applied_at"]:
         ips = {v["vmid"]: _vm_ip(v["vmid"]) for v in vms}
         for v in vms:
             v["ip"] = ips.get(v["vmid"], "")
         ctrl = next((v for v in vms if v["role"] == "controller"), None)
         if ctrl and not ctrl["ip"]:
-            return  # falta una IP: reintenta en el próximo tick
+            return
         conf = slurm_conf(cid, vms, ctrl["ip"] if ctrl else "")
         for v in vms:
             if not v["ip"]:
@@ -794,12 +705,11 @@ async def _advance_cluster(cid: str) -> None:
                       (ctrl["ip"] if ctrl else "", _now(), _now(), cid))
         cluster = _get_cluster(cid, {"id": cluster["client_id"]})
         return
-    # 2) Salud + nodos registrados => running.
     try:
         health = bridge.health()
         nodes = bridge.nodes()
     except SlurmBridgeError:
-        return  # reintenta en el próximo tick
+        return
     compute_names = {v["name"] for v in vms if v["role"] == "compute"}
     seen = {n.get("name") for n in nodes}
     if health.get("ok") and compute_names and compute_names.issubset(seen):
@@ -809,22 +719,18 @@ async def _advance_cluster(cid: str) -> None:
 
 
 def _vm_ip(vmid: int) -> str:
-    """IP de la VM desde el ledger (host_id/ssh) o '' si aún no se conoce."""
     m = _app()
     with m.db() as c:
         r = c.execute("SELECT * FROM resources WHERE kind='vm' AND ref_id=?",
                       (str(vmid),)).fetchone()
     if not r:
         return ""
-    # El IP queda en el job payload de provisioning; fallback: dhcp por host_id
-    # no disponible => usamos vms_hpc_ip cacheado por el hook on_vm_ip().
     with m.db() as c:
         c2 = c.execute("SELECT ip FROM hpc_vm_ips WHERE vmid=?", (str(vmid),)).fetchone()
     return c2["ip"] if c2 else ""
 
 
 async def _dispatch_jobs(cid: str) -> None:
-    """Envía jobs 'queued' del clúster a Slurm (FIFO) y advance de 'running'."""
     m = _app()
     with m.db() as c:
         cluster = c.execute("SELECT * FROM hpc_clusters WHERE id=? AND "
@@ -882,7 +788,6 @@ async def _dispatch_jobs(cid: str) -> None:
 
 
 async def hpc_loop() -> None:
-    """Loop único: avanza clústeres y jobs. Errores aislados por entidad."""
     m = _app()
     log.info("hpc_loop iniciado (interval=%ss)", HPC_INTERVAL)
     while True:
@@ -901,7 +806,6 @@ async def hpc_loop() -> None:
                     await _dispatch_jobs(cid)
                 except Exception:
                     log.exception("hpc: error dispatch jobs %s", cid)
-            # Auto-stop de clústeres idle (sin jobs activos).
             idle_s = HPC_IDLE_STOP_MIN * 60
             if idle_s > 0:
                 with m.db() as c:
@@ -921,11 +825,6 @@ async def hpc_loop() -> None:
                             log.exception("hpc: auto-stop falló %s", row["id"])
         except Exception:
             log.exception("hpc: tick del loop falló")
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Wiring
-# ─────────────────────────────────────────────────────────────────────────────
 
 def install(app_module) -> None:
     global _m
@@ -1008,7 +907,6 @@ def install(app_module) -> None:
         """)
         cols = {r[1] for r in c.execute("PRAGMA table_info(hpc_jobs)").fetchall()}
         if "gpu_model" not in cols:
-            # gpu_model vive en el clúster; se copia al job para rate-setting.
             c.execute("ALTER TABLE hpc_jobs ADD COLUMN gpu_model TEXT NOT NULL DEFAULT ''")
         if "bound_node" not in cols:
             c.execute("ALTER TABLE hpc_jobs ADD COLUMN bound_node TEXT NOT NULL DEFAULT ''")

@@ -1,16 +1,9 @@
 #!/usr/bin/env python3
-"""slurm_bridge.py — cliente del nubecita-slurm-shim + fake para tests.
-
-La API REST de nubecita NO expone la CLI de Slurm: habla JSON contra el shim
-que vive en la VM controladora del clúster (deploy/hpc/slurm_shim.py).  Este
-módulo aisla el transporte (httpx) para que hpc_backend sea testeable sin VMs
-reales (MemorySlurmBridge).
-"""
+"""Cliente del nubecita-slurm-shim (HTTP) + fake en memoria para tests."""
 from __future__ import annotations
 
 import threading
-import time
-from typing import Any, Optional
+from typing import Optional
 
 import httpx
 
@@ -19,7 +12,6 @@ SHIM_TIMEOUT = 20.0
 
 
 class SlurmBridgeError(RuntimeError):
-    """Error del shim. status_code sugiere cómo traduce hpc_backend el fallo."""
 
     def __init__(self, status_code: int, detail: str):
         super().__init__(detail)
@@ -28,7 +20,6 @@ class SlurmBridgeError(RuntimeError):
 
 
 class HttpSlurmBridge:
-    """Implementación real: HTTP contra el shim de la VM controladora."""
 
     def __init__(self, host: str, token: str, port: int = SHIM_PORT,
                  timeout: float = SHIM_TIMEOUT):
@@ -83,11 +74,6 @@ class HttpSlurmBridge:
 
 
 class MemorySlurmBridge:
-    """Fake determinista para tests y desarrollo sin nodos reales.
-
-    simulate(slurm_job_id, state) mueve el job; el resto de hpc_backend no
-    distingue entre bridge real y fake.
-    """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -140,7 +126,6 @@ class MemorySlurmBridge:
     def nodes(self) -> list[dict]:
         return list(self.nodes_list)
 
-    # ── helpers de test ──
     def simulate(self, slurm_job_id: int, state: str, **extra) -> None:
         with self._lock:
             self.jobs.setdefault(int(slurm_job_id), {}).update(

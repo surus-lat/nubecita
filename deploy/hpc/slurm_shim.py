@@ -1,38 +1,13 @@
 #!/usr/bin/env python3
-"""nubecita-slurm-shim — envoltura HTTP fina sobre la CLI de Slurm.
-
-Vive DENTRO de las VMs del clúster HPC de nubecita (lo instala el
-cloud-init generado por hpc_backend).  La API REST de nubecita y la consola
-hablan Slurm a través de este shim: los usuarios/agentes nunca necesitan la
-CLI de Slurm ni SSH al clúster para operar (docs/hpc-slurm.md).
-
-Solo stdlib (la VM destino es Ubuntu base).  Dos modos:
-
-  NUBECITA_SLURM_ROLE=controller   -> expone además jobs/logs/nodes
-  NUBECITA_SLURM_ROLE=compute      -> sólo /health y /config/apply
-
-Auth: header `X-Nubecita-Token` == NUBECITA_SLURM_TOKEN (si no está la env,
-se deshabilita el auth — sólo para desarrollo local).
-
-Endpoints (JSON):
-  GET  /health                 -> {ok, role, slurm_state, detail}
-  POST /config/apply           -> {slurm_conf, munge_key?, controller_ip?}
-                                  escribe configs, (re)arranca servicios
-  POST /jobs/submit            -> {job_id, command, cpus, mem_mb, gpus,
-                                   walltime_s, nodelist?, interactive}
-                               -> {slurm_job_id, state}
-  GET  /jobs/<slurm_job_id>    -> {state, exit_code, nodes, reason}
-  POST /jobs/<slurm_job_id>/cancel -> {ok}
-  GET  /jobs/<slurm_job_id>/logs?tail=N -> {text, path}
-  GET  /nodes                  -> [{name, state, cpus, free_cpus, mem_mb,
-                                   free_mem_mb, gpus}]   (sinfo)
+"""nubecita-slurm-shim: envoltura HTTP fina sobre la CLI de Slurm; corre en
+las VMs del clúster HPC (lo instala el cloud-init de hpc_backend). Solo stdlib.
+Ver docs/hpc-slurm.md.
 """
 from __future__ import annotations
 
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -47,7 +22,6 @@ LOG_DIR = Path("/var/log/nubecita-slurm")
 SLURM_CONF = "/etc/slurm/slurm.conf"
 MUNGE_KEY = "/etc/munge/munge.key"
 
-# Mapeo de estados de Slurm -> vocabulario de nubecita (docs/hpc-slurm.md §5).
 STATE_MAP = {
     "PENDING": "queued",
     "RUNNING": "running",
@@ -84,7 +58,6 @@ def _scontrol_job(slurm_job_id: str) -> dict:
     """scontrol show job -o => claves JobState=..., ExitCode=..., NodeList=..."""
     r = _run(["scontrol", "show", "job", str(slurm_job_id), "-o"])
     if r.returncode != 0:
-        # job terminado y purgado de la cola: mirar el log de salida.
         return {"state": "GONE", "detail": (r.stderr or "").strip()[:300]}
     fields = {}
     for tok in re.findall(r"(\w+)=(\"[^\"]*\"|\S+)", r.stdout):
@@ -152,12 +125,10 @@ def _submit(body: dict) -> dict:
     script = JOBS_DIR / f"{job_id}.sh"
     logfile = LOG_DIR / f"{job_id}.out"
     exitfile = LOG_DIR / f"{job_id}.exit"
-    for p in (exitfile,):
-        try:
-            p.unlink()
-        except FileNotFoundError:
-            pass
-    # El wrapper registra el exit code real aunque el job ya no esté en cola.
+    try:
+        exitfile.unlink()
+    except FileNotFoundError:
+        pass
     inner = (
         "#!/usr/bin/env bash\n"
         "set -uo pipefail\n"
@@ -182,10 +153,6 @@ def _submit(body: dict) -> dict:
     if nodelist:
         args.append(f"--nodelist={nodelist}")
     if body.get("interactive"):
-        # Sesión interactiva: srun bajo tmux para que el usuario pueda
-        # adjuntarse por SSH (gateway) y seguir viviendo hasta `cancel`.
-        args += ["--time=", f"--job-name=nub-{job_id}"]
-        args = [a for a in args if a != "--time="]
         cmd = ["srun", f"--job-name=nub-{job_id}",
                f"--cpus-per-task={cpus}", f"--mem={mem_mb}M",
                f"--time={max(1, walltime_s // 60)}"]
@@ -297,7 +264,7 @@ class _Handler(BaseHTTPRequestHandler):
             if method == "GET" and path == "/nodes":
                 return self._send(200, {"nodes": _sinfo_nodes()})
             return self._send(404, {"error": f"ruta {method} {path}"})
-        except Exception as e:  # noqa: BLE001 — el shim nunca muere por un job
+        except Exception as e:
             return self._send(500, {"error": f"{type(e).__name__}: {e}"})
 
     def do_GET(self):

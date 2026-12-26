@@ -146,6 +146,33 @@ function esc(s){return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<
             assert.match(empty, /Sin jobs/);
         """)
 
+    def test_controller_ssh_and_interactive_access_are_exposed(self):
+        self._js(r"""
+            const ctl = hpcCtlHtml({controller:{ip:'10.0.0.2',
+                host_id:'vm-123', ssh:'ssh vm-123@ssh.test'}});
+            assert.match(ctl, /10\.0\.0\.2/);
+            assert.match(ctl, /ssh vm-123@ssh\.test/);
+            assert.match(ctl, /SSH/);
+            const j = {id:'hj-pty', kind:'interactive', state:'running',
+                       cpus:1, mem_mb:1024, gpus:0, walltime_s:600,
+                       credits_held:0.1, credits_charged:0,
+                       credits_refunded:0, reason:'',
+                       access:{ssh:'ssh -t vm-123@ssh.test tmux attach -t nubjob-hj-pty',
+                               attach:'tmux attach -t nubjob-hj-pty'}};
+            const html = hpcJobsTable([j]);
+            assert.match(html, /SSH\+tmux/);
+            assert.match(html, /tmux attach -t nubjob-hj-pty/);
+            const noSsh = hpcJobsTable([{...j, access:{attach:'tmux attach -t s'}}]);
+            assert.match(noSsh, /dentro de la controladora/);
+        """)
+
+    def test_polling_keeps_open_job_form(self):
+        # El submit/cancel no puede destruir el formulario ni los logs abiertos.
+        self.assertIn("hpcRefreshJobs(hpcSel)", HTML)
+        self.assertIn('document.getElementById("hpcJCmd")', HTML)
+        self.assertNotIn('cacheBust("/hpc");await hpcRenderCluster(cid);await hpcRender(true);',
+                         HTML)
+
 
 class UserConsoleJourneyTest(unittest.TestCase):
     """El recorrido completo que hace la consola, ruta por ruta."""
@@ -320,8 +347,22 @@ class UserConsoleJourneyTest(unittest.TestCase):
         jid = r.json()["id"]
         self.assertEqual(r.json()["kind"], "interactive")
         _run(hpc_backend._dispatch_jobs(cid))
-        self.assertIn(cli.get(f"/hpc/jobs/{jid}").json()["state"],
-                      ("queued", "running"))
+        # En producción host_id lo publica el ledger de VMs al aprovisionar.
+        with hpc_backend._app().db() as c:
+            c.execute("UPDATE hpc_vms SET host_id='vm-ctrl-test' "
+                      "WHERE cluster_id=? AND role='controller'", (cid,))
+        job = cli.get(f"/hpc/jobs/{jid}").json()
+        self.assertIn(job["state"], ("queued", "running"))
+        # El frontend recibe el comando real de acceso, no lo deduce:
+        # SSH por el gateway de Nubecita + tmux attach en la controladora.
+        self.assertIn("ssh", job["access"])
+        self.assertIn("tmux attach -t", job["access"]["ssh"])
+        self.assertIn("tmux attach -t", job["access"]["attach"])
+        cluster = cli.get(f"/hpc/clusters/{cid}").json()
+        self.assertTrue(cluster["controller"]["host_id"])
+        self.assertIn("ssh", cluster["controller"])
+        self.assertIn(cluster["controller"]["host_id"],
+                      cluster["controller"]["ssh"])
 
         # borrar el clúster => logs_gone 410 (promesa de la consola)
         cli.delete(f"/hpc/clusters/{cid}")

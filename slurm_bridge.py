@@ -60,23 +60,30 @@ class HttpSlurmBridge:
         return self._call("GET", "/health")
 
     def apply_config(self, slurm_conf: str, munge_key: str = "",
-                     controller_ip: str = "") -> dict:
+                     controller_ip: str = "", gres_conf: str = "") -> dict:
         return self._call("POST", "/config/apply",
                           {"slurm_conf": slurm_conf, "munge_key": munge_key,
-                           "controller_ip": controller_ip})
+                           "controller_ip": controller_ip,
+                           "gres_conf": gres_conf})
 
     def submit(self, spec: dict) -> dict:
         return self._call("POST", "/jobs/submit", spec)
 
-    def job_state(self, slurm_job_id: int) -> dict:
-        return self._call("GET", f"/jobs/{int(slurm_job_id)}")
+    def job_state(self, slurm_job_id: int, *, job_name: str = "",
+                  tmux_session: str = "") -> dict:
+        return self._call("GET", f"/jobs/{int(slurm_job_id)}",
+                          params={"job_name": job_name,
+                                  "tmux_session": tmux_session})
 
-    def cancel(self, slurm_job_id: int) -> dict:
-        return self._call("POST", f"/jobs/{int(slurm_job_id)}/cancel")
+    def cancel(self, slurm_job_id: int, *, tmux_session: str = "") -> dict:
+        return self._call("POST", f"/jobs/{int(slurm_job_id)}/cancel",
+                          {"tmux_session": tmux_session})
 
-    def logs(self, slurm_job_id: int, tail: int = 200) -> dict:
+    def logs(self, slurm_job_id: int, tail: int = 200, *,
+             tmux_session: str = "") -> dict:
         return self._call("GET", f"/jobs/{int(slurm_job_id)}/logs",
-                          params={"tail": tail})
+                          params={"tail": tail,
+                                  "tmux_session": tmux_session})
 
     def nodes(self) -> list[dict]:
         return self._call("GET", "/nodes").get("nodes", [])
@@ -105,9 +112,10 @@ class MemorySlurmBridge:
                 "munge": "active"}
 
     def apply_config(self, slurm_conf: str, munge_key: str = "",
-                     controller_ip: str = "") -> dict:
+                     controller_ip: str = "", gres_conf: str = "") -> dict:
         self.configs_applied.append({"slurm_conf": slurm_conf,
-                                     "controller_ip": controller_ip})
+                                     "controller_ip": controller_ip,
+                                     "gres_conf": gres_conf})
         return {"ok": True}
 
     def submit(self, spec: dict) -> dict:
@@ -118,22 +126,28 @@ class MemorySlurmBridge:
                               "nodes": "", "reason": ""}
             self.logs_text[jid] = f"[demo] job {spec.get('job_id')} aceptado"
             self.submits.append(dict(spec))
-            return {"slurm_job_id": jid, "state": "queued"}
+            # El shim real devuelve la sesión tmux que creó para el job
+            # (batch e interactivo). El fake debe conservarla igual que el
+            # backend espera en _dispatch_jobs.
+            return {"slurm_job_id": jid, "state": "queued",
+                    "tmux_session": f"nubjob-{spec.get('job_id')}"}
 
-    def job_state(self, slurm_job_id: int) -> dict:
+    def job_state(self, slurm_job_id: int, *, job_name: str = "",
+                  tmux_session: str = "") -> dict:
         with self._lock:
             j = self.jobs.get(int(slurm_job_id))
             if not j:
                 return {"state": "GONE"}
             return dict(j)
 
-    def cancel(self, slurm_job_id: int) -> dict:
+    def cancel(self, slurm_job_id: int, *, tmux_session: str = "") -> dict:
         with self._lock:
             j = self.jobs.setdefault(int(slurm_job_id), {})
             j["state"] = "CANCELLED"
             return {"ok": True}
 
-    def logs(self, slurm_job_id: int, tail: int = 200) -> dict:
+    def logs(self, slurm_job_id: int, tail: int = 200, *,
+             tmux_session: str = "") -> dict:
         text = self.logs_text.get(int(slurm_job_id), "")
         return {"text": "\n".join(text.splitlines()[-tail:]), "path": "memory"}
 

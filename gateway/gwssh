@@ -4,10 +4,12 @@
 #   - sin -c: shell interactiva (-tt)  -> comportamiento historico
 #   - con -c: ejecuta COMANDO en la VM SIN TTY -> rsync/scp/sftp/git-over-ssh
 set -u
-HOST_ID="${1:?uso: gwssh HOST_ID [-c COMANDO]}"; shift
+HOST_ID="${1:?uso: gwssh HOST_ID [-t] [-c COMANDO]}"; shift
 CMD=""
+TTY=0
 while [ $# -gt 0 ]; do
   case "$1" in
+    -t) TTY=1; shift;;
     -c) CMD="${2:?falta comando tras -c}"; shift 2;;
     *) echo "argumento inesperado: $1" >&2; exit 2;;
   esac
@@ -34,6 +36,11 @@ SSHOPTS=(-i "$KEY"
   -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
   -o LogLevel=ERROR -o IdentitiesOnly=yes -p "$PORT")
 if [ -n "$CMD" ]; then
+  if [ "$TTY" = 1 ]; then
+    # tmux attach necesita una terminal del otro lado: ssh -t local no basta
+    # porque el gateway abre OTRO ssh hacia la VM.
+    exec ssh "${SSHOPTS[@]}" -tt -- root@"$IP" "$CMD"
+  fi
   exec ssh "${SSHOPTS[@]}" -- root@"$IP" "$CMD"
 else
   exec ssh "${SSHOPTS[@]}" -tt -- root@"$IP"

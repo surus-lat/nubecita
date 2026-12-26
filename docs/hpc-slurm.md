@@ -18,7 +18,7 @@ y recibe jobs que corren).
 | # | Decisión | Detalle |
 |---|----------|---------|
 | 1 | **Clúster por usuario** (no compartido) | Cada `hpc_clusters` tiene dueño; sin tenancy compartida. Ver Backlog. |
-| 2 | **REST primero** | La API hace innecesaria la CLI real de Slurm. `sbatch`/`squeue` solo viven dentro del clúster (shim). |
+| 2 | **REST primero** | La API hace innecesaria la CLI real de Slurm. `srun`/`squeue`/`scontrol` solo viven dentro del clúster (shim). |
 | 3 | **Billing hold-and-refund** | Al enviar el job se **retiene** `walltime × tasa interrumpible`; al terminar se cobra el walltime real y se **reembolsa** el resto (ledger `credit_events`, razones `hpc hold` / `hpc refund`). Las VMs HPC **no** se facturan por uptime. |
 | 4 | **Todo interrumpible** | Las VMs del clúster se crean con `interruptible=True` (descuento W6). Slurm puede re-colicitar (`preempted`). |
 | 5 | **GPU via gpu-mux** | Placement best-fit de VRAM siguiendo el contrato de [gpu-mux](https://github.com/surus-lat/gpu-mux) (`plan_gpu_node`: lease = GPU del nodo, slot = job). `hpc_backend` reimplementa el best-fit localmente para no arrastrar la dependencia en el control plane; la semántica es la de `BestFitLeasePlanner`. |
@@ -41,8 +41,8 @@ POST /hpc/clusters {name, compute_count: N, cpu, ram_gb, disk_gb, gpu?, ...}
      `note_vm_ip` desde `_provision_vm_bg`), aplica `slurm.conf` + munge key
      vía `POST /config/apply` en **cada** VM; después chequea salud y que
      `sinfo` registre los nodos compute → `running`.
-  2. **dispatch**: envía jobs `queued` a Slurm FIFO (`sbatch --parsable` o
-     `srun` en tmux), sondea estados (`scontrol`/archivos de exit) y
+  2. **dispatch**: envía jobs `queued` a Slurm FIFO (`srun` bajo `tmux` para
+     capturar salida/exit en la controladora), sondea estados (`scontrol`/archivos de exit) y
      **liquidates** terminales (cargo real + reembolso).
   3. **auto-stop**: clústeres idle `NUBECITA_HPC_IDLE_STOP_MIN` (default 120')
      se apagan solos ("quedan tibios": jobs y logs sobreviven en disco).

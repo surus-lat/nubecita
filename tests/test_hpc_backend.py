@@ -57,17 +57,28 @@ class HPCTest(unittest.TestCase):
             with app.db() as c:
                 c.execute("DELETE FROM resources WHERE kind='vm' AND ref_id=?",
                           (str(vmid),))
+                # Simula reciclaje de vmid: una fila vieja con OTRO host_id.
                 c.execute(
                     "INSERT INTO resources "
                     "(client_id,kind,ref_id,name,cpu,ram_mb,disk_gb,status,"
-                    " node_id, gpu_mapping,gpu_model,managed_by) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    " host_id,node_id,gpu_mapping,gpu_model,managed_by) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (client["id"], "vm", str(vmid), "old-" + body.name,
+                     body.cpu, body.ram_gb, body.disk_gb, "deleted",
+                     f"stale-{vmid}", "", "", "", ""))
+                live_host_id = f"live-{vmid}"
+                c.execute(
+                    "INSERT INTO resources "
+                    "(client_id,kind,ref_id,name,cpu,ram_mb,disk_gb,status,"
+                    " host_id,node_id,gpu_mapping,gpu_model,managed_by) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (client["id"], "vm", str(vmid), body.name, body.cpu,
-                     body.ram_gb, body.disk_gb, "running", "", "", "",
-                     ctx.get("managed_by", "")))
+                     body.ram_gb, body.disk_gb, "running", live_host_id,
+                     "", "", "", ctx.get("managed_by", "")))
             hpc_backend.note_vm_ip(vmid, ip)
             cls.created_vms.append(vmid)
-            return {"vmid": vmid, "status": "provisioning", "node_id": ""}
+            return {"vmid": vmid, "host_id": live_host_id,
+                    "status": "provisioning", "node_id": ""}
 
         async def fake_delete_vm(vmid, client):
             cls.deleted_vms.append(int(vmid))
@@ -114,6 +125,61 @@ class HPCTest(unittest.TestCase):
                              for v in vms if v["role"] == "compute"]
         _run(hpc_backend._advance_cluster(cid))   # aplica config
         _run(hpc_backend._advance_cluster(cid))   # health => running
+
+    def test_fresh_cluster_applies_config_before_controller_bridge(self):
+        """Sin controller_ip persistido, el primer avance debe aplicar config.
+
+        Construir el bridge antes de aplicar config siempre fallaba en un
+        clúster recién creado (controller_ip=''), aunque las VMs ya corrieran.
+        """
+        c = self._make_cluster(name="fresh", compute_count=1)
+        applied = []
+
+        class ConfigBridge:
+            def apply_config(self, conf, munge_key="", controller_ip="",
+                             gres_conf=""):
+                applied.append((controller_ip, conf))
+
+        original = hpc_backend._bridge_for_vm
+        hpc_backend._bridge_for_vm = lambda vm, cluster: ConfigBridge()
+        try:
+            _run(hpc_backend._advance_cluster(c["id"]))
+        finally:
+            hpc_backend._bridge_for_vm = original
+        with app.db() as db:
+            row = db.execute(
+                "SELECT controller_ip, config_applied_at FROM hpc_clusters "
+                "WHERE id=?", (c["id"],)).fetchone()
+        self.assertTrue(row["controller_ip"])
+        self.assertGreater(row["config_applied_at"], 0)
+        self.assertEqual(len(applied), 2)
+        self.assertEqual(applied[0][0], row["controller_ip"])
+        self.assertIn("NodeName=", applied[0][1])
+
+    def test_pending_job_does_not_expose_future_start_time(self):
+        """Slurm da StartTime estimado para PENDING; no es un inicio real."""
+        c = self._make_cluster(name="pend", compute_count=1)
+        body = hpc_backend.JobCreate(name="wait", command="sleep 10",
+                                     cpus=1, mem_mb=128, walltime_s=60)
+        j = _run(hpc_backend._submit_job_impl(
+            c["id"], body, {"id": c["client_id"]}))
+        _run(hpc_backend._dispatch_jobs(c["id"]))
+        old_override = hpc_backend._BRIDGE_OVERRIDE
+        bridge = slurm_bridge.MemorySlurmBridge()
+        hpc_backend._BRIDGE_OVERRIDE = bridge
+        original = bridge.job_state
+        bridge.job_state = lambda sid, **kw: {
+            "state": "PENDING", "nodes": "", "started_at":
+            hpc_backend._now() + 120, "finished_at": 0}
+        try:
+            _run(hpc_backend._dispatch_jobs(c["id"]))
+        finally:
+            bridge.job_state = original
+            hpc_backend._BRIDGE_OVERRIDE = old_override
+        with app.db() as db:
+            row = db.execute("SELECT started_at FROM hpc_jobs WHERE id=?",
+                             (j["id"],)).fetchone()
+        self.assertFalse(row["started_at"])
 
     # ── funciones puras ────────────────────────────────────────────────────
     def test_slurm_conf_y_user_data(self):
@@ -299,6 +365,65 @@ class HPCTest(unittest.TestCase):
         self.assertEqual(j["state"], "canceled")
         self.assertAlmostEqual(bal, 1000.0, places=5)  # hold nuncastarted => full refund
 
+    def test_cluster_vms_use_host_id_returned_by_create_vm(self):
+        """Al reciclar vmid, no anunciar el host_id de la fila vieja."""
+        c = self._make_cluster(name="host-id-recycled", compute_count=1)
+        vms = c["vms"]
+        self.assertEqual(len(vms), 2)
+        for vm in vms:
+            self.assertTrue(vm["host_id"].startswith("live-"), vm)
+            self.assertNotIn("stale-", vm["host_id"], vm)
+
+    def test_short_job_without_seen_running_still_bills_real_time(self):
+        """Un job que termina entre polls no debe liquidarse con runtime 0.
+
+        El shim recupera JobId + StartTime/EndTime de scontrol; el backend
+        debe persistirlos antes de settle_job aunque nunca haya observado el
+        estado RUNNING.
+        """
+        cid = self._make_cluster(name="short1")["id"]
+        bridge = slurm_bridge.MemorySlurmBridge()
+        self._to_running(cid, bridge)
+        r = self._submit(cid, walltime_s=600)
+        self.assertEqual(r.status_code, 201, r.text)
+        jid = r.json()["id"]
+        # Primer dispatch: deja el job enviado y con sesión tmux (como el
+        # shim real). Después forzamos el caso en el que aún no conocemos el
+        # JobId de Slurm y lo recuperamos de scontrol al consultar un job que
+        # terminó entre polls.
+        _run(hpc_backend._dispatch_jobs(cid))
+        with app.db() as c:
+            c.execute("UPDATE hpc_jobs SET slurm_job_id=0 WHERE id=?", (jid,))
+        end = hpc_backend._now()
+        start = end - 60
+        # Simulamos que un poll previo lo vio RUNNING y sólo pudo guardar
+        # el fallback de reloj local. El StartTime real posterior debe
+        # reemplazarlo, no quedar por debajo de finished_at.
+        with app.db() as c:
+            c.execute("UPDATE hpc_jobs SET started_at=? WHERE id=?",
+                      (end, jid))
+
+        def completed(*a, **kw):
+            return {"slurm_job_id": 42, "state": "COMPLETED",
+                    "started_at": start, "finished_at": end,
+                    "nodes": "cmp-short1-001", "exit_code": "0:0"}
+        bridge.job_state = completed
+        _run(hpc_backend._dispatch_jobs(cid))
+
+        with app.db() as c:
+            j = c.execute("SELECT * FROM hpc_jobs WHERE id=?", (jid,)).fetchone()
+            bal = c.execute("SELECT credits FROM users WHERE "
+                            "username='acme'").fetchone()[0]
+        self.assertEqual(j["state"], "succeeded")
+        self.assertEqual(j["slurm_job_id"], 42)
+        self.assertEqual(int(j["started_at"]), int(start))
+        self.assertEqual(int(j["finished_at"]), int(end))
+        self.assertGreater(j["credits_charged"], 0)
+        self.assertAlmostEqual(
+            j["credits_charged"] + j["credits_refunded"],
+            j["credits_held"], places=5)
+        self.assertAlmostEqual(bal, 1000 - j["credits_charged"], places=5)
+
     # ── borrado de clúster ─────────────────────────────────────────────────
     def test_delete_cluster_cancels_and_refunds(self):
         cid = self._make_cluster(name="del1")["id"]
@@ -334,6 +459,87 @@ class HPCTest(unittest.TestCase):
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.json()["scope_required"], "hpc")
         self.assertIn("queued", r.json()["job_states"])
+
+
+class HPCShellUserDataSSHTest(unittest.TestCase):
+    """Con cicustom + script bash, PVE ignora `sshkeys`: van en el script."""
+
+    def test_shell_user_data_includes_jump_key_once(self):
+        ud = "#!/bin/bash\nset -e\necho hpc\n"
+        out = app._inject_ssh_keys_into_shell_user_data(
+            ud, ["ssh-ed25519 AAAATEST jump-6100", "ssh-ed25519 AAAATEST jump-6100"])
+        self.assertIn("install -d -m 700 /root/.ssh", out)
+        self.assertIn("ssh-ed25519 AAAATEST jump-6100", out)
+        self.assertEqual(out.count("ssh-ed25519 AAAATEST jump-6100"), 1)
+        self.assertIn("chmod 600 /root/.ssh/authorized_keys", out)
+        self.assertTrue(out.startswith("#!/bin/bash\n"))
+
+    def test_cloud_config_user_data_is_not_modified(self):
+        ud = "#cloud-config\nssh_authorized_keys:\n  - ssh-ed25519 AAAA old\n"
+        self.assertEqual(
+            app._inject_ssh_keys_into_shell_user_data(ud, ["ssh-ed25519 NEW key"]),
+            ud)
+
+
+class HPCQemuProvisioningTest(unittest.TestCase):
+    """Un clúster HPC CPU en Proxmox debe usar QEMU, nunca el camino LXC."""
+
+    def test_hpc_cpu_uses_qemu_on_proxmox(self):
+        from unittest.mock import patch
+
+        qemu_calls = []
+        lxc_calls = []
+
+        class PVEOnlyDriver:
+            kind = "pve"
+            node_id = "pve-1"
+
+            async def create_lxc(self, data):
+                lxc_calls.append(data)
+                raise app.drivers.DriverError(500, "HPC no debe usar LXC")
+
+        async def fake_qemu(vmid, client, body, name, ip, mapping_id,
+                            node_id="pve-1", template_vid=0, user_data=""):
+            qemu_calls.append({"vmid": vmid, "user_data": user_data})
+            return "running"
+
+        async def noop(*a, **kw):
+            return None
+
+        def cf_noop(*a, **kw):
+            return None
+
+        body = app.VMCreate(
+            cpu=2, ram_gb=2, disk_gb=10, name="ctl-qemu-test",
+            image="ubuntu-24.04", gpu=False, gpu_model="",
+            interruptible=True, template="ubuntu-24.04", ssh_keys=[],
+        )
+        with app.db() as c:
+            c.execute("DELETE FROM resources WHERE kind='vm' AND ref_id='7999'")
+            c.execute(
+                "INSERT INTO resources "
+                "(client_id,kind,ref_id,name,cpu,ram_mb,disk_gb,status,"
+                " node_id,managed_by) VALUES "
+                "('acme','vm','7999','ctl-qemu-test',2,2048,10,"
+                " 'provisioning','pve-1','hpc:hc-qemu-test')")
+        drv = PVEOnlyDriver()
+        try:
+            with patch.object(app, "_driver_for_node", lambda nid: drv), \
+                 patch.object(app, "_create_qemu_gpu_vm", fake_qemu), \
+                 patch.object(app, "_sshgw_local_setup", noop), \
+                 patch.object(app, "cf_set_ssh_host", cf_noop), \
+                 patch.object(app, "sshgw_down", noop):
+                _run(app._provision_vm_bg(
+                    "acme", 7999, "ctl-qemu-test", "10.99.0.9/24",
+                    "h7999", False, "", body, node={"id": "pve-1"},
+                    managed_by="hpc:hc-qemu-test",
+                    hpc_user_data="#!/bin/bash\necho hpc\n"))
+        finally:
+            with app.db() as c:
+                c.execute("DELETE FROM resources WHERE kind='vm' AND ref_id='7999'")
+        self.assertEqual(len(qemu_calls), 1)
+        self.assertIn("echo hpc", qemu_calls[0]["user_data"])
+        self.assertEqual(lxc_calls, [])
 
 
 if __name__ == "__main__":

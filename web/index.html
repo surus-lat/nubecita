@@ -3163,7 +3163,7 @@ const HPC_PILL={provisioning:"provisioning",running:"running",stopped:"stopped",
 let hpcSel=null,hpcTimer=null;
 function hpcPill(st){return `<span class="pill ${HPC_PILL[st]||"other"}">${esc(st||"")}</span>`;}
 function hpcStopPoll(){if(hpcTimer){clearInterval(hpcTimer);hpcTimer=null;}}
-function hpcStartPoll(){hpcStopPoll();hpcTimer=setInterval(()=>{if(clientTab==="hpc")hpcRender(true);},5000);}
+function hpcStartPoll(){hpcStopPoll();hpcTimer=setInterval(()=>{if(clientTab==="vms")hpcRender(true);},5000);}
 async function hpcRender(quiet){
   const root=$("#hpcRoot");if(!root)return;
   try{
@@ -3172,8 +3172,30 @@ async function hpcRender(quiet){
     if(hpcSel&&!cls.some(c=>c.id===hpcSel)){hpcSel=null;const w=$("#hpcDetail");if(w)w.style.display="none";}
     root.innerHTML=cls.length?cls.map(hpcClusterCard).join(""):
       `<div class="card"><p class="muted" style="margin:0">Todavía no tenés clústeres. Creá uno (1 controladora + N nodos compute) y enviá jobs batch o interactivos — nubecita maneja Slurm por vos.</p></div>`;
-    if(hpcSel)await hpcRenderCluster(hpcSel);
+    if(hpcSel){
+      const w=$("#hpcDetail");
+      // El polling no debe borrar el formulario ni los logs que está mirando
+      // el usuario: si ya está abierto el detalle del mismo clúster, sólo
+      // refrescamos la tabla de jobs y el acceso SSH.
+      if(w&&w.dataset.cluster===hpcSel&&document.getElementById("hpcJCmd")){
+        await hpcRefreshJobs(hpcSel);
+        const ctl=$("#hpcCtl");
+        const c=cls.find(x=>x.id===hpcSel);
+        if(ctl&&c)ctl.innerHTML=hpcCtlHtml(c);
+      }else{
+        await hpcRenderCluster(hpcSel);
+      }
+    }
   }catch(e){if(!quiet)root.innerHTML=`<div class="card"><p class="muted" style="margin:0">HPC: ${esc(e.message)}</p></div>`;}
+}
+function hpcCtlHtml(c){
+  const ctl=(c&&c.controller)||{};
+  const ssh=ctl.ssh||"";
+  return `<span class="muted" style="font-size:12px">Controladora${
+    ctl.ip?` <code>${esc(ctl.ip)}</code>`:""}</span>${
+    ssh?`<button class="ghost" style="margin-left:6px" data-copy="${esc(ssh)}"
+      onclick="copyText(this.dataset.copy,this)"
+      title="Copiar acceso SSH a la controladora">SSH</button>`:""}`;
 }
 function hpcClusterCard(c){
   const sel=c.id===hpcSel;
@@ -3189,7 +3211,14 @@ function hpcClusterCard(c){
       <button class="ghost" style="color:var(--bad)" onclick="hpcDelete('${esc(c.id)}')">Borrar</button>
     </div></div>`;
 }
-function hpcSelect(id){hpcSel=(hpcSel===id)?null:id;hpcRender();}
+function hpcSelect(id){
+  hpcSel=(hpcSel===id)?null:id;
+  if(!hpcSel){
+    const w=$("#hpcDetail");
+    if(w){w.style.display="none";delete w.dataset.cluster;}
+  }
+  hpcRender();
+}
 async function hpcAction(id,action,btn){
   if(btn)busy(btn,"...");
   try{await api(`/hpc/clusters/${id}/${action}`,"POST",{});cacheBust("/hpc");await hpcRender(true);}
@@ -3237,12 +3266,28 @@ async function hpcCreate(btn){
   }catch(e){const el=$("#hpcCreateErr");if(el)el.textContent=e.message;}
   finally{if(btn)unbusy(btn);}
 }
+async function hpcRefreshJobs(id){
+  const box=$("#hpcJobs");
+  if(!box)return;
+  try{
+    const jobs=(await api(`/hpc/clusters/${id}/jobs`)).jobs||[];
+    box.innerHTML=hpcJobsTable(jobs);
+  }catch(e){}
+}
 async function hpcRenderCluster(id){
   const wrap=$("#hpcDetail");if(!wrap)return;
   wrap.style.display="";
+  wrap.dataset.cluster=id;
   let jobs=[];
   try{jobs=(await api(`/hpc/clusters/${id}/jobs`)).jobs||[];}catch(e){}
-  wrap.innerHTML=`<div class="card"><h2>Jobs del clúster <code style="font-size:12px">${esc(id)}</code></h2>
+  let detail={};
+  try{detail=await api(`/hpc/clusters/${id}`);}catch(e){}
+  wrap.innerHTML=`<div class="card">
+    <div style="display:flex;justify-content:space-between;gap:8px;align-items:center;flex-wrap:wrap">
+      <h2 style="margin:0">Jobs del clúster <code style="font-size:12px">${esc(id)}</code></h2>
+      <div id="hpcCtl">${hpcCtlHtml(detail)}</div>
+    </div>
+    <div style="height:10px"></div>
     <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:8px">
       <label style="grid-column:1/-1">Comando<br><input id="hpcJCmd" placeholder="python train.py --epochs 3" style="width:100%"></label>
       <label>vCPU<br><input id="hpcJCPUs" type="number" value="1" min="1" style="width:100%"></label>
@@ -3262,12 +3307,17 @@ function hpcJobsTable(jobs){
     <tr style="text-align:left;border-bottom:1px solid var(--panel3)"><th>job</th><th>tipo</th><th>estado</th><th>recursos</th><th>créditos (hold/cargo/reemb)</th><th></th></tr>
     ${jobs.map(j=>`<tr style="border-bottom:1px solid var(--panel3)">
       <td class="mono">${esc(j.id)}<br><span class="muted">${esc(j.name||"")}</span></td>
-      <td>${esc(j.kind)}</td>
+      <td>${esc(j.kind)}${j.kind==="interactive"?`<br><span class="muted">${j.access&&j.access.tmux_session?esc(j.access.tmux_session):"tmux pendiente"}</span>`:""}</td>
       <td>${hpcPill(j.state)}${j.reason?`<br><span class="muted">${esc(j.reason)}</span>`:""}</td>
       <td>${j.cpus} vCPU · ${j.mem_mb}MB${j.gpus>0?` · ${j.gpus}×GPU`:""}<br><span class="muted">${j.walltime_s}s</span></td>
       <td class="mono">${(j.credits_held||0).toFixed(3)} / ${(j.credits_charged||0).toFixed(3)} / ${(j.credits_refunded||0).toFixed(3)}</td>
       <td style="white-space:nowrap">
         ${["queued","provisioning","running"].includes(j.state)?`<button class="ghost" onclick="hpcCancel('${esc(j.id)}')">Cancelar</button>`:""}
+        ${j.access&&(j.access.ssh||j.access.attach)?`<button class="ghost"
+          data-copy="${esc(j.access.ssh||j.access.attach)}"
+          onclick="copyText(this.dataset.copy,this)" title="${
+          j.access.ssh?"Copiar SSH + tmux attach":"Copiar tmux attach (ejecutar dentro de la controladora)"}">${
+          j.access.ssh?"SSH+tmux":"tmux"}</button>`:""}
         <button class="ghost" onclick="hpcShowLogs('${esc(j.id)}')">Logs</button></td>
     </tr>`).join("")}</table>`;
 }
@@ -3282,12 +3332,12 @@ async function hpcSubmit(cid,btn){
       gpus:parseInt($v("hpcJGpus").value,10)||0,
       walltime_s:parseInt($v("hpcJWT").value,10)||3600,
       interactive:$v("hpcJInt").checked});
-    cacheBust("/hpc");await hpcRenderCluster(cid);await hpcRender(true);
+    cacheBust("/hpc");await hpcRender(true);
   }catch(e){errT(e.message);}
   finally{if(btn)unbusy(btn);}
 }
 async function hpcCancel(jid){
-  try{await api(`/hpc/jobs/${jid}/cancel`,"POST",{});cacheBust("/hpc");if(hpcSel)await hpcRenderCluster(hpcSel);}
+  try{await api(`/hpc/jobs/${jid}/cancel`,"POST",{});cacheBust("/hpc");if(hpcSel)await hpcRender(true);}
   catch(e){errT(e.message);}
 }
 async function hpcShowLogs(jid){

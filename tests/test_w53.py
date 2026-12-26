@@ -67,9 +67,53 @@ class HostileAgent(unittest.TestCase):
         self.assertIsNone(app._ssh_target_for_vm(6188))
 
 
+class DispatcherTmux(unittest.TestCase):
+    """El ForceCommand del gateway acepta tmux attach de HPC y nada más."""
+    def run_dispatcher(self, cmd):
+        d = tempfile.mkdtemp()
+        out = os.path.join(d, "sudo.args")
+        sudo = os.path.join(d, "sudo")
+        with open(sudo, "w") as f:
+            f.write(f"#!/bin/sh\necho \"$@\" > {out}\n")
+        os.chmod(sudo, 0o755)
+        src = open(os.path.join(os.path.dirname(app.__file__),
+                                "gateway", "sshgw-dispatch")).read()
+        sp = os.path.join(d, "sshgw-dispatch")
+        with open(sp, "w") as f:
+            f.write(src)
+        os.chmod(sp, 0o755)
+        env = {"PATH": f"{d}:/usr/bin:/bin", "USER": "hpc-smoke-test",
+               "SSH_ORIGINAL_COMMAND": cmd}
+        r = subprocess.run([sp], env=env, capture_output=True, text=True)
+        if os.path.exists(out):
+            with open(out) as f:
+                args = f.read()
+        else:
+            args = ""
+        return r, args
+
+    def test_tmux_attach_nubjob_pasa_con_tty(self):
+        r, args = self.run_dispatcher("tmux attach -t nubjob-hj-abc123")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("-t -c tmux attach -t nubjob-hj-abc123", args)
+
+    def test_tmux_send_keys_no_pasa(self):
+        r, _ = self.run_dispatcher("tmux send-keys -t nubjob-hj-abc123 id")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("comando no permitido", r.stderr)
+
+    def test_tmux_attach_con_inyeccion_no_pasa(self):
+        for cmd in ("tmux attach -t nubjob-hj-abc;id",
+                    "tmux attach -t otrasession",
+                    "tmux attach -t nubjob-hj-abc extra"):
+            with self.subTest(cmd=cmd):
+                r, _ = self.run_dispatcher(cmd)
+                self.assertNotEqual(r.returncode, 0)
+
+
 class GwsshGuard(unittest.TestCase):
     """Ejecuta gateway/gwssh REAL con curl/ssh/sudo falsos en PATH: un destino hostil nunca llega a ssh."""
-    def run_gwssh(self, res_json):
+    def run_gwssh(self, res_json, extra=()):
         d = tempfile.mkdtemp()
         tokf = os.path.join(d, "tok"); open(tokf, "w").write("t")
         keyd = os.path.join(d, "keys"); os.makedirs(keyd); open(os.path.join(keyd, "vm6188.key"), "w").write("k")
@@ -81,7 +125,7 @@ class GwsshGuard(unittest.TestCase):
         src = open(os.path.join(os.path.dirname(app.__file__), "gateway", "gwssh")).read()
         src = src.replace("/opt/cloudapi/admin_token.txt", tokf).replace("/var/sshgw/", keyd + "/")
         sp = os.path.join(d, "gwssh"); open(sp, "w").write(src); os.chmod(sp, 0o755)
-        r = subprocess.run([sp, "h6188"], env={"PATH": f"{d}:/usr/bin:/bin"}, capture_output=True, text=True)
+        r = subprocess.run([sp, "h6188", *extra], env={"PATH": f"{d}:/usr/bin:/bin"}, capture_output=True, text=True)
         args = open(os.path.join(d, "ssh.args")).read() if os.path.exists(os.path.join(d, "ssh.args")) else None
         return r, args
 
@@ -97,6 +141,14 @@ class GwsshGuard(unittest.TestCase):
         self.assertIsNotNone(args, r.stderr)
         self.assertIn("-p 2288", args)
         self.assertIn("-- root@192.0.2.9", args)
+
+    def test_tty_flag_fuerza_pty_para_tmux_attach(self):
+        r, args = self.run_gwssh(
+            {"vmid": 6188, "ip": "192.0.2.9", "host": "192.0.2.9", "port": 22},
+            ["-t", "-c", "tmux attach -t nubjob-hj-abc123"])
+        self.assertIsNotNone(args, r.stderr)
+        self.assertIn("-tt", args)
+        self.assertIn("tmux attach -t nubjob-hj-abc123", args)
 
 
 if __name__ == "__main__":

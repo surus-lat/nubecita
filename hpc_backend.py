@@ -36,6 +36,7 @@ import logging
 import os
 import re
 import secrets
+import shlex
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -182,6 +183,19 @@ def _serialize_cluster(row: dict, *, vms: Optional[list] = None) -> dict:
     d["links"] = {"self": f"/hpc/clusters/{row['id']}",
                   "jobs": f"/hpc/clusters/{row['id']}/jobs",
                   "nodes": f"/hpc/clusters/{row['id']}/nodes"}
+    if row.get("controller_ip"):
+        d["controller_ip"] = row["controller_ip"]
+    if vms:
+        ctl = next((v for v in vms if v.get("role") == "controller"), None)
+        if ctl:
+            domain = getattr(_app(), "SSH_DOMAIN", "") or ""
+            host = ctl.get("host_id") or ""
+            d["controller"] = {
+                "vmid": ctl.get("vmid", 0),
+                "host_id": host,
+                "ip": row.get("controller_ip", ""),
+                "ssh": f"ssh {host}@{domain}" if host and domain else "",
+            }
     if row["status"] == "provisioning":
         d["next"] = {"action": "wait_until_running", "method": "GET",
                      "path": f"/hpc/clusters/{row['id']}"}
@@ -202,6 +216,44 @@ def _serialize_job(row: dict) -> dict:
     d["links"] = {"self": f"/hpc/jobs/{row['id']}",
                   "logs": f"/hpc/jobs/{row['id']}/logs",
                   "cancel": f"/hpc/jobs/{row['id']}/cancel"}
+    if row["kind"] == "interactive":
+        session = row.get("tmux_session") or ""
+        access = {
+            "mode": "interactive",
+            "tmux_session": session,
+            "attach": f"tmux attach -t {session}" if session else "",
+            "close": f"POST /hpc/jobs/{d['id']}/cancel",
+        }
+        if session:
+            # La UI ya no exige adivinar la controladora: el comando SSH
+            # completo (gateway de Nubecita) queda junto al attach de tmux.
+            try:
+                with _app().db() as c:
+                    ctl = c.execute(
+                        "SELECT host_id FROM hpc_vms WHERE cluster_id=? "
+                        "AND role='controller' ORDER BY vmid LIMIT 1",
+                        (row["cluster_id"],)).fetchone()
+                    clu = c.execute(
+                        "SELECT controller_ip FROM hpc_clusters WHERE id=?",
+                        (row["cluster_id"],)).fetchone()
+                host = (ctl["host_id"] if ctl else "") or ""
+                domain = getattr(_app(), "SSH_DOMAIN", "") or ""
+                access["controller_host"] = host
+                access["controller_ip"] = (clu["controller_ip"] if clu else "") or ""
+                if host and domain:
+                    access["ssh"] = f"ssh -t {host}@{domain} tmux attach -t {session}"
+                    access["note"] = ("Conectate con `ssh` y ejecutá "
+                                      "`tmux attach -t <tmux_session>`.")
+                else:
+                    access["note"] = ("La controladora todavía no tiene acceso SSH "
+                                      "publicado; esperá a que el clúster esté running.")
+            except Exception:
+                log.exception("hpc job %s: no se pudo armar acceso SSH", row["id"])
+                access["note"] = ("SSH a la controladora del clúster y ejecutá "
+                                  "`tmux attach -t <tmux_session>`.")
+        else:
+            access["note"] = "La sesión tmux aparece cuando Slurm acepta el job."
+        d["access"] = access
     if row["state"] in JOB_ACTIVE:
         d["next"] = {"action": "poll_state", "method": "GET",
                      "path": f"/hpc/jobs/{row['id']}"}
@@ -264,9 +316,11 @@ def settle_job(job_id: str, *, final_state: str, reason: str = "",
         charge = min(hold, round(hourly * runtime_s / 3600.0, 6))
         refund = max(0.0, round(hold - charge, 6))
         now = _now()
+        finished_at = float(job.get("finished_at") or 0) or now
         c.execute("UPDATE hpc_jobs SET state=?, reason=?, finished_at=?, "
                   "credits_charged=?, credits_refunded=?, updated_at=? WHERE id=?",
-                  (final_state, reason[:300], now, charge, refund, now, job_id))
+                  (final_state, reason[:300], finished_at, charge, refund,
+                   now, job_id))
         if refund > 0:
             c.execute("UPDATE users SET credits = credits + ? WHERE username=?",
                       (refund, job["client_id"]))
@@ -320,26 +374,51 @@ def _shim_source_b64() -> str:
 
 
 def slurm_conf(cluster_id: str, vms: list[dict], controller_ip: str) -> str:
-    """slurm.conf con las IPs reales (se aplica cuando todas las VMs tienen IP)."""
+    """slurm.conf con las IPs reales (se aplica cuando todas las VMs tienen IP).
+
+    SlurmctldHost es obligatorio desde Slurm 23.x (SlurmctldAddr solo no
+    alcanza), GresTypes se declara una sola vez y RealMemory/CPUs se imponen
+    con config_overrides para que la VM no quede DOWN por diferencias de
+    redondeo de RAM/CPU.
+    """
     cid = _safe_name(cluster_id)[-8:]
     compute = [v for v in vms if v["role"] == "compute"]
+    controller = next((v for v in vms if v["role"] == "controller"), None)
+    ctl_name = (controller or {}).get("name") or f"ctl-{cid}"
+    ctl_addr = controller_ip or (controller or {}).get("ip") or ""
+    host = f"{ctl_name}({ctl_addr})" if ctl_addr else ctl_name
+    has_gpu = any(int(v.get("gpus") or 0) > 0 for v in compute)
     lines = [
         f"ClusterName=nubecita-{cid}",
         "SlurmUser=slurm",
         "AuthType=auth/munge",
+        f"SlurmctldHost={host}",
         "StateSaveLocation=/var/spool/slurm/state",
         "SlurmdSpoolDir=/var/spool/slurmd",
-        "LogFile=/var/log/slurm/slurmctld.log",
+        "SlurmctldPidFile=/var/run/slurmctld.pid",
+        "SlurmdPidFile=/var/run/slurmd.pid",
+        "SlurmctldLogFile=/var/log/slurm/slurmctld.log",
+        "SlurmdLogFile=/var/log/slurm/slurmd.log",
+        "SlurmctldDebug=info",
+        # Nubecita no manda mail desde Slurm; /bin/mail no existe en Ubuntu
+        # base y slurmctld registra "Configured MailProg is invalid".
+        "MailProg=/bin/true",
+        "SlurmdDebug=info",
+        "SlurmdUser=root",
+        "SlurmdParameters=config_overrides",
+        "ProctrackType=proctrack/linuxproc",
+        "TaskPlugin=task/cgroup",
         "SelectType=select/cons_tres",
         "SelectTypeParameters=CR_Core_Memory",
         "SchedulerType=sched/backfill",
         "ReturnToService=1",
-        "ProcessTrackingFlags=use_tasks",
-        "Epilog=",
-        "Prolog=",
+        "JobCompType=jobcomp/none",
+        "AccountingStorageType=accounting_storage/none",
     ]
-    if controller_ip:
-        lines.append(f"SlurmctldAddr={controller_ip}")
+    if ctl_addr:
+        lines.append(f"SlurmctldAddr={ctl_addr}")
+    if has_gpu:
+        lines.append("GresTypes=gpu")
     names = []
     for vm in compute:
         name = vm["name"]
@@ -351,12 +430,22 @@ def slurm_conf(cluster_id: str, vms: list[dict], controller_ip: str) -> str:
         if int(vm.get("gpus") or 0) > 0:
             gres = re.sub(r"[^A-Za-z0-9_]+", "_", vm.get("gpu_model") or "gpu")
             entry += f" Gres=gpu:{gres}:{vm['gpus']}"
-            lines.append("GresTypes=gpu")
         lines.append(entry)
     part = ",".join(names) if names else "NULL"
     lines.append(f"PartitionName=hpc Nodes={part} Default=YES "
                  f"MaxTime=INFINITE State=UP OverSubscribe=EXCLUSIVE")
     return "\n".join(lines) + "\n"
+
+
+def gres_conf(vm: dict) -> str:
+    """gres.conf para un nodo compute; vacío si no tiene GPU."""
+    gpus = int(vm.get("gpus") or 0)
+    if gpus <= 0:
+        return ""
+    gres = re.sub(r"[^A-Za-z0-9_]+", "_", vm.get("gpu_model") or "gpu")
+    return "\n".join(
+        f"Name=gpu Type={gres} File=/dev/nvidia{i}" for i in range(gpus)
+    ) + "\n"
 
 
 def _shim_unit_and_start(role: str, token: str) -> list[str]:
@@ -389,15 +478,39 @@ def _apt_slurm() -> list[str]:
     ]
 
 
-def controller_user_data(cluster: dict, vms: list[dict], shim_token: str) -> str:
+def _vm_hostname(vms: list[dict], role: str, fallback: str = "") -> str:
+    for vm in vms:
+        if vm.get("role") == role:
+            return str(vm.get("name") or fallback)
+    return fallback
+
+
+def _hostname_setup(name: str) -> list[str]:
+    """El cloud-init del agente pone hostname=vm-<vmid>; Slurm exige que
+    slurm.conf nombre al controller/nodo por su hostname real."""
+    if not name:
+        return []
+    quoted = shlex.quote(name)
+    return [
+        f"hostnamectl set-hostname {quoted}",
+        f"grep -qE '^[0-9.]+\\s+{re.escape(name)}\\s*$' /etc/hosts "
+        f"|| echo '127.0.1.1 {name}' >> /etc/hosts",
+    ]
+
+
+def controller_user_data(cluster: dict, vms: list[dict], shim_token: str,
+                         vm_name: str = "") -> str:
+    name = vm_name or _vm_hostname(vms, "controller")
     lines = [
         "#!/usr/bin/env bash",
         "set -euxo pipefail",
         "exec > >(tee -a /var/log/nubecita-hpc-bootstrap.log) 2>&1",
     ]
+    lines += _hostname_setup(name)
     lines += _apt_slurm()
     lines += [
-        "install -d -m 755 /etc/slurm /var/spool/slurm/state /var/log/slurm",
+        "install -d -m 755 /etc/slurm /var/spool/slurm/state /var/log/slurm "
+        "/var/spool/nubecita-slurm /var/log/nubecita-slurm",
         # Config placeholder: el worker de nubecita aplica la real con IPs.
         'printf "ClusterName=nubecita\\nSlurmUser=slurm\\n" > /etc/slurm/slurm.conf',
         "systemctl enable munge || true",
@@ -406,15 +519,19 @@ def controller_user_data(cluster: dict, vms: list[dict], shim_token: str) -> str
     return "\n".join(lines) + "\n"
 
 
-def compute_user_data(cluster: dict, vms: list[dict], shim_token: str) -> str:
+def compute_user_data(cluster: dict, vms: list[dict], shim_token: str,
+                      vm_name: str = "") -> str:
+    name = vm_name or _vm_hostname(vms, "compute")
     lines = [
         "#!/usr/bin/env bash",
         "set -euxo pipefail",
         "exec > >(tee -a /var/log/nubecita-hpc-bootstrap.log) 2>&1",
     ]
+    lines += _hostname_setup(name)
     lines += _apt_slurm()
     lines += [
-        "install -d -m 755 /etc/slurm /var/spool/slurmd",
+        "install -d -m 755 /etc/slurm /var/spool/slurmd "
+        "/var/spool/nubecita-slurm /var/log/nubecita-slurm",
         'printf "ClusterName=nubecita\\nSlurmUser=slurm\\n" > /etc/slurm/slurm.conf',
         "systemctl enable munge || true",
     ]
@@ -499,9 +616,11 @@ async def _create_cluster_impl(body: ClusterCreate, client: dict) -> dict:
     created_vms: list[dict] = []
     try:
         for plan in vms_plan:
-            ud = (controller_user_data(cluster, vms_plan, shim_token)
+            ud = (controller_user_data(cluster, vms_plan, shim_token,
+                                       vm_name=plan["name"])
                   if plan["role"] == "controller"
-                  else compute_user_data(cluster, vms_plan, shim_token))
+                  else compute_user_data(cluster, vms_plan, shim_token,
+                                          vm_name=plan["name"]))
             vm_body = m.VMCreate(
                 cpu=plan["cpu"],
                 ram_gb=max(1, plan["ram_mb"] // 1024),
@@ -527,9 +646,18 @@ async def _create_cluster_impl(body: ClusterCreate, client: dict) -> dict:
             vmid = int(created.get("vmid") or 0)
             if not vmid:
                 raise RuntimeError(f"create_vm sin vmid: {created}")
+            # create_vm devuelve el host_id que realmente se reservó para esta
+            # VM. No lo releamos de `resources`: al reciclar un vmid existe una
+            # fila vieja en estado `deleted` con otro host_id y un SELECT sin
+            # filtro devolvía esa fila. Resultado: el access SSH anunciaba un
+            # gateway que no era el de la VM viva.
+            live_host_id = (created.get("host_id") or "").strip()
             with m.db() as c:
-                res = c.execute("SELECT node_id, host_id FROM resources "
-                                "WHERE kind='vm' AND ref_id=?", (str(vmid),)).fetchone()
+                res = c.execute(
+                    "SELECT node_id, host_id FROM resources "
+                    "WHERE kind='vm' AND ref_id=? "
+                    "AND status NOT IN ('deleted','deleting') "
+                    "ORDER BY rowid DESC LIMIT 1", (str(vmid),)).fetchone()
                 c.execute(
                     """INSERT INTO hpc_vms (cluster_id, vmid, role, name, node_id,
                                             host_id, cpu, ram_mb, disk_gb, gpus,
@@ -537,7 +665,7 @@ async def _create_cluster_impl(body: ClusterCreate, client: dict) -> dict:
                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (cid, vmid, plan["role"], plan["name"],
                      ((res["node_id"] if res else "") or ""),
-                     ((res["host_id"] if res else "") or ""),
+                     (live_host_id or ((res["host_id"] if res else "") or "")),
                      plan["cpu"], plan["ram_mb"], plan["disk_gb"],
                      plan["gpus"], plan["gpu_model"], plan["gpu_vram_mb"]))
             created_vms.append({"vmid": vmid, "role": plan["role"]})
@@ -578,7 +706,10 @@ async def _delete_cluster_impl(cluster_id: str, client: dict) -> dict:
     for j in active:
         j = dict(j)
         try:
-            _bridge_for(cluster).cancel(j["slurm_job_id"])
+            if j["slurm_job_id"] or j.get("tmux_session"):
+                _bridge_for(cluster).cancel(
+                    int(j["slurm_job_id"] or 0),
+                    tmux_session=j.get("tmux_session") or "")
         except Exception:
             pass
         settle_job(j["id"], final_state="canceled",
@@ -688,11 +819,9 @@ async def _submit_job_impl(cluster_id: str, body: JobCreate, client: dict) -> di
                      "el clúster estaba tibio (apagado): prendió solo y el "
                      "job arranca cuando sus nodos respondan"}
     if body.interactive:
-        d["access"] = {"mode": "interactive",
-                       "note": ("Sesión interactiva: adjuntate por SSH a la "
-                                "controladora y usá `tmux attach -t <tmux_session>` "
-                                "cuando el job arranque; cerrá con "
-                                f"POST /hpc/jobs/{jid}/cancel")}
+        # La sesión tmux se asigna cuando el worker envía el job al shim;
+        # hasta entonces `d["access"]` lo indica desde el serializer.
+        d["access"]["close"] = f"POST /hpc/jobs/{jid}/cancel"
     return d
 
 
@@ -702,9 +831,11 @@ async def _cancel_job_impl(job_id: str, client: dict) -> dict:
     cluster = _get_cluster(job["cluster_id"], client)
     if job["state"] in JOB_TERMINAL:
         return _serialize_job(job)
-    if job["slurm_job_id"]:
+    if job["slurm_job_id"] or job.get("tmux_session"):
         try:
-            _bridge_for(cluster).cancel(job["slurm_job_id"])
+            _bridge_for(cluster).cancel(
+                int(job["slurm_job_id"] or 0),
+                tmux_session=job.get("tmux_session") or "")
         except SlurmBridgeError as e:
             if e.status_code != 502:
                 raise
@@ -730,10 +861,12 @@ async def _logs_impl(job_id: str, client: dict, tail: int = 200) -> dict:
                       "al borrarlo",
             "next": {"action": "recreate_cluster", "method": "POST",
                      "path": "/hpc/clusters"}})
-    if not job["slurm_job_id"]:
+    if not job["slurm_job_id"] and not job.get("tmux_session"):
         raise HTTPException(404, "el job todavía no se envió a Slurm")
     try:
-        r = _bridge_for(dict(crow)).logs(job["slurm_job_id"], tail=tail)
+        r = _bridge_for(dict(crow)).logs(
+            job["slurm_job_id"], tail=tail,
+            tmux_session=job.get("tmux_session") or "")
     except SlurmBridgeError as e:
         if e.status_code == 404:
             raise HTTPException(404, "log aún no disponible")
@@ -772,28 +905,31 @@ async def _advance_cluster(cid: str) -> None:
         return
     if not all(s == "running" for s in states.values()):
         return
-    bridge = _bridge_for(cluster)
-    # 1) Aplicar configs reales (IPs + munge key) una sola vez.
+    # 1) Aplicar configs reales (IPs + munge key) una sola vez. Esto también
+    # fija controller_ip: construir el bridge de la controladora antes de
+    # aplicar la config siempre fallaba en un clúster recién creado.
     if not cluster["config_applied_at"]:
         ips = {v["vmid"]: _vm_ip(v["vmid"]) for v in vms}
         for v in vms:
             v["ip"] = ips.get(v["vmid"], "")
         ctrl = next((v for v in vms if v["role"] == "controller"), None)
-        if ctrl and not ctrl["ip"]:
-            return  # falta una IP: reintenta en el próximo tick
-        conf = slurm_conf(cid, vms, ctrl["ip"] if ctrl else "")
+        # No se puede marcar el clúster configurado si alguna VM quedó sin
+        # IP: su slurm.conf tendría NodeAddr=UNRESOLVED y el nodo nunca
+        # registraría. Reintentar es seguro (apply_config es idempotente).
+        if not ctrl or any(not v["ip"] for v in vms):
+            return
+        conf = slurm_conf(cid, vms, ctrl["ip"])
         for v in vms:
-            if not v["ip"]:
-                continue
             _bridge_for_vm(v, cluster).apply_config(
                 conf, munge_key=cluster["munge_key"],
-                controller_ip=ctrl["ip"] if ctrl else "")
+                controller_ip=ctrl["ip"], gres_conf=gres_conf(v))
         with m.db() as c:
             c.execute("UPDATE hpc_clusters SET controller_ip=?, config_applied_at=?,"
                       " updated_at=? WHERE id=?",
                       (ctrl["ip"] if ctrl else "", _now(), _now(), cid))
         cluster = _get_cluster(cid, {"id": cluster["client_id"]})
         return
+    bridge = _bridge_for(cluster)
     # 2) Salud + nodos registrados => running.
     try:
         health = bridge.health()
@@ -824,7 +960,12 @@ def _vm_ip(vmid: int) -> str:
 
 
 async def _dispatch_jobs(cid: str) -> None:
-    """Envía jobs 'queued' del clúster a Slurm (FIFO) y advance de 'running'."""
+    """Envía jobs 'queued' del clúster a Slurm (FIFO) y advance de 'running'.
+
+    Un job interactivo queda registrado por la sesión tmux que lanza `srun`
+    en la controladora (no por sbatch): si ya tiene sesión, nunca se
+    reenvía, aunque todavía no conozcamos su Slurm job id.
+    """
     m = _app()
     with m.db() as c:
         cluster = c.execute("SELECT * FROM hpc_clusters WHERE id=? AND "
@@ -834,11 +975,13 @@ async def _dispatch_jobs(cid: str) -> None:
         cluster = dict(cluster)
         queued = c.execute("SELECT * FROM hpc_jobs WHERE cluster_id=? "
                            "AND state='queued' AND slurm_job_id=0 "
+                           "AND tmux_session='' "
                            "ORDER BY created_at, id LIMIT 5",
                            (cid,)).fetchall()
         running = c.execute("SELECT * FROM hpc_jobs WHERE cluster_id=? AND "
                             "((state='running') OR (state='queued' AND "
-                            "slurm_job_id>0))", (cid,)).fetchall()
+                            "(slurm_job_id>0 OR tmux_session!='')))",
+                            (cid,)).fetchall()
     vms = _cluster_vms(cid)
     bridge = _bridge_for(cluster)
     running_dicts = [dict(r) for r in running]
@@ -856,24 +999,54 @@ async def _dispatch_jobs(cid: str) -> None:
             log.warning("hpc %s: submit de %s falló: %s", cid, j["id"], e.detail)
             _update_job(j["id"], reason=f"envío a slurm falló: {e.detail}"[:300])
             continue
-        _update_job(j["id"], slurm_job_id=int(r.get("slurm_job_id") or 0),
+        slurm_id = int(r.get("slurm_job_id") or 0)
+        tmux_session = r.get("tmux_session") or ""
+        _update_job(j["id"], slurm_job_id=slurm_id, tmux_session=tmux_session,
                     bound_node=node or "", state="queued",
-                    reason="en cola de slurm")
+                    reason=r.get("reason") or "en cola de slurm")
+        j.update(slurm_job_id=slurm_id, tmux_session=tmux_session)
         running_dicts.append(j)
     for j in running_dicts:
-        if not j.get("slurm_job_id"):
+        slurm_id = int(j.get("slurm_job_id") or 0)
+        tmux_session = j.get("tmux_session") or ""
+        if not slurm_id and not tmux_session:
             continue
         try:
-            st = bridge.job_state(j["slurm_job_id"])
+            st = bridge.job_state(slurm_id, job_name=j["id"],
+                                  tmux_session=tmux_session)
         except SlurmBridgeError:
             continue
+        # El shim puede descubrir el JobId real (empezó en 0) y los tiempos
+        # de inicio/fin. Persistirlos antes de cerrar/liquidar evita que un
+        # job corto, nunca observado en RUNNING, se cobre con runtime 0.
+        patch = {}
+        discovered_id = int(st.get("slurm_job_id") or 0)
+        if discovered_id and not slurm_id:
+            patch["slurm_job_id"] = discovered_id
         mapped = _SLURM_STATE_MAP.get(st.get("state", ""), "queued")
-        if mapped == "running" and not j.get("started_at"):
-            _update_job(j["id"], state="running", started_at=_now(),
-                        bound_node=j.get("bound_node") or st.get("nodes", ""),
-                        reason="")
+        started_at = float(st.get("started_at") or 0)
+        # Si antes sólo teníamos el fallback de reloj local (job visto
+        # RUNNING), el StartTime real de Slurm debe reemplazarlo: así
+        # started_at nunca queda después de finished_at en jobs cortos.
+        # En PENDING ese StartTime es una estimación futura: no es inicio.
+        if (started_at and mapped != "queued"
+                and abs(started_at - float(j.get("started_at") or 0)) > 0.001):
+            patch["started_at"] = started_at
+        if patch:
+            _update_job(j["id"], **patch)
+            j.update(patch)
+        if mapped == "running":
+            running_patch = {
+                "state": "running",
+                "bound_node": j.get("bound_node") or st.get("nodes", ""),
+                "reason": "",
+            }
+            if not j.get("started_at"):
+                running_patch["started_at"] = _now()
+            _update_job(j["id"], **running_patch)
         elif mapped in JOB_TERMINAL:
-            _update_job(j["id"], finished_at=_now())
+            _update_job(j["id"],
+                        finished_at=float(st.get("finished_at") or 0) or _now())
             settle_job(j["id"], final_state=mapped,
                        reason=(st.get("reason") or "").strip()[:300])
             _update_cluster(cid, last_activity_at=_now())
@@ -1012,6 +1185,8 @@ def install(app_module) -> None:
             c.execute("ALTER TABLE hpc_jobs ADD COLUMN gpu_model TEXT NOT NULL DEFAULT ''")
         if "bound_node" not in cols:
             c.execute("ALTER TABLE hpc_jobs ADD COLUMN bound_node TEXT NOT NULL DEFAULT ''")
+        if "tmux_session" not in cols:
+            c.execute("ALTER TABLE hpc_jobs ADD COLUMN tmux_session TEXT NOT NULL DEFAULT ''")
         c.execute("CREATE INDEX IF NOT EXISTS idx_hpc_jobs_cluster "
                   "ON hpc_jobs (cluster_id, state)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_hpc_jobs_client "
@@ -1042,8 +1217,8 @@ def install(app_module) -> None:
         cluster = _get_cluster(cluster_id, client)
         d = _serialize_cluster(cluster, vms=_cluster_vms(cluster_id))
         d["vms"] = [{k: v[k] for k in ("vmid", "role", "name", "node_id",
-                                       "cpu", "ram_mb", "disk_gb", "gpus",
-                                       "gpu_model")}
+                                       "host_id", "cpu", "ram_mb", "disk_gb",
+                                       "gpus", "gpu_model")}
                     for v in _cluster_vms(cluster_id)]
         if cluster.get("error"):
             d["error"] = cluster["error"]

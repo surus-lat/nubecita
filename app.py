@@ -6082,6 +6082,37 @@ def _lxc_startup_tmpfs_fix(ram_mb: int) -> str:
     return ""
 
 
+def _inject_ssh_keys_into_shell_user_data(user_data: str, keys: list[str]) -> str:
+    """Incrusta claves SSH en un user-data que es un script de shell.
+
+    Proxmox ignora la opción `sshkeys` cuando `cicustom=user=...` apunta a un
+    script (cloud-init no recibe el cloud-config que genera PVE). Las VMs HPC
+    usan un script bash y quedaban sin la clave de salto del gateway. Añadir
+    las claves al final del script es equivalente a `ssh_authorized_keys` y
+    no toca el camino cloud-config de GPU/AI.
+    """
+    if not user_data.lstrip().startswith("#!"):
+        return user_data
+    clean = []
+    for key in keys or []:
+        key = (key or "").strip()
+        if key and key not in clean:
+            clean.append(key)
+    if not clean:
+        return user_data
+    marker = "NUBECITA_SSH_AUTHORIZED_KEYS"
+    block = (
+        "\n# Claves SSH inyectadas por nubecita: PVE `sshkeys` no se aplica cuando\n"
+        "# cloud-init recibe un script por cicustom=user.\n"
+        "install -d -m 700 /root/.ssh\n"
+        f"cat >>/root/.ssh/authorized_keys <<'{marker}'\n"
+        + "\n".join(clean)
+        + f"\n{marker}\n"
+        "chmod 600 /root/.ssh/authorized_keys\n"
+    )
+    return user_data.rstrip() + "\n" + block
+
+
 def _gpu_cloudinit_user_data() -> str:
     """user-data cloud-init para VMs GPU. El template base (GPU_TEMPLATE_VID)
     YA trae nvidia-driver-570 + dkms compilado para su kernel: en el 99.9%
@@ -6310,6 +6341,9 @@ async def _create_qemu_gpu_vm(vmid: int, client: dict, body: VMCreate,
     # silencio y el user-data nunca llegaba a la VM; en los AI endpoints el
     # bootstrap tampoco corría → el Engine jamás arrancaba).
     ud = user_data or _gpu_cloudinit_user_data()
+    # HPC usa un script bash; con cicustom=user PVE no inyecta su opción
+    # `sshkeys`, así que la clave de salto debe ir dentro del propio script.
+    ud = _inject_ssh_keys_into_shell_user_data(ud, keys)
     try:
         volid = await write_cloudinit_snippet(vmid, ud)
         await drv.configure_qemu(vmid, {"cicustom": f"user={volid}"})
@@ -6459,9 +6493,8 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
     is_qemu_vm = is_gpu or is_managed_ai or is_managed_hpc
     # GPU y AI usan el template QEMU de 8G: no se puede achicar el disco.
     if is_qemu_vm and body.disk_gb < 8:
-        raise HTTPException(400, "las VMs con GPU o AI endpoints arrancan desde un template de 8GB "
-                                 "(incluye el driver) y no se puede achicar el disco: "
-                                 "elegí 8GB o más")
+        raise HTTPException(400, "las VMs QEMU (GPU, AI o HPC) arrancan desde un template de 8GB "
+                                 "y no se puede achicar el disco: elegí 8GB o más")
     if is_gpu:
         # F-008 (caos 09/12): un gpu_model inexistente caía en fallback
         # silencioso a otra GPU y el ledger guardaba el modelo REAL, no el
@@ -6747,9 +6780,12 @@ async def _provision_vm_bg(client_id: str, vmid: int, name: str, ip: str,
             dns=os.environ.get("NUBECITA_VM_NAMESERVER", ""))
     try:
         drv = _driver_for_node(node["id"])
-        if (is_gpu or ai_endpoint_id) and getattr(drv, "kind", "pve") == "pve":
-            # En Proxmox, GPU y AI endpoints son VMs QEMU. Un AI endpoint CPU
-            # no debe caer en el camino LXC aunque no tenga gpu_mapping.
+        is_managed_hpc = str(managed_by or "").startswith("hpc:")
+        if ((is_gpu or ai_endpoint_id or is_managed_hpc)
+                and getattr(drv, "kind", "pve") == "pve"):
+            # En Proxmox, GPU, AI y HPC son VMs QEMU. Un endpoint AI o un
+            # clúster HPC CPU no debe caer en el camino LXC aunque no tenga
+            # gpu_mapping: HPC necesita cloud-init y discos QEMU.
             try:
                 await _sshgw_local_setup(vmid, host_id)
             except Exception:

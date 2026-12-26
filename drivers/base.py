@@ -73,7 +73,7 @@ class NodeDriver(Protocol):
     async def free_gpus(self) -> list[dict]:
         ...
 
-    async def claim_gpu(self, prefer_model: str = "") -> dict:
+    async def claim_gpu(self, prefer_model: str = "", avoid_addrs: set | None = None) -> dict:
         ...
 
     async def release_gpu(self, mapping_id: str) -> None:

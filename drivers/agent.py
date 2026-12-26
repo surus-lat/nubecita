@@ -199,7 +199,7 @@ class AgentDriver:
             out.append(item)
         return out
 
-    async def claim_gpu(self, prefer_model: str = "") -> dict:
+    async def claim_gpu(self, prefer_model: str = "", avoid_addrs: set | None = None) -> dict:
         return await self._run("claim_gpu", {"prefer_model": prefer_model})
 
     async def release_gpu(self, mapping_id: str) -> None:

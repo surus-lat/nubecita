@@ -333,7 +333,7 @@ class IncusDriver:
             })
         return out
 
-    async def claim_gpu(self, prefer_model: str = "") -> dict:
+    async def claim_gpu(self, prefer_model: str = "", avoid_addrs: set | None = None) -> dict:
         async with self._gpu_lock:
             gpus = await self.free_gpus()
             if not gpus:

@@ -192,8 +192,33 @@ def _ai_vm_user_data(spec: ai_spec.ImageSpec, artifact_url: str = "",
                      ip: str = "", gw: str = "", dns: str = "",
                      bake: bool = False) -> str:
     env_args = " ".join(shlex.quote(f"{k}={v}") for k, v in sorted(spec.env.items()))
-    cmd = " ".join(shlex.quote(x) for x in (spec.command or []))
-    gpu = "1" if spec.gpu else "0"
+    cmd_list = list(spec.command or [])
+    _ngpu = int(spec.gpu or 0)
+    if not bake and _ngpu >= 2:
+        # Multi-GPU: el engine debe ver las N GPUs y usarlas en modo pool.
+        _pool = ",".join(str(i) for i in range(_ngpu))
+        _out: list = []
+        _saw_gpu = False
+        _i = 0
+        while _i < len(cmd_list):
+            _t = cmd_list[_i]
+            if _t == "--gpu" and _i + 1 < len(cmd_list):
+                _out += ["--gpu", _pool]
+                _saw_gpu = True
+                _i += 2
+                continue
+            if _t.startswith("--gpu="):
+                _out += [f"--gpu={_pool}"]
+                _saw_gpu = True
+                _i += 1
+                continue
+            _out.append(_t)
+            _i += 1
+        if _saw_gpu and "--gpu-mode" not in _out:
+            _out += ["--gpu-mode", "pool"]
+        cmd_list = _out
+    cmd = " ".join(shlex.quote(x) for x in cmd_list)
+    gpu = str(_ngpu)
     image = shlex.quote(spec.image)
     lines = [
         "#!/usr/bin/env bash",
@@ -260,7 +285,7 @@ def _ai_vm_user_data(spec: ai_spec.ImageSpec, artifact_url: str = "",
         lines += [
         f"GPU_REQUIRED={gpu}",
         "GPU_ARGS=''",
-        "if [ \"$GPU_REQUIRED\" = 1 ]; then",
+        "if [ \"$GPU_REQUIRED\" != 0 ]; then",
         "  if ! command -v nvidia-smi >/dev/null 2>&1; then",
         "    echo 'GPU requerida pero nvidia-smi no está disponible' >&2",
         "    exit 1",
@@ -918,7 +943,9 @@ async def _proxy(path: str, request: Request):
         user_row = c.execute(
             "SELECT ut.scopes FROM user_tokens ut"
             " JOIN users u ON u.username = ut.username"
-            " WHERE ut.token_hash = ? AND u.role = 'client'",
+            " WHERE ut.token_hash = ?",
+            # Sin filtro de rol: los tokens de usuario (role client o admin)
+            # con scope 'ai' son válidos; los keys de endpoint viven aparte.
             (key_h,),
         ).fetchone()
         if user_row is not None:
@@ -1202,7 +1229,7 @@ async def _create_impl(body: EndpointCreate, client: dict):
         disk_gb=effective_disk,
         name=vm_name,
         image=os.environ.get("NUBECITA_AI_VM_IMAGE", "ubuntu-24.04"),
-        gpu=bool(spec.gpu),
+        gpu=int(spec.gpu),
         gpu_model=spec.gpu_model or "",
         interruptible=False,
         template="ubuntu-24.04",
@@ -1352,7 +1379,17 @@ async def _start_impl(endpoint_id: str, client: dict):
     reattach = getattr(_app(), "_ai_gpu_reattach_for_start", None)
     if reattach is not None:
         try:
-            gpu_mapping_id = await reattach(vmid, node_id)
+            # filas legacy/stub pueden no traer estas columnas: defaults seguros
+            try:
+                prefer_model = str(row["gpu_model"] or "")
+            except Exception:
+                prefer_model = ""
+            try:
+                want = max(0, int(row["gpu"] or 0))
+            except Exception:
+                want = 1
+            gpu_mapping_id = await reattach(vmid, node_id,
+                                            prefer_model=prefer_model, want=want)
         except HTTPException as e:
             _update_endpoint(endpoint_id, status="stopped", error=str(e.detail)[:300])
             raise

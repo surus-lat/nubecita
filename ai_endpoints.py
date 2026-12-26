@@ -24,6 +24,13 @@ ENGINE_PARAM_FLAGS = {
     "max_context": "--max-context",
     "max_running": "--max-running",
 }
+# Parámetros de engine de tipo string (valor libre validado aparte).
+ENGINE_PARAM_STRING_FLAGS = {
+    "model_alias": "--alias",
+}
+_ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+# Tope de GPUs por imagen/endpoint (R1: multi-GPU; antes solo 0 o 1).
+MAX_IMAGE_GPUS = 4
 
 def _parse_limits(image_id: str, raw: Any) -> dict[str, dict[str, int]]:
     if raw is None:
@@ -52,11 +59,11 @@ def _parse_limits(image_id: str, raw: Any) -> dict[str, dict[str, int]]:
         out[key] = {"min": lo, "max": hi, "default": dflt}
     return out
 
-def apply_engine_params(spec: "ImageSpec", params: dict[str, int]) -> "ImageSpec":
+def apply_engine_params(spec: "ImageSpec", params: dict[str, Any]) -> "ImageSpec":
     import dataclasses
     cmd = list(spec.command or [])
     for key, value in params.items():
-        flag = ENGINE_PARAM_FLAGS[key]
+        flag = ENGINE_PARAM_FLAGS.get(key) or ENGINE_PARAM_STRING_FLAGS[key]
         for i, tok in enumerate(cmd):
             if tok == flag and i + 1 < len(cmd):
                 cmd[i + 1] = str(value)
@@ -65,19 +72,28 @@ def apply_engine_params(spec: "ImageSpec", params: dict[str, int]) -> "ImageSpec
             cmd.extend([flag, str(value)])
     return dataclasses.replace(spec, command=cmd)
 
-def validate_engine_params(spec: "ImageSpec", params: Any) -> dict[str, int]:
+def validate_engine_params(spec: "ImageSpec", params: Any) -> dict[str, Any]:
     if params in (None, {}, []):
         return {}
     if not isinstance(params, dict):
-        raise ValueError("engine_params debe ser un objeto con max_context/max_running")
-    if not spec.limits:
+        raise ValueError("engine_params debe ser un objeto con max_context/max_running/model_alias")
+    if not spec.limits and not any(k in ENGINE_PARAM_STRING_FLAGS for k in params):
         raise ValueError(f"la imagen {spec.id!r} no acepta parámetros de engine")
-    out: dict[str, int] = {}
+    out: dict[str, Any] = {}
     for key, value in params.items():
+        if key in ENGINE_PARAM_STRING_FLAGS:
+            if not isinstance(value, str) or not _ALIAS_RE.match(value):
+                raise ValueError(
+                    f"{key} debe ser un texto de 1-64 caracteres (a-z, 0-9, '.', '_', '-')")
+            out[key] = value
+            continue
         if key not in ENGINE_PARAM_FLAGS:
             raise ValueError(
-                f"parámetro desconocido: {key!r} (válidos: {', '.join(sorted(ENGINE_PARAM_FLAGS))})"
+                f"parámetro desconocido: {key!r} "
+                f"(válidos: {', '.join(sorted(set(ENGINE_PARAM_FLAGS) | set(ENGINE_PARAM_STRING_FLAGS)))})"
             )
+        if not spec.limits:
+            raise ValueError(f"el parámetro {key!r} no está disponible en esta imagen")
         bound = spec.limits.get(key)
         if not bound:
             raise ValueError(f"el parámetro {key!r} no está disponible en esta imagen")
@@ -180,8 +196,9 @@ class ImageSpec:
             return _int(resources.get(key, data.get(key)), default, f"{image_id}.{key}", minimum)
 
         gpu = req("gpu", 0)
-        if gpu not in (0, 1):
-            raise ManifestError(f"{image_id}: esta versión soporta gpu=0 o gpu=1")
+        if gpu > MAX_IMAGE_GPUS:
+            raise ManifestError(
+                f"{image_id}: gpu={gpu} excede el máximo soportado ({MAX_IMAGE_GPUS})")
         vram_mb = req("vram_mb", 0)
         if vram_mb and not gpu:
             raise ManifestError(f"{image_id}: vram_mb requiere gpu=1")

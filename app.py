@@ -27,7 +27,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response, FileResponse, JSONResponse, PlainTextResponse
-from pydantic import BaseModel, StrictInt
+from pydantic import BaseModel, StrictInt, field_validator
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import scheduler
@@ -398,7 +398,7 @@ def vm_hourly_cost(cpu: int, ram_mb: int, disk_gb: int, gpu: int = 0,
 
 def _gpu_units(r) -> int:
     try:
-        return 1 if (r["gpu_mapping"] if "gpu_mapping" in r.keys() else None) else 0
+        return len(_parse_gpu_mappings(r["gpu_mapping"] if "gpu_mapping" in r.keys() else None))
     except Exception:
         return 0
 
@@ -2147,30 +2147,72 @@ def _gpu_pick_order(free: list, prefer_model: str) -> list:
     rest = [g for g in free if g.get("model") != prefer_model]
     return want + rest
 
+def _parse_gpu_mappings(gmap) -> list:
+    """gpu_mapping persistido: string simple (1 GPU) o lista JSON (N GPUs)."""
+    import json as _json
+    s = str(gmap or "").strip()
+    if not s:
+        return []
+    if s.startswith("["):
+        try:
+            val = _json.loads(s)
+            if isinstance(val, list):
+                return [str(x) for x in val if str(x or "").strip()]
+        except ValueError:
+            pass
+    return [s]
+
+def _store_gpu_mappings(mappings: list) -> str:
+    """Serializa un claim de GPUs: simple si es 1 (compat), JSON si son N."""
+    import json as _json
+    if not mappings:
+        return ""
+    if len(mappings) == 1:
+        return str(mappings[0])
+    return _json.dumps([str(x) for x in mappings])
+
 async def _claim_free_gpu(prefer_model: str = "", node_id: str = "") -> dict:
+    got = await _claim_free_gpus(1, prefer_model, node_id)
+    return got[0]
+
+async def _claim_free_gpus(count: int, prefer_model: str = "", node_id: str = "") -> list:
+    """Claim all-or-nothing de N GPUs: si la k-ésima falla, libera las k-1 y 409."""
+    count = max(1, int(count))
     if not node_id:
         raise HTTPException(500, "_claim_free_gpu requiere node_id")
     drv = _driver_for_node(node_id)
+    claimed: list = []
     try:
-        result = await drv.claim_gpu(prefer_model)
         health = await _gpu_health(node_id)
-        g = result.get("gpu", {})
-        g["dead"] = health.get(g.get("addr", ""), {}).get("alive", True) is False
-        if g.get("dead"):
-            await drv.release_gpu(result["mapping_id"])
-            raise HTTPException(409, "la GPU seleccionada está eléctricamente muerta")
-        return result
+        avoid: set = set()
+        for _ in range(count):
+            result = await drv.claim_gpu(prefer_model, avoid_addrs=avoid or None)
+            g = result.get("gpu", {})
+            g["dead"] = health.get(g.get("addr", ""), {}).get("alive", True) is False
+            if g.get("dead"):
+                await drv.release_gpu(result["mapping_id"])
+                raise HTTPException(409, "la GPU seleccionada está eléctricamente muerta")
+            claimed.append(result)
+            if g.get("addr"):
+                avoid.add(g["addr"])
+        return claimed
     except drivers.DriverError as e:
+        for res in claimed:
+            try:
+                await drv.release_gpu(res["mapping_id"])
+            except drivers.DriverError:
+                pass
         raise HTTPException(e.status_code, e.detail)
 
-async def _release_gpu(mapping_id: str, node_id: str = ""):
+async def _release_gpu(mapping_id, node_id: str = ""):
     if not node_id:
         raise HTTPException(500, "_release_gpu requiere node_id")
     drv = _driver_for_node(node_id)
-    try:
-        await drv.release_gpu(mapping_id)
-    except drivers.DriverError:
-        pass
+    for mid in _parse_gpu_mappings(mapping_id):
+        try:
+            await drv.release_gpu(mid)
+        except drivers.DriverError:
+            pass
 
 async def _ai_gpu_detach_for_stop(vmid: int, node_id: str) -> str:
     if not node_id:
@@ -2178,50 +2220,66 @@ async def _ai_gpu_detach_for_stop(vmid: int, node_id: str) -> str:
     drv = _driver_for_node(node_id)
     cfgs = await drv._all_qemu_configs()
     cfg = cfgs.get(str(vmid)) or cfgs.get(vmid) or {}
-    map_id = ""
+    map_ids: list = []
     for k, v in cfg.items():
         if str(k).startswith("hostpci") and "mapping=" in str(v):
-            map_id = str(v).split("mapping=")[1].split(",")[0]
-            break
-    if not map_id:
+            map_ids.append(str(v).split("mapping=")[1].split(",")[0])
+    if not map_ids:
         return ""
-    deleted = await drv.delete_pci_mapping(map_id)
-    if not deleted:
-        raise RuntimeError(f"mapping {map_id} sigue retenido tras el stop")
-    return map_id
+    for map_id in map_ids:
+        deleted = await drv.delete_pci_mapping(map_id)
+        if not deleted:
+            raise RuntimeError(f"mapping {map_id} sigue retenido tras el stop")
+    return ",".join(map_ids)
 
-async def _ai_gpu_reattach_for_start(vmid: int, node_id: str, prefer_model: str = "") -> str:
+async def _ai_gpu_reattach_for_start(vmid: int, node_id: str, prefer_model: str = "",
+                                     want: int = 1) -> str:
+    """Re-anexa las GPUs de un endpoint AI detenido.
+
+    want: cuántas GPUs debe terminar teniendo la VM (multi-GPU: N). Reaprovecha
+    los mappings previos que sigan libres (en su mismo slot hostpci<i>) y pide
+    nuevos para el faltante; sin esto un stop/start de una VM multi-GPU pierde
+    la segunda GPU."""
     drv = _driver_for_node(node_id)
     cfgs = await drv._all_qemu_configs()
     cfg = cfgs.get(str(vmid)) or cfgs.get(vmid) or {}
-    has_hostpci = any(str(k).startswith("hostpci") for k in cfg.keys())
-    if not has_hostpci:
+    slots = sorted((int(str(k)[7:]), str(v)) for k, v in cfg.items()
+                   if str(k).startswith("hostpci") and str(k)[7:].isdigit())
+    if not slots and int(want) <= 0:
         return ""
-    ref = ""
-    for k, v in cfg.items():
-        if str(k).startswith("hostpci") and "mapping=" in str(v):
-            ref = str(v).split("mapping=")[1].split(",")[0]
-            break
-    if ref:
-        maps = await drv._pci_mappings()
-        if ref in maps:
-            owned_by_other = False
-            for other_id, other_cfg in cfgs.items():
-                if str(other_id) == str(vmid):
-                    continue
-                for k2, v2 in other_cfg.items():
-                    if str(k2).startswith("hostpci") and f"mapping={ref}" in str(v2):
-                        owned_by_other = True
-                        break
-                if owned_by_other:
-                    break
-            if not owned_by_other:
-                await drv.set_qemu_config(vmid, {"hostpci0": f"mapping={ref},rombar=0"})
-                return ref
-    result = await _claim_free_gpu(prefer_model, node_id)
-    mid = result["mapping_id"]
-    await drv.set_qemu_config(vmid, {"hostpci0": f"mapping={mid},rombar=0"})
-    return mid
+    mappings = await drv._pci_mappings()
+    owned_refs = set()
+    for other_id, other_cfg in cfgs.items():
+        if str(other_id) == str(vmid):
+            continue
+        for k2, v2 in other_cfg.items():
+            if str(k2).startswith("hostpci") and "mapping=" in str(v2):
+                owned_refs.add(str(v2).split("mapping=")[1].split(",")[0])
+    result_slots: dict = {}
+    kept: list = []
+    for slot, v in slots:
+        if "mapping=" not in str(v):
+            continue
+        ref = str(v).split("mapping=")[1].split(",")[0]
+        if ref in mappings and ref not in owned_refs and ref not in kept:
+            kept.append(ref)
+            result_slots[slot] = ref
+    want = max(0, int(want))
+    needed = max(0, want - len(kept))
+    if needed:
+        claimed = await _claim_free_gpus(needed, prefer_model, node_id)
+        # Slots "roto" (mapping viejo ya no válido) primero: se sobreescriben
+        # y no queda una ref stale en la config de la VM.
+        broken_slots = [s for s, _ in slots if s not in result_slots]
+        for res in claimed:
+            slot = next((s for s in broken_slots if s not in result_slots), None)
+            if slot is None:
+                slot = next(s for s in range(64) if s not in result_slots)
+            result_slots[slot] = res["mapping_id"]
+            kept.append(res["mapping_id"])
+    for slot, ref in result_slots.items():
+        await drv.set_qemu_config(vmid, {f"hostpci{slot}": f"mapping={ref},rombar=0"})
+    return _store_gpu_mappings(kept)
 
 VM_TEMPLATES = {
     "ubuntu-24.04": {
@@ -2262,18 +2320,30 @@ VM_TEMPLATES = {
     },
 }
 
+# Máximo de GPUs por VM manual (POST /vm con gpu=N). Las AI-endpoints usan su
+# propio tope (ai_endpoints.MAX_IMAGE_GPUS).
+MAX_MANUAL_VM_GPUS = 4
+
 class VMCreate(BaseModel):
     cpu: StrictInt = 1
     ram_gb: StrictInt = 2
     disk_gb: StrictInt = 10
     name: str = ""
     image: str = TEMPLATE
-    gpu: bool = False
+    gpu: int = 0
     gpu_model: str = ""
     interruptible: bool = False
     template: str = "ubuntu-24.04"
     min_compute_cap: str | float | int = ""
     ssh_keys: Optional[list[str] | str] = None
+
+    @field_validator("gpu", mode="before")
+    @classmethod
+    def _coerce_gpu(cls, v):
+        # Retrocompatible: gpu=True/False siguen siendo válidos (1/0 GPUs).
+        if isinstance(v, bool):
+            return 1 if v else 0
+        return v
 
 class ServiceCreate(BaseModel):
     name: str
@@ -5062,9 +5132,10 @@ async def _create_qemu_gpu_vm(vmid: int, client: dict, body: VMCreate,
         "cores": str(body.cpu), "memory": str(body.ram_gb * 1024), "cpu": "host",
     }
     wait_cfg = {"cores": str(body.cpu), "memory": str(body.ram_gb * 1024)}
-    if mapping_id:
-        gpu_data["hostpci0"] = f"mapping={mapping_id},rombar=0"
-        wait_cfg["hostpci0"] = f"mapping={mapping_id}"
+    _gpu_maps = _parse_gpu_mappings(mapping_id)
+    for _i, _mid in enumerate(_gpu_maps):
+        gpu_data[f"hostpci{_i}"] = f"mapping={_mid},rombar=0"
+        wait_cfg[f"hostpci{_i}"] = f"mapping={_mid}"
     try:
         await drv.configure_qemu(vmid, gpu_data)
         await drv.wait_config(vmid, wait_cfg)
@@ -5222,8 +5293,8 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
             raise HTTPException(422, "tu clave SSH configurada es inválida y las VMs con "
                                      "GPU la rechazan: corrígela en Configuración → Mis "
                                      "claves SSH antes de crear")
-    est = vm_hourly_cost(body.cpu, body.ram_gb * 1024, body.disk_gb, gpu=1 if is_gpu else 0,
-                         gpu_model=body.gpu_model or "")
+    est = vm_hourly_cost(body.cpu, body.ram_gb * 1024, body.disk_gb,
+                         gpu=body.gpu, gpu_model=body.gpu_model or "")
     if not _dup_recent and _user_credits(client["id"]) < est:
         raise HTTPException(402, f"créditos insuficientes para crear una VM que cuesta "
                                   f"~{est:.2f} cr/h (saldo {_user_credits(client['id']):.2f}). Pedí un top-up al admin.")
@@ -5238,10 +5309,13 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
     mapping_id = None
     gpu_model = None
     if is_gpu:
+        if body.gpu > MAX_MANUAL_VM_GPUS:
+            raise HTTPException(400, f"gpu={body.gpu} excede el máximo por VM "
+                                     f"({MAX_MANUAL_VM_GPUS})")
         try:
-            claimed = await _claim_free_gpu(body.gpu_model or "", node_id=node["id"])
-            mapping_id = claimed["mapping_id"]
-            gpu_model = claimed["gpu"].get("model") or body.gpu_model or None
+            claimed = await _claim_free_gpus(body.gpu, body.gpu_model or "", node_id=node["id"])
+            mapping_id = _store_gpu_mappings([r["mapping_id"] for r in claimed])
+            gpu_model = claimed[0]["gpu"].get("model") or body.gpu_model or None
         except HTTPException:
             raise
 
@@ -5292,12 +5366,12 @@ async def create_vm(client: dict = Depends(current_client), body: VMCreate = VMC
                     (client["id"],)).fetchall()
                 existing_cost = sum(
                     vm_hourly_cost(v["cpu"], v["ram_mb"], v["disk_gb"],
-                                   1 if v["gpu_mapping"] else 0,
+                                   len(_parse_gpu_mappings(v["gpu_mapping"])),
                                    v["gpu_model"] if v["gpu_model"] else "")
                     for v in live_vms
                 )
                 new_vm_cost = vm_hourly_cost(body.cpu, body.ram_gb*1024, body.disk_gb,
-                                             1 if is_gpu else 0, body.gpu_model or "")
+                                             body.gpu, body.gpu_model or "")
                 total_cost = existing_cost + new_vm_cost
                 if user_credits < total_cost:
                     quota_error = f"créditos insuficientes ({user_credits:.2f} < {total_cost:.2f} cr/h necesarios para todas tus VMs)"

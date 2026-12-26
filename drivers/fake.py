@@ -138,7 +138,7 @@ class FakeDriver:
         self.calls.append(("free_gpus",))
         return [g for g in self._gpus if g["in_use_by"] is None]
 
-    async def claim_gpu(self, prefer_model: str = "") -> dict:
+    async def claim_gpu(self, prefer_model: str = "", avoid_addrs: set | None = None) -> dict:
         self.calls.append(("claim_gpu", prefer_model))
         free = [g for g in self._gpus if g["in_use_by"] is None]
         if prefer_model:

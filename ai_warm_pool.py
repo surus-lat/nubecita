@@ -117,6 +117,9 @@ async def _maintain() -> None:
         spec = registry.get(image_id)
         if spec is None or not spec.gpu:
             continue
+        if int(spec.gpu) != 1:
+            # Multi-GPU: el warm pool solo gestiona VMs de 1 GPU (claim único).
+            continue
         with m.db() as c:
             ready = c.execute("SELECT COUNT(*) n FROM ai_warm_pool "
                               "WHERE image_id=? AND status='ready'", (image_id,)).fetchone()["n"]
@@ -229,6 +232,9 @@ async def try_adopt(client: dict, endpoint_id: str, spec: ai_spec.ImageSpec,
         return False
     aib = _aib()
     image_id = spec.id
+    if int(getattr(spec, "gpu", 0) or 0) != 1:
+        # Multi-GPU: nunca adopta VMs del warm pool (que reclaman 1 GPU).
+        return False
     gpu_model = spec.gpu_model or ""
 
     try:

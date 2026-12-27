@@ -1307,7 +1307,21 @@ def _resolve_client_row(c, tok: str):
             return row, "api", token_meta
     return None, None, None
 
-def current_client(authorization: str = Header(default="")) -> dict:
+def _synthetic_admin_client(tok: str) -> dict:
+    """NUBECITA-SPA: cliente sintético para la sesión web de admin (token ==
+    ADMIN_TOKEN) SIN header X-Nubecita-As-Client. No hay fila en users: las
+    cuotas van en 0 y los empty states del frontend cubren la vista.
+    El header solo se honra para ADMIN_TOKEN; para tokens de client se
+    ignora (sin escalada de privilegios)."""
+    return {"username": "admin", "id": "admin", "role": "admin",
+            "password_hash": None, "cpu_quota": 0, "ram_quota_mb": 0,
+            "disk_quota_gb": 0, "max_vms": 0, "max_containers": 0,
+            "ssh_key": "", "ssh_private_key": "", "subnet": None,
+            "credits": 0.0, "created_at": None,
+            "token_hash": _hash(tok), "token_kind": "web"}
+
+def current_client(authorization: str = Header(default=""),
+                   x_nubecita_as_client: str = Header(default="")) -> dict:
     if not authorization.startswith("Bearer "):
         raise HTTPException(401, "missing Bearer token")
     tok = authorization[7:]
@@ -1318,6 +1332,16 @@ def current_client(authorization: str = Header(default="")) -> dict:
                         WHERE username=? AND token_hash=?
                         AND (last_used_at IS NULL OR last_used_at < datetime('now', '-60 seconds'))""",
                       (row["username"], _hash(tok)))
+        if not row and tok == ADMIN_TOKEN:
+            # NUBECITA-SPA: la sesión web de admin también usa scope cliente.
+            uname = (x_nubecita_as_client or "").strip()
+            if uname:
+                row = c.execute("SELECT * FROM users WHERE username=?", (uname,)).fetchone()
+                if not row:
+                    raise HTTPException(404, f"X-Nubecita-As-Client: el usuario «{uname}» no existe")
+                kind, token_meta = "web", None
+            else:
+                return _synthetic_admin_client(tok)
     if not row:
         raise HTTPException(401, "invalid client token")
     d = dict(row)

@@ -1287,7 +1287,14 @@ async def _create_impl(body: EndpointCreate, client: dict):
     except Exception as e:
         detail = getattr(e, "detail", None) or str(e)
         status_code = getattr(e, "status_code", 500)
-        log.exception("AI endpoint %s: no se pudo crear la VM", endpoint_id)
+        if status_code < 500:
+            # 4xx de rutina (cuota/créditos/scope/validación): el rechazo se
+            # devuelve bien al cliente — no ensuciar el journal con traceback
+            # (F-071). Los 5xx sí se loguean completos.
+            log.info("AI endpoint %s: create rechazado (%s): %s",
+                     endpoint_id, status_code, str(detail)[:200])
+        else:
+            log.exception("AI endpoint %s: no se pudo crear la VM", endpoint_id)
         with m.db() as c:
             if not vmid:
                 c.execute("DELETE FROM ai_endpoints WHERE id=?", (endpoint_id,))

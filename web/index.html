@@ -63,7 +63,7 @@ tr.rowdead td:first-child b{font-weight:400;text-decoration:line-through}
 .pill::before{content:"";display:inline-block;width:6px;height:6px;border-radius:50%;margin-right:6px;background:currentColor;vertical-align:1px}
 .pill.running{background:#d9ebe6;color:var(--ok)}
 .pill.stopped{background:#f4e6c6;color:var(--warn)}
-.pill.deleted,.pill.absent{background:#f3ddd5;color:var(--bad)}
+.pill.deleted,.pill.absent,.pill.failed{background:#f3ddd5;color:var(--bad)}
 .pill.paused{background:#f4e6c6;color:var(--warn);animation:blink 1.2s ease-in-out infinite}
 .pill.pending,.pill.other,.pill.unknown{background:var(--panel3);color:var(--mut)}
 .pill.drift{background:#f4e6c6;color:var(--warn);margin-left:6px}
@@ -555,7 +555,7 @@ const entry={};entry.p=api(path,opts&&opts.method,opts&&opts.body,opts&&opts.rol
 .catch(err=>{if(_cache.get(path)===entry)_cache.delete(path);throw err;});_cache.set(path,entry);return entry.p;}
 function cacheBust(prefix){for(const k of _cache.keys())if(k.startsWith(prefix))_cache.delete(k);}
 
-const NC_STAT=["running","stopped","deleted","absent","provisioning","deleting","paused"];const STAT_TEXT={"paused":"Pausada: la máquina donde corre la está usando su dueño; vuelve sola"};customElements.define("nc-pill",class extends HTMLElement{static get observedAttributes(){return ["status"];}
+const NC_STAT=["running","stopped","deleted","absent","provisioning","deleting","paused","failed"];const STAT_TEXT={"paused":"Pausada: la máquina donde corre la está usando su dueño; vuelve sola","failed":"Falló: no arrancó o terminó con error; reintentá o creá otra"};customElements.define("nc-pill",class extends HTMLElement{static get observedAttributes(){return ["status"];}
 connectedCallback(){this._draw();}
 attributeChangedCallback(){this._draw();}
 _draw(){const st=this.getAttribute("status")||"";const k=NC_STAT.includes(st)?st:"other";const txt=STAT_TEXT[st]||st||"unknown";this.innerHTML=`<span class="pill ${k}" title="${esc(txt)}">${esc(st||"unknown")}</span>`;}});customElements.define("nc-quota-bar",class extends HTMLElement{static get observedAttributes(){return ["used","quota"];}

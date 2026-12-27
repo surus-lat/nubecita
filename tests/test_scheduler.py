@@ -47,13 +47,13 @@ try:
 except NoNodeAvailable as e:
     check("503 sin nodos operativos", e.status_code == 503)
 
-# 5. capacidad: mismo mensaje que el _capacity_check historico con un nodo
+# 5. capacidad: mensaje user-facing sin id de nodo
 try:
     schedule([cand(node("pve-1", cpu=4), assigned={"cpu": 3, "ram_mb": 0, "disk_gb": 0})], R)
     check("409 sin capacidad", False)
 except NoNodeAvailable as e:
     check("409 sin capacidad, mensaje compatible",
-          e.status_code == 409 and e.detail == "sin capacidad CPU en el nodo pve-1")
+          e.status_code == 409 and e.detail == "sin capacidad CPU")
 
 # 6. balanceo: elige el menos ocupado
 a = cand(node("a", 16, 65536, 500), assigned={"cpu": 12, "ram_mb": 8000, "disk_gb": 10})

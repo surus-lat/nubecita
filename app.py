@@ -2502,7 +2502,7 @@ def react_island():
     from fastapi.responses import Response, FileResponse
     p = os.path.join(WEB_DIR, "react-island.js")
     if not os.path.exists(p):
-        raise HTTPException(404, "island no deployada")
+        raise HTTPException(404, "wizard React no disponible en este deploy")
     return FileResponse(p, media_type="application/javascript")
 
 _BUILD_INFO = pathlib.Path(__file__).resolve().parent / "BUILD_INFO"

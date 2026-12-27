@@ -31,7 +31,9 @@ _TMP = tempfile.mkdtemp(prefix="nubecita_hpc_e2e_")
 os.environ["CLOUD_DOMAIN"] = "cloud.test.invalid"
 os.environ["CLOUDAPI_DB"] = os.path.join(_TMP, "cloud.db")
 os.environ["FEDERATION_DB"] = os.path.join(_TMP, "federation.db")
-os.environ.setdefault("NUBECITA_AI_IMAGE_REGISTRY", os.path.join(_TMP, "reg"))
+# Registro propio y vacío: si esta suite se importa junto a la de AI
+# endpoints, no debe pisar el manifiesto temporal que esa suite ya preparó.
+os.environ["NUBECITA_AI_IMAGE_REGISTRY"] = os.path.join(_TMP, "ai-registry")
 os.makedirs(os.environ["NUBECITA_AI_IMAGE_REGISTRY"], exist_ok=True)
 with open(os.path.join(os.environ["NUBECITA_AI_IMAGE_REGISTRY"],
                        "manifest.json"), "w", encoding="utf-8") as f:

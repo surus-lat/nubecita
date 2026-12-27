@@ -74,9 +74,9 @@ def hard_filter(c: Candidate, req: Request) -> Optional[str]:
     for key, cap_col, label in _CAP_FIELDS:
         cap = n.get(cap_col)
         if cap is not None and (c.assigned.get(key) or 0) + _want(req, key) > cap:
-            return f"sin capacidad {label} en el nodo {n.get('id')}"
+            return f"sin capacidad {label}"
     if req.gpu and c.free_gpus is not None and c.free_gpus < 1:
-        return f"sin GPU libre en el nodo {n.get('id')}"
+        return "sin GPU libre"
     if req.gpu and req.min_compute_cap:
         node_cc = _parse_cc(str(c.labels.get("gpu_compute_cap") or ""))
         need_cc = _parse_cc(req.min_compute_cap)
@@ -118,10 +118,10 @@ def schedule(cands: Iterable[Candidate], req: Request) -> Decision:
                        if c.node.get("status") == "online" and c.implemented]
         if not operational:
             raise NoNodeAvailable(503, "no hay nodos operativos en el cloud", rejected)
-        # Mismo mensaje que el _capacity_check historico cuando hay un solo nodo
-        detail = rejected[0][1] if len(rejected) == 1 else (
-            "ningun nodo tiene lugar para este pedido: "
-            + "; ".join(f"{nid}: {why}" for nid, why in rejected))
+        # Motivos deduplicados y SIN ids de nodo: el detalle es user-facing.
+        whys = sorted({why for _, why in rejected})
+        detail = whys[0] if len(whys) == 1 else (
+            "ningun nodo tiene lugar para este pedido: " + "; ".join(whys))
         raise NoNodeAvailable(409, detail, rejected)
     best = min(ok, key=lambda c: score(c, req))
     return Decision(node=best.node, rejected=rejected, score=score(best, req))

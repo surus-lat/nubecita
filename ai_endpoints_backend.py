@@ -31,6 +31,18 @@ ARTIFACT_TTL_SECONDS = int(os.environ.get("NUBECITA_AI_ARTIFACT_TTL", "14400"))
 DEFAULT_AUTOSTOP_MINUTES = int(os.environ.get("NUBECITA_AI_AUTOSTOP_MINUTES", "15"))
 AI_PUBLIC_DOMAIN = os.environ.get("AI_PUBLIC_DOMAIN", "nubecita.lat")
 
+# Headers del cliente que NUNCA se forward-an al engine de un AI endpoint:
+# los que ya se filtraban (host/authorization/cookie/x-api-key/content-length
+# + x-forwarded-*) más hop-by-hop/internos y los x-nubecita-* (incluida la
+# inyección propia x-nubecita-ai-endpoint, que desde nubecita-routing se
+# eliminó: la selección es por `model` y ningún consumidor aguas la usa;
+# los engines la ignoran igual).
+_DROP_REQUEST_HEADERS = {
+    "host", "authorization", "cookie", "x-api-key", "content-length",
+    "connection", "keep-alive", "te", "trailer",
+    "transfer-encoding", "upgrade",
+}
+
 _m = None
 
 router = APIRouter(tags=["ai-endpoints"])
@@ -727,6 +739,74 @@ async def proxy_endpoint(path: str, request: Request):
 async def proxy_endpoint_legacy(path: str, request: Request):
     return await _proxy(path, request)
 
+def _endpoint_model_alias(row: dict) -> str:
+    """model_alias declarado en engine_params (string), o "" si no hay."""
+    try:
+        params = json.loads(row.get("engine_params") or "{}")
+    except Exception:
+        return ""
+    if not isinstance(params, dict):
+        return ""
+    return str(params.get("model_alias") or "")
+
+
+def _find_endpoint_by_model(c, sel: str):
+    """Routing determinista de `model` → fila de endpoint (o ambigüedad).
+
+    Prioridad documentada (nubecita-routing, 2026-12-27):
+      (1) identificador exacto: `name` del endpoint o su `id`;
+      (2) la columna `model` del endpoint;
+      (3) engine_params.model_alias.
+    Gana el primer nivel con matches; si en un nivel matchea MÁS de una
+    fila, devuelve (None, True) y el llamador responde 409
+    model_ambiguous — nada de fetchone silencioso. Devuelve (row|None, bool).
+    """
+    sel = (sel or "").strip()
+    if not sel:
+        return None, False
+    rows = [dict(r) for r in c.execute(
+        "SELECT * FROM ai_endpoints WHERE status != 'deleted'",).fetchall()]
+    tiers = (
+        lambda r: sel in (r["id"], r["name"]),
+        lambda r: (r.get("model") or "") == sel,
+        lambda r: _endpoint_model_alias(r) == sel,
+    )
+    for test in tiers:
+        matches = [r for r in rows if test(r)]
+        if matches:
+            if len(matches) > 1:
+                return None, True
+            return matches[0], False
+    return None, False
+
+
+def _assert_identifiers_free(c, *, name: str, model: str, alias: str,
+                             exclude_id: str = "") -> None:
+    """No-duplicados a nivel de app: name/model/model_alias únicos entre
+    endpoints con status != 'deleted'. Se chequea DENTRO de la transacción
+    del llamador (no hay índice UNIQUE: con soft-delete un índice único
+    parcial es riesgoso). 409 con mensaje claro si hay colisión."""
+    rows = c.execute(
+        "SELECT id, name, model, engine_params FROM ai_endpoints "
+        "WHERE status != 'deleted'").fetchall()
+    for r in rows:
+        if exclude_id and r["id"] == exclude_id:
+            continue
+        others = {"name": r["name"] or "",
+                  "model": r["model"] or "",
+                  "model_alias": _endpoint_model_alias(dict(r))}
+        for field, value in (("name", name), ("model", model),
+                             ("model_alias", alias)):
+            mine = (value or "").strip()
+            if mine and mine == others[field].strip():
+                raise HTTPException(
+                    409,
+                    f"ya existe un AI endpoint (id={r['id']}) con "
+                    f"{field}={mine!r}; name y model deben ser únicos "
+                    "entre endpoints no eliminados",
+                )
+
+
 def _client_for_org(org: str) -> Optional[str]:
     m = _app()
     with m.db() as c:
@@ -927,18 +1007,37 @@ async def _proxy(path: str, request: Request):
     if not key:
         return _openai_error(401, "API key requerida", "authentication_error", "invalid_api_key")
 
-    sel_header = (request.headers.get("x-nubecita-ai-endpoint") or "").strip()
+    # nubecita-routing (2026-12-27): el header x-nubecita-ai-endpoint ya NO
+    # selecciona endpoint — se ignora (backward compat: una request con el
+    # header Y un model válido rutea igual). La selección es SOLO por el
+    # campo `model` del body JSON, con prioridad name/id > model > alias
+    # (_find_endpoint_by_model). Todo POST/PUT/PATCH con body debe ser un
+    # objeto JSON válido (las subidas multipart/octet-stream pasan sin
+    # validar JSON).
+    body = await request.body()
+    method = request.method.upper()
+    payload: Optional[dict] = None
     sel_model = ""
-    if not sel_header:
-        try:
-            _preview = await request.json()
-            if isinstance(_preview, dict):
-                sel_model = str(_preview.get("model") or "").strip()
-        except Exception:
-            sel_model = ""
+    if method in ("POST", "PUT", "PATCH") and body:
+        ctype = (request.headers.get("content-type") or "").lower()
+        if not (ctype.startswith("multipart/")
+                or ctype.startswith("application/octet-stream")):
+            try:
+                parsed = json.loads(body)
+            except Exception:
+                return _openai_error(
+                    400, "el body de la request debe ser un objeto JSON válido",
+                    "invalid_request_error", "invalid_json")
+            if not isinstance(parsed, dict):
+                return _openai_error(
+                    400, "el body de la request debe ser un objeto JSON",
+                    "invalid_request_error", "invalid_json")
+            payload = parsed
+            sel_model = str(parsed.get("model") or "").strip()
     key_h = ai_spec.hash_api_key(key)
     user_row = None
     row = None
+    ambiguous = False
     with m.db() as c:
         user_row = c.execute(
             "SELECT ut.scopes FROM user_tokens ut"
@@ -949,13 +1048,8 @@ async def _proxy(path: str, request: Request):
             (key_h,),
         ).fetchone()
         if user_row is not None:
-            sel = sel_header or sel_model
-            if sel:
-                row = c.execute(
-                    "SELECT * FROM ai_endpoints"
-                    " WHERE (id = ? OR name = ?) AND status != 'deleted'",
-                    (sel, sel),
-                ).fetchone()
+            if sel_model:
+                row, ambiguous = _find_endpoint_by_model(c, sel_model)
         else:
             row = c.execute(
                 "SELECT * FROM ai_endpoints WHERE api_key_hash = ? AND status != 'deleted'",
@@ -969,11 +1063,22 @@ async def _proxy(path: str, request: Request):
         if not isinstance(scopes, list) or "ai" not in scopes:
             return _openai_error(403, "El token de usuario no tiene el scope 'ai'",
                                  "permission_error", "scope_denied")
+        if not sel_model and method in ("POST", "PUT", "PATCH") and payload is not None:
+            return _openai_error(
+                400, "falta el campo model con el name (o id) del AI endpoint al que"
+                     " querés rutear; consultá GET /ai/v1/models para ver la lista",
+                "invalid_request_error", "model_required")
+        if ambiguous:
+            return _openai_error(
+                409, f"el model {sel_model!r} matchea más de un AI endpoint "
+                     "(name/model/alias); usá el name o id exacto para desambiguar",
+                "invalid_request_error", "model_ambiguous")
         if not row:
-            return _openai_error(404, "Endpoint AI no encontrado: pasá el header"
-                                      " x-nubecita-ai-endpoint o el campo model con el"
-                                      " id o nombre del endpoint",
-                                 "invalid_request_error", "endpoint_not_found")
+            return _openai_error(
+                404, "AI endpoint no encontrado: el model "
+                     f"{sel_model!r} no matchea el name, la columna model ni el"
+                     " alias de ningún endpoint",
+                "invalid_request_error", "endpoint_not_found")
     elif not row:
         return _openai_error(401, "API key inválida", "authentication_error", "invalid_api_key")
     row = dict(row)
@@ -1004,25 +1109,20 @@ async def _proxy(path: str, request: Request):
     if request.url.query:
         url += "?" + request.url.query
 
+    # nubecita-routing: se droppean headers hop-by-hop/internos y todos los
+    # x-nubecita-* (la inyección propia x-nubecita-ai-endpoint se eliminó:
+    # ningún consumidor aguas la usa y los engines la ignoran).
     forward_headers = {}
     for k, v in request.headers.items():
         lk = k.lower()
-        if lk in {"host", "authorization", "cookie", "x-api-key", "content-length"}:
-            continue
-        if lk.startswith("x-forwarded-"):
+        if lk in _DROP_REQUEST_HEADERS or lk.startswith("x-forwarded-") \
+                or lk.startswith("proxy-") or lk.startswith("x-nubecita-"):
             continue
         forward_headers[k] = v
-    forward_headers["x-nubecita-ai-endpoint"] = row["id"]
-    body = await request.body()
-    is_responses_post = suffix == "responses" and request.method.upper() == "POST"
-    payload = None
+    is_responses_post = suffix == "responses" and method == "POST"
     if is_responses_post:
-        try:
-            payload = json.loads(body or b"{}")
-            if not isinstance(payload, dict):
-                raise ValueError("body no es objeto")
-        except Exception:
-            return _openai_error(400, "JSON inválido para Responses", "invalid_request_error", "invalid_json")
+        # El parse/validación JSON ya ocurrió arriba (400 invalid_json).
+        payload = payload if payload is not None else {}
         if row["api"] != "responses" and payload.get("stream"):
             return _openai_error(
                 400,
@@ -1075,7 +1175,12 @@ async def _proxy(path: str, request: Request):
         chat_payload = _responses_to_chat_payload(
             payload, row["model"] or str(payload.get("model") or "local"),
         )
-        chat_url = f"http://127.0.0.1:{local_port}/v1/chat/completions"
+        # Fix nubecita-routing (502 determinista en /responses): el fallback
+        # a chat debe ir al MISMO destino que el probe nativo (base_url).
+        # Antes se usaba 127.0.0.1:{host_port}, que sólo existe en el caso
+        # de túnel; para endpoints con upstream_host (VM directa) siempre
+        # daba connection refused → 502.
+        chat_url = f"{base_url}/v1/chat/completions"
         try:
             upstream = await client.post(chat_url, json=chat_payload, headers=forward_headers)
         except Exception as e:
@@ -1188,6 +1293,12 @@ async def _create_impl(body: EndpointCreate, client: dict):
                          8 if spec.gpu else 1)
     try:
         with m.db() as c:
+            # nubecita-routing: no-duplicados de name/model/model_alias
+            # chequeado en la misma transacción que el INSERT (soft-delete:
+            # sin índice UNIQUE).
+            _assert_identifiers_free(
+                c, name=name, model=str(spec.model or ""),
+                alias=str((engine_params or {}).get("model_alias") or ""))
             c.execute(
                 """INSERT INTO ai_endpoints
                    (id, client_id, name, image_id, image, engine, model, api, port,
@@ -1201,6 +1312,8 @@ async def _create_impl(body: EndpointCreate, client: dict):
                  spec.gpu, spec.gpu_model, "", autostop, now, now,
                  json.dumps(engine_params) if engine_params else ""),
             )
+    except HTTPException:
+        raise
     except Exception as e:
         if "UNIQUE" in str(e):
             raise HTTPException(409, f"ya existe un AI endpoint llamado {name!r}")
@@ -1367,6 +1480,12 @@ async def _start_impl(endpoint_id: str, client: dict):
         return _serialize(row)
     if row["status"] != "stopped":
         raise HTTPException(409, f"no se puede arrancar un endpoint en estado {row['status']}")
+    # nubecita-routing: al (re)iniciar se re-verifican los no-duplicados por
+    # si la fila cambió o hay heredados en la DB (excluye al propio endpoint).
+    with _app().db() as c:
+        _assert_identifiers_free(
+            c, name=str(row.get("name") or ""), model=str(row.get("model") or ""),
+            alias=_endpoint_model_alias(row), exclude_id=row.get("id", ""))
     vmid = int(row["vmid"] or 0)
     node_id = str(row["node_id"] or "")
     host_port = int(row["host_port"] or 0)
@@ -1689,6 +1808,88 @@ def install(app_module) -> None:
                          methods=["GET"])
     router.add_api_route("/ai/images/{image_id}/bake", bake_delete_route,
                          methods=["DELETE"])
+
+    async def models_list_route(request: Request):
+        # nubecita-routing: GET /ai/v1/models devuelve el catálogo OpenAI-style
+        # de modelos ruteables. Tokens de usuario con scope 'ai' ven TODOS los
+        # endpoints no eliminados (se mantiene la semántica sin scoping por
+        # cliente que ya tenía el routing: cualquier token scope 'ai' rutea a
+        # cualquier endpoint); las endpoint-API-keys ven sólo su endpoint.
+        m = _app()
+        org = ""
+        for domain in {AI_PUBLIC_DOMAIN, getattr(m, "CLOUD_DOMAIN", "")}:
+            if not domain:
+                continue
+            org = ai_spec.endpoint_hostname(request.headers, domain)
+            if org:
+                break
+        if not org:
+            return _openai_error(404, "host inválido para AI endpoint",
+                                 "not_found_error", "host_not_found")
+        auth = request.headers.get("authorization") or ""
+        key = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+        if not key:
+            key = (request.headers.get("x-api-key") or "").strip()
+        if not key:
+            return _openai_error(401, "API key requerida",
+                                 "authentication_error", "invalid_api_key")
+        key_h = ai_spec.hash_api_key(key)
+        with m.db() as c:
+            user_row = c.execute(
+                "SELECT ut.scopes FROM user_tokens ut"
+                " JOIN users u ON u.username = ut.username"
+                " WHERE ut.token_hash = ?", (key_h,)).fetchone()
+            if user_row is not None:
+                try:
+                    scopes = json.loads(user_row["scopes"] or "[]")
+                except Exception:
+                    scopes = []
+                if not isinstance(scopes, list) or "ai" not in scopes:
+                    return _openai_error(
+                        403, "El token de usuario no tiene el scope 'ai'",
+                        "permission_error", "scope_denied")
+                rows = c.execute(
+                    "SELECT * FROM ai_endpoints WHERE status != 'deleted'"
+                    " ORDER BY created_at").fetchall()
+            else:
+                rows = c.execute(
+                    "SELECT * FROM ai_endpoints WHERE api_key_hash = ?"
+                    " AND status != 'deleted'", (key_h,)).fetchall()
+                if not rows:
+                    return _openai_error(401, "API key inválida",
+                                         "authentication_error", "invalid_api_key")
+        data = []
+        for r in rows:
+            r = dict(r)
+            routable = []
+            for cand in (r["name"], r.get("model") or "",
+                         _endpoint_model_alias(r)):
+                cand = (cand or "").strip()
+                if cand and cand not in routable:
+                    routable.append(cand)
+            data.append({
+                "id": r["name"],
+                "object": "model",
+                "created": int(r["created_at"] or 0),
+                "owned_by": r["client_id"],
+                "nubecita_endpoint_id": r["id"],
+                "model": r.get("model") or "",
+                "api": r.get("api") or "",
+                "status": r.get("status") or "",
+                "routable_as": routable,
+            })
+        return {"object": "list", "data": data}
+
+    router.add_api_route("/ai/v1/models", models_list_route, methods=["GET"])
+    # FastAPI matchea en orden de registro: la ruta /ai/v1/models debe quedar
+    # ANTES del catch-all /ai/v1/{path:path} (si no, _proxy se la come y
+    # responde 404 endpoint_not_found).
+    _models_route = router.routes[-1]
+    router.routes.remove(_models_route)
+    _idx = next(i for i, r in enumerate(router.routes)
+                if getattr(r, "path", "") == "/ai/v1/{path:path}")
+    router.routes.insert(_idx, _models_route)
+
     m.app.include_router(router)
     m.app.include_router(agent_router, prefix="/agent")
 

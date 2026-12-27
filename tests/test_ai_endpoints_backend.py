@@ -207,6 +207,9 @@ class AIEndpointsBackendTest(unittest.TestCase):
         app.app.dependency_overrides.clear()
 
     def setUp(self):
+        # Otras suites pueden cambiar el manifiesto global al importarse.
+        # Cada test vuelve a fijar el registro aislado de esta suite.
+        os.environ["NUBECITA_AI_IMAGE_REGISTRY"] = _REGISTRY
         self.driver.calls = []
         self.driver.instances = {}
         self.driver.deleted = []
@@ -214,6 +217,38 @@ class AIEndpointsBackendTest(unittest.TestCase):
             c.execute("DELETE FROM ai_endpoints")
             c.execute("DELETE FROM resources WHERE kind IN ('ai_endpoint','vm')")
             c.execute("DELETE FROM credit_billing WHERE ref_key LIKE 'ai_endpoint:%' OR ref_key LIKE 'vm:%'")
+
+    def _use_client(self, username):
+        """Cambia el cliente autenticado y restaura acme al terminar el test."""
+        app.app.dependency_overrides[app.current_client] = lambda: {
+            "id": username,
+            "username": username,
+            "role": "client",
+            "max_containers": 10,
+            "cpu_quota": 100,
+            "ram_quota_mb": 100000,
+            "disk_quota_gb": 1000,
+        }
+
+        def _restore():
+            app.app.dependency_overrides[app.current_client] = lambda: {
+                "id": "acme",
+                "username": "acme",
+                "role": "client",
+                "max_containers": 10,
+                "cpu_quota": 100,
+                "ram_quota_mb": 100000,
+                "disk_quota_gb": 1000,
+            }
+        self.addCleanup(_restore)
+
+    def _create(self, name, visibility=None):
+        body = {"image_id": "llama-demo", "name": name}
+        if visibility is not None:
+            body["visibility"] = visibility
+        r = self.client.post("/ai/endpoints", json=body)
+        self.assertEqual(r.status_code, 201, r.text)
+        return r.json()
 
     def test_images_and_crud(self):
         r = self.client.get("/ai/images")
@@ -226,6 +261,9 @@ class AIEndpointsBackendTest(unittest.TestCase):
         self.assertEqual(body["url"], "https://cloud.test.invalid/ai/v1")
         self.assertNotIn("api_key", body)  # 22/12: el alta ya no genera API key
         self.assertEqual(body["status"], "running")
+        self.assertEqual(body["visibility"], "private")
+        self.assertTrue(body["is_owner"])
+        self.assertTrue(body["can_manage"])
         endpoint_id = body["id"]
 
         r = self.client.get("/ai/endpoints")
@@ -281,14 +319,20 @@ class AIEndpointsBackendTest(unittest.TestCase):
         return tok
 
     def test_proxy_con_token_usuario_scope_ai(self):
-        r = self.client.post("/ai/endpoints", json={"image_id": "llama-demo", "name": "usertok"})
+        # El token de usuario autentica como aitok-ai: su endpoint privado
+        # propio sigue siendo usable sin necesidad de compartirlo.
+        self._use_client("aitok-ai")
+        r = self.client.post("/ai/endpoints", json={
+            "image_id": "llama-demo", "name": "usertok",
+        })
         self.assertEqual(r.status_code, 201, r.text)
         ep_id = r.json()["id"]
         self.assertNotIn("api_key", r.json())
         tok = self._user_token("aitok-ai", ["ai", "read"])
         r = self.client.post(
             "/ai/proxy/v1/responses",
-            headers={"host": "acme.cloud.test.invalid", "authorization": "Bearer " + tok,
+            headers={"host": "aitok-ai.cloud.test.invalid",
+                     "authorization": "Bearer " + tok,
                      "x-nubecita-ai-endpoint": ep_id},
             json={"input": "hola"},
         )
@@ -296,6 +340,142 @@ class AIEndpointsBackendTest(unittest.TestCase):
         # que sin backend real responde 503 node_unavailable.
         self.assertEqual(r.status_code, 503, r.text)
         self.assertEqual(r.json()["error"]["code"], "node_unavailable")
+
+    def test_endpoint_privado_no_se_ve_ni_usa_desde_otro_usuario(self):
+        ep = self._create("privado")
+        self._use_client("alice")
+        r = self.client.get("/ai/endpoints")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["endpoints"], [])
+        r = self.client.get(f"/ai/endpoints/{ep['id']}")
+        self.assertEqual(r.status_code, 404, r.text)
+
+        tok = self._user_token("alice", ["ai"])
+        r = self.client.post(
+            "/ai/proxy/v1/responses",
+            headers={"host": "alice.cloud.test.invalid",
+                     "authorization": "Bearer " + tok,
+                     "x-nubecita-ai-endpoint": ep["id"]},
+            json={"input": "hola"},
+        )
+        self.assertEqual(r.status_code, 404, r.text)
+        self.assertEqual(r.json()["error"]["code"], "endpoint_not_found")
+
+    def test_endpoint_publico_se_ve_y_usa_desde_otro_usuario(self):
+        ep = self._create("publico", visibility="public")
+        self.assertEqual(ep["visibility"], "public")
+        self._use_client("alice")
+        r = self.client.get("/ai/endpoints")
+        self.assertEqual(r.status_code, 200, r.text)
+        body = r.json()["endpoints"]
+        self.assertEqual([x["id"] for x in body], [ep["id"]])
+        self.assertFalse(body[0]["is_owner"])
+        self.assertFalse(body[0]["can_manage"])
+        self.assertEqual(body[0]["owner"], "acme")
+
+        r = self.client.get(f"/ai/endpoints/{ep['id']}")
+        self.assertEqual(r.status_code, 200, r.text)
+
+        tok = self._user_token("alice", ["ai"])
+        r = self.client.post(
+            "/ai/proxy/v1/responses",
+            headers={"host": "alice.cloud.test.invalid",
+                     "authorization": "Bearer " + tok,
+                     "x-nubecita-ai-endpoint": ep["id"]},
+            json={"input": "hola"},
+        )
+        # Pasó la autorización de uso compartido: sólo falta el túnel real.
+        self.assertEqual(r.status_code, 503, r.text)
+        self.assertEqual(r.json()["error"]["code"], "node_unavailable")
+
+    def test_visibilidad_editable_por_el_dueno_y_revocable(self):
+        ep = self._create("cambia")
+        r = self.client.patch(
+            f"/ai/endpoints/{ep['id']}", json={"visibility": "public"},
+        )
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["visibility"], "public")
+
+        self._use_client("alice")
+        r = self.client.get(f"/ai/endpoints/{ep['id']}")
+        self.assertEqual(r.status_code, 200, r.text)
+        # Un endpoint público es usable, pero no administrable por otros.
+        r = self.client.patch(
+            f"/ai/endpoints/{ep['id']}", json={"visibility": "private"},
+        )
+        self.assertEqual(r.status_code, 404, r.text)
+
+        self._use_client("acme")
+        r = self.client.patch(
+            f"/ai/endpoints/{ep['id']}", json={"visibility": "private"},
+        )
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["visibility"], "private")
+
+        self._use_client("alice")
+        r = self.client.get(f"/ai/endpoints/{ep['id']}")
+        self.assertEqual(r.status_code, 404, r.text)
+        tok = self._user_token("alice", ["ai"])
+        r = self.client.post(
+            "/ai/proxy/v1/responses",
+            headers={"host": "alice.cloud.test.invalid",
+                     "authorization": "Bearer " + tok,
+                     "x-nubecita-ai-endpoint": ep["id"]},
+            json={"input": "hola"},
+        )
+        self.assertEqual(r.status_code, 404, r.text)
+        self.assertEqual(r.json()["error"]["code"], "endpoint_not_found")
+
+    def test_admin_puede_ver_y_editar_visibilidad_ajena(self):
+        ep = self._create("ajeno-admin")
+        # Registra la restauración del cliente normal al terminar el test.
+        self._use_client("root")
+        app.app.dependency_overrides[app.current_client] = lambda: {
+            "id": "root", "username": "root", "role": "admin",
+        }
+        r = self.client.get("/ai/endpoints")
+        self.assertEqual(r.status_code, 200, r.text)
+        row = next(x for x in r.json()["endpoints"] if x["id"] == ep["id"])
+        self.assertFalse(row["is_owner"])
+        self.assertTrue(row["can_manage"])
+        r = self.client.patch(
+            f"/ai/endpoints/{ep['id']}", json={"visibility": "public"},
+        )
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertTrue(r.json()["can_manage"])
+        self.assertEqual(r.json()["visibility"], "public")
+
+    def test_visibilidad_invalida_da_422_y_default_es_privado(self):
+        ep = self._create("default")
+        self.assertEqual(ep["visibility"], "private")
+        r = self.client.patch(
+            f"/ai/endpoints/{ep['id']}", json={"visibility": "world"},
+        )
+        self.assertEqual(r.status_code, 422, r.text)
+        r = self.client.patch(
+            f"/ai/endpoints/{ep['id']}", json={"visibility": "public"},
+        )
+        self.assertEqual(r.status_code, 200, r.text)
+        # Un segundo PATCH con el mismo valor es idempotente.
+        r2 = self.client.patch(
+            f"/ai/endpoints/{ep['id']}", json={"visibility": "public"},
+        )
+        self.assertEqual(r.status_code, 200, r2.text)
+        self.assertEqual(r2.json()["visibility"], "public")
+
+    def test_endpoint_publico_se_resuelve_por_nombre(self):
+        ajeno = self._create("compartido-publico", visibility="public")
+        self._use_client("alice")
+        tok = self._user_token("alice", ["ai"])
+        r = self.client.post(
+            "/ai/proxy/v1/responses",
+            headers={"host": "alice.cloud.test.invalid",
+                     "authorization": "Bearer " + tok},
+            json={"model": "compartido-publico", "input": "hola"},
+        )
+        self.assertEqual(r.status_code, 503, r.text)
+        self.assertEqual(r.json()["error"]["code"], "node_unavailable")
+        self.assertTrue(ajeno["id"].startswith("ep-"))
 
     def test_proxy_token_usuario_sin_scope_ai_da_403(self):
         r = self.client.post("/ai/endpoints", json={"image_id": "llama-demo", "name": "noscope"})

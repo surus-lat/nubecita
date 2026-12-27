@@ -137,6 +137,102 @@ class AIEndpointUXTest(unittest.TestCase):
             assert.match(html, /Detener/);
         """)
 
+    def test_deploy_form_offers_private_and_org_public_visibility(self):
+        run_js(r"""
+            const im = {id: 'qwen', name: 'Qwen 7B', model: 'Qwen/Qwen2.5-7B',
+                        engine: 'vLLM', api: 'openai', available: true, resources: {}};
+            const form = aiDeployContent(im, [im], false, null);
+            assert.match(form, /id="aiVisibility"/);
+            assert.match(form, /<option value="private" selected>Privado/);
+            assert.match(form, /<option value="public">Público/);
+            assert.match(form, /cualquiera de la org/i);
+            assert.match(form, /solo vos podés detenerlo/i);
+        """)
+
+    def test_endpoint_card_marks_public_and_private_with_owner_control(self):
+        run_js(r"""
+            const base = {id: 'ep1', name: 'qwen-prod', image_id: 'qwen', model: 'Qwen',
+                          status: 'running', resources: {}, created_at: 1, api: 'openai'};
+            const priv = aiEndpointCard({...base, visibility: 'private', is_owner: true, can_manage: true});
+            assert.match(priv, /Privado/);
+            assert.match(priv, /Hacer público/);
+            const pub = aiEndpointCard({...base, visibility: 'public', is_owner: true, can_manage: true});
+            assert.match(pub, /Público/);
+            assert.match(pub, /Hacer privado/);
+            assert.match(pub, /Cualquier usuario de la org/);
+        """)
+
+    def test_shared_public_endpoint_is_usable_but_not_manageable(self):
+        run_js(r"""
+            const ep = {id: 'ep1', name: 'qwen-compartido', image_id: 'qwen', model: 'Qwen',
+                        status: 'running', visibility: 'public', owner: 'alice',
+                        is_owner: false, can_manage: false, resources: {}, created_at: 1,
+                        api: 'openai'};
+            const html = aiEndpointCard(ep);
+            assert.match(html, /Compartido con la org/);
+            assert.match(html, /alice/);
+            assert.match(html, /Cómo usarlo/);
+            assert.doesNotMatch(html, /Hacer privado/);
+            assert.doesNotMatch(html, />Detener</);
+            assert.doesNotMatch(html, />Eliminar</);
+        """)
+
+    def test_admin_can_manage_shared_endpoint_without_owner_copy(self):
+        run_js(r"""
+            const ep = {id: 'ep1', name: 'qwen-ajeno', image_id: 'qwen', model: 'Qwen',
+                        status: 'running', visibility: 'public', owner: 'alice',
+                        is_owner: false, can_manage: true, resources: {}, created_at: 1,
+                        api: 'openai'};
+            const html = aiEndpointCard(ep);
+            assert.match(html, /Endpoint de la org/);
+            assert.match(html, /Hacer privado/);
+            assert.match(html, />Detener</);
+            assert.doesNotMatch(html, /Solo vos podés verlo y usarlo/);
+        """)
+
+    def test_draw_groups_own_and_org_shared_endpoints(self):
+        run_js(r"""
+            aiState.images = [];
+            aiState.endpoints = [
+                {id: 'mine', name: 'mio', status: 'running', visibility: 'private', is_owner: true, can_manage: true},
+                {id: 'shared', name: 'de-alice', status: 'running', visibility: 'public', owner: 'alice', is_owner: false, can_manage: false}
+            ];
+            aiDraw();
+            assert.match(__root.innerHTML, /Mis endpoints/);
+            assert.match(__root.innerHTML, /Compartidos con la org/);
+            assert.ok(__root.innerHTML.indexOf('mio') < __root.innerHTML.indexOf('de-alice'));
+            aiState.endpoints = [];
+        """)
+
+    def test_created_intro_explains_who_can_use_it(self):
+        run_js(r"""
+            const pub = aiCreatedIntro({status: 'running', visibility: 'public'});
+            assert.match(pub, /cualquier usuario de la org/);
+            assert.match(pub, /solo vos podés administrarlo/);
+            const priv = aiCreatedIntro({status: 'running', visibility: 'private'});
+            assert.match(priv, /solo vos podés verlo y usarlo/);
+        """)
+
+    def test_connect_modal_is_stepped_and_keeps_selector(self):
+        self.assertRegex(HTML, re.compile(
+            r'<ol class="ai-connect-steps">[\s\S]*?'
+            r'Hacé la primera llamada[\s\S]*?'
+            r'Probar en vivo'))
+        self.assertIn("x-nubecita-ai-endpoint: ${esc(ep.id)}", HTML)
+        self.assertIn('style="white-space:nowrap">Authorization: Bearer TU_TOKEN</code>', HTML)
+        self.assertRegex(HTML, re.compile(
+            r"\.ai-connect-step\s*\{[^}]*grid-template-columns\s*:\s*28px", re.S))
+
+    def test_visibility_styles_work_on_mobile_and_desktop(self):
+        css_ai = HTML.split('/* ── AI Endpoints', 1)[1].split('</style>', 1)[0]
+        self.assertRegex(css_ai, re.compile(
+            r"\.ai-visibility-row\s*\{[^}]*grid-template-columns\s*:\s*1fr", re.S))
+        self.assertRegex(css_ai, re.compile(
+            r"\.ai-card-badges\s*\{[^}]*flex-wrap\s*:\s*wrap", re.S))
+        self.assertRegex(css_ai, re.compile(
+            r"@media\(max-width:800px\)[\s\S]*?"
+            r"\.ai-connect-step\s*\{[^}]*grid-template-columns\s*:\s*26px", re.S))
+
     def test_failed_endpoint_surfaces_error_detail(self):
         run_js(r"""
             const ep = {id: 'ep1', name: 'qwen-prod', image_id: 'qwen', status: 'failed', error: 'health check timeout', resources: {}, created_at: 1};

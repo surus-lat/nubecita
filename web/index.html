@@ -2095,14 +2095,12 @@ function hpcOpenCreate(){
     <p class="muted" style="font-size:12px;margin:0 0 8px">1 VM de control + N nodos compute idénticos, interrumpibles (más baratas). Se prenden al crear y se apagan solas tras el idle.</p>
     <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px">
       <label>Nombre<br><input id="hpcCName" placeholder="mi-cluster" style="width:100%"></label>
-      <label>Nodos compute<br><input id="hpcCCount" type="number" value="2" min="1" max="16" style="width:100%"></label>
-      <label>vCPU por nodo<br><input id="hpcCCpu" type="number" value="4" min="1" max="64" style="width:100%"></label>
-      <label>RAM GB por nodo<br><input id="hpcCRam" type="number" value="8" min="1" style="width:100%"></label>
-      <label>Disco GB por nodo<br><input id="hpcCDisk" type="number" value="20" min="8" style="width:100%"></label>
-      <label>GPU por nodo<br><input id="hpcCGpu" type="number" value="0" min="0" max="8" style="width:100%"></label>
-      <label>Modelo GPU<br><select id="hpcCGpuModel" style="width:100%" disabled><option value="">Sin GPU</option></select></label>
+      <label>Nodos compute <span class="muted" id="hpcFreeCount" style="font-size:12px"></span><br><input id="hpcCCount" type="number" value="2" min="1" max="16" style="width:100%"></label>
+      <label>vCPU por nodo <span class="muted" id="hpcFreeCpu" style="font-size:12px"></span><br><input id="hpcCCpu" type="number" value="4" min="1" max="64" style="width:100%"></label>
+      <label>RAM GB por nodo <span class="muted" id="hpcFreeRam" style="font-size:12px"></span><br><input id="hpcCRam" type="number" value="8" min="1" style="width:100%"></label>
+      <label>Disco GB por nodo <span class="muted" id="hpcFreeDisk" style="font-size:12px"></span><br><input id="hpcCDisk" type="number" value="20" min="8" style="width:100%"></label>
+      <label>GPU por nodo<br><select id="hpcCGpuSel" style="width:100%"><option value="">Sin GPU</option></select></label>
     </div>
-    <div id="hpcCreateCost" class="costbox" style="display:none;margin-top:10px"></div>
     <div style="margin-top:10px;display:flex;gap:8px">
       <button onclick="hpcCreate(this)">Crear</button>
       <button class="ghost" onclick="document.getElementById('hpcCreateWrap').style.display='none'">Cancelar</button>
@@ -2110,61 +2108,52 @@ function hpcOpenCreate(){
   hpcWireCreate(w);
 }
 function hpcWireCreate(w){
-  const gpuCount=w.querySelector("#hpcCGpu"),model=w.querySelector("#hpcCGpuModel");
-  const syncGpu=()=>{const n=parseInt(gpuCount.value,10)||0;
-    if(n>0){model.disabled=false;if(model.selectedIndex<1&&model.options.length>1)model.selectedIndex=1;}
-    else{model.disabled=true;model.value="";}};
-  gpuCount.addEventListener("input",()=>{syncGpu();hpcQuotaRecalc(w);});
   ["hpcCCount","hpcCCpu","hpcCRam","hpcCDisk"].forEach(id=>{
-    const el=w.querySelector("#"+id);if(el)el.addEventListener("input",()=>hpcQuotaRecalc(w));});
-  syncGpu();
-  (async()=>{ // dropdown con el inventario real de GPUs; si falla, queda "Sin GPU"
+    const el=w.querySelector("#"+id);if(el)el.addEventListener("input",()=>hpcQuotaFeedback(w));});
+  (async()=>{ // un solo dropdown: modelo × cantidad (1–4 por modelo); sin inventario, queda "Sin GPU"
+    const sel=w.querySelector("#hpcCGpuSel");if(!sel)return;
     try{const list=await cachedApi("/api/gpus",300000);
-      model.innerHTML='<option value="">Sin GPU</option>'+
-        list.map(m=>`<option value="${esc(m)}">${esc(m)}</option>`).join("");
-      syncGpu();}catch(e){}
-    hpcQuotaRecalc(w);
+      sel.innerHTML='<option value="">Sin GPU</option>'+list.map(m=>
+        `<optgroup label="${esc(m)}">${[1,2,3,4].map(c=>`<option value="${c}|${esc(m)}">${c}× ${esc(m)}</option>`).join("")}</optgroup>`).join("");
+      sel.value="";}catch(e){}
+    hpcQuotaFeedback(w);
   })();
 }
-async function hpcQuotaRecalc(w){
-  const box=w.querySelector("#hpcCreateCost");if(!box)return;
-  let q=null;try{q=await cachedApi("/quota",15000);}catch(e){}
-  if(!q||!q.quota){box.style.display="none";return;}
+async function hpcQuotaFeedback(w){
   const num=id=>parseInt(w.querySelector("#"+id).value,10)||0;
-  const n=Math.max(1,num("hpcCCount")),cpu=num("hpcCCpu"),ram=num("hpcCRam"),
-        disk=num("hpcCDisk"),gpus=num("hpcCGpu");
+  const n=Math.max(1,num("hpcCCount")),cpu=num("hpcCCpu"),ram=num("hpcCRam"),disk=num("hpcCDisk");
+  const clear=()=>{["hpcFreeCount","hpcFreeCpu","hpcFreeRam","hpcFreeDisk"].forEach(id=>{const s=w.querySelector("#"+id);if(s)s.textContent="";});
+    ["hpcCCount","hpcCCpu","hpcCRam","hpcCDisk"].forEach(id=>{const el=w.querySelector("#"+id);if(el){el.style.outline="";el.title="";}});};
+  let q=null;try{q=await cachedApi("/quota",15000);}catch(e){}
+  if(!q||!q.quota){clear();return;}
   const u=q.used||{},qu=q.quota||{};
   // El clúster son 1+N VMs: la controladora consume 2 vCPU / 2GB / 10GB fijos.
-  const need={cpu:2+n*cpu,ram:2048+n*ram*1024,disk:10+n*disk,vms:1+n};
   const have={cpu:(qu.cpu||0)-((u.vm_cpu||0)+(u.c_cpu||0)),
               ram:(qu.ram_mb||0)-((u.vm_ram||0)+(u.c_ram||0)),
               disk:(qu.disk_gb||0)-((u.vm_disk||0)+(u.c_disk||0)),
               vms:(qu.max_vms||0)-(u.vms||0)};
-  const rows=[["CPU (vCPU)",need.cpu,have.cpu],["RAM (MB)",need.ram,have.ram],
-              ["Disco (GB)",need.disk,have.disk],["VMs",need.vms,have.vms]];
-  const over=rows.filter(r=>r[1]>r[2]);
-  box.style.display="";
-  box.innerHTML=`<div class="ck">Cuota del clúster (controladora + ${n} nodos)</div>`+
-    rows.map(([l,nd,hv])=>`<div style="display:flex;justify-content:space-between;font-size:12px;margin-top:2px">
-      <span>${l}</span><span${nd<=hv?"":" style=\"color:var(--bad);font-weight:600\""}>${nd} necesarios · ${hv} libres${nd<=hv?"":" — excede"}</span></div>`).join("")+
-    (over.length?`<div class="hint warn">No entran del todo en tu cuota: ajustá los valores o liberes recursos antes de crear.</div>`
-                :`<div class="hint">Entran en tu cuota actual.</div>`);
-  if(gpus>0){const model=w.querySelector("#hpcCGpuModel");
-    if(model&&!model.disabled&&!model.value)
-      box.innerHTML+=`<div class="hint warn">Elegí un modelo para las ${n*gpus} GPU del clúster.</div>`;}
+  // Feedback en el propio input: borde rojo + texto libre en el label.
+  const mark=(id,freeId,over,txt)=>{const el=w.querySelector("#"+id),s=w.querySelector("#"+freeId);
+    if(s)s.textContent=txt;
+    if(el){el.style.outline=over?"2px solid var(--bad)":"";el.title=over?`${txt} — excede`:"";}};
+  mark("hpcCCount","hpcFreeCount",1+n>have.vms,`${have.vms} VM libres`);
+  mark("hpcCCpu","hpcFreeCpu",2+n*cpu>have.cpu,`${have.cpu} vCPU libres`);
+  mark("hpcCRam","hpcFreeRam",2048+n*ram*1024>have.ram,`${Math.floor(have.ram/1024)} GB libres`);
+  mark("hpcCDisk","hpcFreeDisk",10+n*disk>have.disk,`${have.disk} GB libres`);
 }
 async function hpcCreate(btn){
   if(btn)busy(btn,"Creando…");
   const $v=id=>document.getElementById(id);
   try{
+    const gv=$v("hpcCGpuSel").value.split("|");
     const d=await api("/hpc/clusters","POST",{
       name:$v("hpcCName").value.trim(),
       compute_count:parseInt($v("hpcCCount").value,10)||2,
       cpu:parseInt($v("hpcCCpu").value,10)||4,
       ram_gb:parseInt($v("hpcCRam").value,10)||8,
       disk_gb:parseInt($v("hpcCDisk").value,10)||20,
-      gpu:parseInt($v("hpcCGpu").value,10)||0,
-      gpu_model:(parseInt($v("hpcCGpu").value,10)||0)>0?$v("hpcCGpuModel").value:""});
+      gpu:gv.length>1?(parseInt(gv[0],10)||0):0,
+      gpu_model:gv.length>1?gv[1]:""});
     $v("hpcCreateWrap").style.display="none";
     cacheBust("/hpc");hpcSel=d.id;await hpcRender();
   }catch(e){const el=$("#hpcCreateErr");if(el)el.textContent=e.message;}

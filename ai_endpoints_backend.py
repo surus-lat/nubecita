@@ -13,7 +13,7 @@ import shlex
 import textwrap
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
@@ -41,6 +41,10 @@ class EndpointCreate(BaseModel):
     name: Optional[str] = Field(default=None, max_length=42)
     autostop_minutes: Optional[int] = Field(default=None, ge=0, le=10080)
     engine_params: Optional[dict] = None
+    visibility: Literal["private", "public"] = "private"
+
+class EndpointVisibility(BaseModel):
+    visibility: Literal["private", "public"]
 
 class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=8000)
@@ -95,19 +99,36 @@ def _openai_error(status: int, message: str, error_type: str = "invalid_request_
         body["error"]["code"] = code
     return JSONResponse(body, status_code=status)
 
-def _row_for_user(endpoint_id: str, client: dict) -> dict:
+def _row_for_user(endpoint_id: str, client: dict, *, allow_public: bool = False) -> dict:
     m = _app()
     with m.db() as c:
-        row = c.execute("SELECT * FROM ai_endpoints WHERE id=?", (endpoint_id,)).fetchone()
+        if client.get("role") == "admin":
+            row = c.execute(
+                "SELECT * FROM ai_endpoints WHERE id=?", (endpoint_id,)
+            ).fetchone()
+        elif allow_public:
+            row = c.execute(
+                "SELECT * FROM ai_endpoints WHERE id=?"
+                " AND (client_id=? OR visibility='public')",
+                (endpoint_id, client["id"]),
+            ).fetchone()
+        else:
+            row = c.execute(
+                "SELECT * FROM ai_endpoints WHERE id=? AND client_id=?",
+                (endpoint_id, client["id"]),
+            ).fetchone()
     if not row:
         raise HTTPException(404, "AI endpoint no encontrado")
-    row = dict(row)
-    if client.get("role") != "admin" and row["client_id"] != client["id"]:
-        raise HTTPException(404, "AI endpoint no encontrado")
-    return row
+    return dict(row)
 
-def _serialize(row: dict, *, include_key: str = "") -> dict:
+def _serialize(row: dict, *, include_key: str = "",
+               viewer_id: str,
+               viewer_is_admin: bool = False) -> dict:
     m = _app()
+    visibility = (str(row["visibility"] or "private")
+                  if "visibility" in row.keys() else "private")
+    is_owner = str(row["client_id"]) == str(viewer_id)
+    can_manage = is_owner or viewer_is_admin
     data = {
         "id": row["id"],
         "name": row["name"],
@@ -117,9 +138,13 @@ def _serialize(row: dict, *, include_key: str = "") -> dict:
         "model": row["model"],
         "api": row["api"],
         "status": row["status"],
+        "visibility": visibility,
+        "is_owner": is_owner,
+        "can_manage": can_manage,
+        "owner": "" if is_owner else str(row["client_id"]),
         "url": f"https://{getattr(m, 'CLOUD_DOMAIN', '') or AI_PUBLIC_DOMAIN}/ai/v1",
-        "node_id": row["node_id"] or None,
-        "vmid": row["vmid"] if "vmid" in row.keys() else 0,
+        "node_id": (row["node_id"] or None) if can_manage else None,
+        "vmid": (row["vmid"] if "vmid" in row.keys() else 0) if can_manage else 0,
         "resources": {
             "cpu": row["cpu"],
             "ram_mb": row["ram_mb"],
@@ -131,7 +156,7 @@ def _serialize(row: dict, *, include_key: str = "") -> dict:
         "last_request_at": row["last_request_at"],
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
-        "error": row["error"] or "",
+        "error": (row["error"] or "") if can_manage else "",
         "engine_params": _row_engine_params(row),
     }
     if include_key:
@@ -916,7 +941,7 @@ async def _proxy(path: str, request: Request):
     row = None
     with m.db() as c:
         user_row = c.execute(
-            "SELECT ut.scopes FROM user_tokens ut"
+            "SELECT ut.username, ut.scopes FROM user_tokens ut"
             " JOIN users u ON u.username = ut.username"
             " WHERE ut.token_hash = ? AND u.role = 'client'",
             (key_h,),
@@ -926,8 +951,11 @@ async def _proxy(path: str, request: Request):
             if sel:
                 row = c.execute(
                     "SELECT * FROM ai_endpoints"
-                    " WHERE (id = ? OR name = ?) AND status != 'deleted'",
-                    (sel, sel),
+                    " WHERE (id = ? OR name = ?) AND status != 'deleted'"
+                    " AND (visibility = 'public' OR client_id = ?)"
+                    " ORDER BY CASE WHEN client_id = ? THEN 0 ELSE 1 END,"
+                    " created_at DESC LIMIT 1",
+                    (sel, sel, user_row["username"], user_row["username"]),
                 ).fetchone()
         else:
             row = c.execute(
@@ -1165,14 +1193,15 @@ async def _create_impl(body: EndpointCreate, client: dict):
                 """INSERT INTO ai_endpoints
                    (id, client_id, name, image_id, image, engine, model, api, port,
                     cpu, ram_mb, disk_gb, gpu, gpu_model, api_key_hash, status,
-                    autostop_minutes, created_at, updated_at, engine_params)
+                    autostop_minutes, created_at, updated_at, engine_params, visibility)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'provisioning',
-                           ?, ?, ?, ?)""",
+                           ?, ?, ?, ?, ?)""",
                 (endpoint_id, client["id"], name, spec.id, spec.image, spec.engine,
                  spec.model, spec.api, spec.port, spec.cpu, spec.ram_mb,
                  effective_disk,
                  spec.gpu, spec.gpu_model, "", autostop, now, now,
-                 json.dumps(engine_params) if engine_params else ""),
+                 json.dumps(engine_params) if engine_params else "",
+                 body.visibility),
             )
     except Exception as e:
         if "UNIQUE" in str(e):
@@ -1193,7 +1222,7 @@ async def _create_impl(body: EndpointCreate, client: dict):
     if adopted:
         with m.db() as c:
             fresh = c.execute("SELECT * FROM ai_endpoints WHERE id=?", (endpoint_id,)).fetchone()
-        return _serialize(dict(fresh))
+        return _serialize(dict(fresh), viewer_id=client["id"])
 
     vm_name = re.sub(r"[^a-z0-9-]+", "-", f"ai-{name}-{endpoint_id[:6]}".lower()).strip("-")[:60]
     vm_body = m.VMCreate(
@@ -1243,7 +1272,21 @@ async def _create_impl(body: EndpointCreate, client: dict):
 
     with m.db() as c:
         fresh = c.execute("SELECT * FROM ai_endpoints WHERE id=?", (endpoint_id,)).fetchone()
-    return _serialize(dict(fresh))
+    return _serialize(dict(fresh), viewer_id=client["id"])
+
+async def _update_visibility_impl(endpoint_id: str, body: EndpointVisibility,
+                                  client: dict):
+    row = _row_for_user(endpoint_id, client)
+    with _app().db() as c:
+        c.execute(
+            "UPDATE ai_endpoints SET visibility=?, updated_at=? WHERE id=?",
+            (body.visibility, _now(), row["id"]),
+        )
+        fresh = c.execute(
+            "SELECT * FROM ai_endpoints WHERE id=?", (endpoint_id,)
+        ).fetchone()
+    return _serialize(dict(fresh), viewer_id=client["id"],
+                      viewer_is_admin=client.get("role") == "admin")
 
 async def _list_impl(client: dict):
     m = _app()
@@ -1252,16 +1295,25 @@ async def _list_impl(client: dict):
             rows = c.execute("SELECT * FROM ai_endpoints ORDER BY created_at DESC").fetchall()
         else:
             rows = c.execute(
-                "SELECT * FROM ai_endpoints WHERE client_id=? ORDER BY created_at DESC",
-                (client["id"],),
+                "SELECT * FROM ai_endpoints"
+                " WHERE client_id=? OR visibility='public'"
+                " ORDER BY CASE WHEN client_id=? THEN 0 ELSE 1 END,"
+                " created_at DESC",
+                (client["id"], client["id"]),
             ).fetchall()
-    return {"endpoints": [_serialize(dict(r)) for r in rows]}
+    return {"endpoints": [
+        _serialize(dict(r), viewer_id=client["id"],
+                  viewer_is_admin=client.get("role") == "admin")
+        for r in rows
+    ]}
 
 async def _get_impl(endpoint_id: str, client: dict):
-    return _serialize(_row_for_user(endpoint_id, client))
+    row = _row_for_user(endpoint_id, client, allow_public=True)
+    return _serialize(dict(row), viewer_id=client["id"],
+                      viewer_is_admin=client.get("role") == "admin")
 
 async def _chat_impl(endpoint_id: str, message: str, client: dict):
-    row = _row_for_user(endpoint_id, client)
+    row = _row_for_user(endpoint_id, client, allow_public=True)
     if row["status"] != "running":
         raise HTTPException(409, f"el endpoint no está activo (estado {row['status']})")
     host = row.get("upstream_host") or ""
@@ -1298,7 +1350,8 @@ async def _chat_impl(endpoint_id: str, message: str, client: dict):
 async def _stop_impl(endpoint_id: str, client: dict):
     row = _row_for_user(endpoint_id, client)
     if row["status"] == "stopped":
-        return _serialize(row)
+        return _serialize(row, viewer_id=client["id"],
+                          viewer_is_admin=client.get("role") == "admin")
     if row["status"] not in ("running", "provisioning", "starting"):
         raise HTTPException(409, f"no se puede detener un endpoint en estado {row['status']}")
 
@@ -1332,12 +1385,14 @@ async def _stop_impl(endpoint_id: str, client: dict):
         _set_resource_state(endpoint_id, "stopped", gpu_mapping="")
     with _app().db() as c:
         fresh = c.execute("SELECT * FROM ai_endpoints WHERE id=?", (endpoint_id,)).fetchone()
-    return _serialize(dict(fresh))
+    return _serialize(dict(fresh), viewer_id=client["id"],
+                      viewer_is_admin=client.get("role") == "admin")
 
 async def _start_impl(endpoint_id: str, client: dict):
     row = _row_for_user(endpoint_id, client)
     if row["status"] == "running":
-        return _serialize(row)
+        return _serialize(row, viewer_id=client["id"],
+                          viewer_is_admin=client.get("role") == "admin")
     if row["status"] != "stopped":
         raise HTTPException(409, f"no se puede arrancar un endpoint en estado {row['status']}")
     vmid = int(row["vmid"] or 0)
@@ -1383,11 +1438,13 @@ async def _start_impl(endpoint_id: str, client: dict):
     if _endpoint_status(endpoint_id) == "stopped":
         with _app().db() as c:
             fresh = c.execute("SELECT * FROM ai_endpoints WHERE id=?", (endpoint_id,)).fetchone()
-        return _serialize(dict(fresh))
+        return _serialize(dict(fresh), viewer_id=client["id"],
+                          viewer_is_admin=client.get("role") == "admin")
     _set_resource_state(endpoint_id, "running", gpu_mapping=gpu_mapping_id or None)
     with _app().db() as c:
         fresh = c.execute("SELECT * FROM ai_endpoints WHERE id=?", (endpoint_id,)).fetchone()
-    return _serialize(dict(fresh))
+    return _serialize(dict(fresh), viewer_id=client["id"],
+                      viewer_is_admin=client.get("role") == "admin")
 
 async def _delete_impl(endpoint_id: str, client: dict):
     row = _row_for_user(endpoint_id, client)
@@ -1489,6 +1546,7 @@ def install(app_module) -> None:
                 status TEXT NOT NULL DEFAULT 'provisioning',
                 error TEXT NOT NULL DEFAULT '',
                 autostop_minutes INTEGER NOT NULL DEFAULT 15,
+                visibility TEXT NOT NULL DEFAULT 'private',
                 last_request_at REAL,
                 running_at REAL NOT NULL DEFAULT 0,
                 created_at REAL NOT NULL,
@@ -1521,9 +1579,15 @@ def install(app_module) -> None:
             c.execute("ALTER TABLE ai_endpoints ADD COLUMN running_at REAL NOT NULL DEFAULT 0")
         if "engine_params" not in ai_cols:
             c.execute("ALTER TABLE ai_endpoints ADD COLUMN engine_params TEXT NOT NULL DEFAULT ''")
+        if "visibility" not in ai_cols:
+            c.execute("ALTER TABLE ai_endpoints ADD COLUMN visibility TEXT NOT NULL DEFAULT 'private'")
         c.execute("""
             CREATE INDEX IF NOT EXISTS idx_ai_endpoints_key
             ON ai_endpoints (client_id, api_key_hash, status)
+        """)
+        c.execute("""
+            CREATE INDEX IF NOT EXISTS idx_ai_endpoints_visibility
+            ON ai_endpoints (visibility, status)
         """)
 
     with m.db() as c:
@@ -1562,6 +1626,10 @@ def install(app_module) -> None:
     async def get_route(endpoint_id: str, client=auth_dep):
         return await _get_impl(endpoint_id, client)
 
+    async def visibility_route(endpoint_id: str, body: EndpointVisibility,
+                               client=auth_dep):
+        return await _update_visibility_impl(endpoint_id, body, client)
+
     async def chat_route(endpoint_id: str, body: ChatRequest, client=auth_dep):
         return await _chat_impl(endpoint_id, body.message, client)
 
@@ -1584,6 +1652,7 @@ def install(app_module) -> None:
     router.add_api_route("/ai/endpoints", create_route, methods=["POST"], status_code=201)
     router.add_api_route("/ai/endpoints", list_route, methods=["GET"])
     router.add_api_route("/ai/endpoints/{endpoint_id}", get_route, methods=["GET"])
+    router.add_api_route("/ai/endpoints/{endpoint_id}", visibility_route, methods=["PATCH"])
     router.add_api_route("/ai/endpoints/{endpoint_id}/stop", stop_route, methods=["POST"])
     router.add_api_route("/ai/endpoints/{endpoint_id}/start", start_route, methods=["POST"])
     router.add_api_route("/ai/endpoints/{endpoint_id}", delete_route, methods=["DELETE"])

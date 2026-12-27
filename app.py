@@ -38,6 +38,7 @@ import federation
 import tunnel
 import ai_endpoints
 import containers
+import vpc_backend
 import drivers.incus
 import ai_endpoints_backend
 import ai_warm_pool
@@ -937,6 +938,20 @@ if "ssh_private_key" not in _cols:
     _c.execute("ALTER TABLE clients ADD COLUMN ssh_private_key TEXT DEFAULT ''")
     _c.commit()
 _c.close()
+
+# NUBECITA-VPC: tablas vpcs/vpc_ips/vpc_peerings + columna resources.vpc_ip
+def _init_vpc_db():
+    _vc = sqlite3.connect(DB)
+    try:
+        vpc_backend.init_schema(_vc)
+        _cols = [r[1] for r in _vc.execute("PRAGMA table_info(resources)").fetchall()]
+        if "vpc_ip" not in _cols:
+            _vc.execute("ALTER TABLE resources ADD COLUMN vpc_ip TEXT")
+        _vc.commit()
+    finally:
+        _vc.close()
+
+_init_vpc_db()
 
 def _init_users():
     conn = sqlite3.connect(DB)
@@ -2386,6 +2401,10 @@ class ServiceCreate(BaseModel):
     scale_cpu_threshold: int = 70
     scale_cooldown_seconds: int = 60
     ssh_keys: Optional[list[str] | str] = None
+    # NUBECITA-VPC: campos opcionales, backwards-compatible (defaults None)
+    vpc: Optional[str] = None                      # nombre de VPC del cliente
+    volumes: Optional[dict[str, str]] = None       # host-path -> container-path
+    stateful: Optional[bool] = None                # True => 1 réplica, sin autoscaling
 
 class AdminCreateClient(BaseModel):
     id: str
@@ -6003,19 +6022,31 @@ async def create_service(body: ServiceCreate, client: dict = Depends(current_cli
             "detail": f"token permite máximo {max_rep} réplicas, pediste {body.replicas}",
             "next": {"action": "create_new_token", "max_replicas": max_rep}
         })
+    # NUBECITA-VPC: stateful => 1 réplica y fuera del autoscaling
+    if body.stateful:
+        body.replicas = 1
+        body.min_replicas = 1
+        body.max_replicas = 1
+    if body.volumes:
+        for _h, _d in body.volumes.items():
+            if not str(_h).startswith("/") or not str(_d).startswith("/"):
+                raise HTTPException(422, "volumes: host-path y container-path deben ser rutas absolutas")
     total_cpu = body.cpu * body.replicas
     total_ram = body.ram_mb * body.replicas
     _check_container_quota(client, total_cpu, total_ram)
     name = _sanitename(f"{client['id']}-{body.name}", f"{client['id']}-svc")
+    # NUBECITA-VPC: si pide VPC, asigna IP estable del tenant (404 si no existe)
+    vpc_ip = _vpc_bind_service(client, body.vpc, name) if body.vpc else None
 
     try:
         with db() as c:
             c.execute("BEGIN IMMEDIATE")
             c.execute("INSERT INTO resources (client_id, kind, ref_id, name, cpu, ram_mb, status, "
-                      "min_replicas, max_replicas, scale_cpu_threshold, scale_cooldown_seconds) "
-                      "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                      "min_replicas, max_replicas, scale_cpu_threshold, scale_cooldown_seconds, vpc_ip) "
+                      "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                       (client["id"], "container", name, name, total_cpu, total_ram, "running",
-                       body.min_replicas, body.max_replicas, body.scale_cpu_threshold, body.scale_cooldown_seconds))
+                       body.min_replicas, body.max_replicas, body.scale_cpu_threshold,
+                       body.scale_cooldown_seconds, vpc_ip))
     except sqlite3.IntegrityError:
         raise HTTPException(409, f"ya existe un servicio con el nombre '{body.name}'")
 
@@ -6035,6 +6066,7 @@ async def create_service(body: ServiceCreate, client: dict = Depends(current_cli
                 command=body.command,
                 healthcheck_path=body.healthcheck_path,
                 registry_auth=body.registry_auth,
+                volumes=body.volumes,
             )
             ports = res.get("ports", [])
             try:
@@ -6059,6 +6091,14 @@ async def create_service(body: ServiceCreate, client: dict = Depends(current_cli
                 "Datacenters": ["dc1"],
                 "ID": name,
                 "Type": "service",
+                # NUBECITA-VPC: volúmenes host->container a nivel de job +
+                # volume_mount por task. OJO: el spike NUBECITA-VPC midió el
+                # soporte real del driver docker en Nomad 2.0.7; ver informe.
+                **({"Volumes": [
+                    {"Type": "host", "ReadOnly": False,
+                     "Name": f"vol{i}", "Source": _h, "Destination": _d}
+                    for i, (_h, _d) in enumerate(body.volumes.items())]
+                   } if body.volumes else {}),
                 "TaskGroups": [{
                     "Name": name,
                     "Count": body.replicas,
@@ -6073,6 +6113,10 @@ async def create_service(body: ServiceCreate, client: dict = Depends(current_cli
                             "ports": ["http"],
                             "labels": [{"client": client["id"]}]
                         },
+                        **({"VolumeMounts": [
+                            {"Volume": f"vol{i}", "Destination": _d, "ReadOnly": False}
+                            for i, (_h, _d) in enumerate(body.volumes.items())]
+                           } if body.volumes else {}),
                         "Resources": {"CPU": body.cpu * 100, "Memory": body.ram_mb}
                     }]
                 }]
@@ -8824,6 +8868,220 @@ else
 fi
 """
     return PlainTextResponse(content=script, media_type="text/plain")
+
+# ============================================================ NUBECITA-VPC
+# VPC por tenant: IPAM propio (vpc_backend), peerings explícitos y preview
+# del ruleset nftables. Auth = current_client (token de usuario/admin).
+def _vpc_db():
+    conn = sqlite3.connect(DB)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+def _is_vpc_admin(client: dict) -> bool:
+    return client.get("id") == "admin"
+
+def _resolve_vpc(conn, client: dict, vpc_name: str):
+    """Busca la VPC por nombre. Clientes: solo suyas. Admin: cualquier una."""
+    row = conn.execute("SELECT * FROM vpcs WHERE name=?", (vpc_name,)).fetchone()
+    if not row:
+        raise HTTPException(404, f"la VPC '{vpc_name}' no existe")
+    if not _is_vpc_admin(client) and row["client_id"] != client["id"]:
+        raise HTTPException(403, f"la VPC '{vpc_name}' es de otro cliente")
+    return dict(row)
+
+def _vpc_bind_service(client: dict, vpc_name: str, service_name: str) -> str:
+    """Asigna una IP estable de la VPC del cliente a un service que se crea.
+    Lanza HTTPException si la VPC no existe / no es del cliente / sin IPs."""
+    conn = _vpc_db()
+    try:
+        v = _resolve_vpc(conn, client, vpc_name)
+        try:
+            lease = vpc_backend.allocate_ip(conn, v["id"], name=service_name,
+                                            resource_kind="service",
+                                            resource_id=service_name)
+        except vpc_backend.VpcError as e:
+            raise HTTPException(409, str(e))
+        return lease["ip"]
+    finally:
+        conn.close()
+
+class VpcCreate(BaseModel):
+    name: str
+    cidr: Optional[str] = None      # None => primera libre del pool 10.21.0.0/16
+
+class VpcIpCreate(BaseModel):
+    vpc: str
+    ip: Optional[str] = None        # None => próxima libre (asignación automática)
+    name: Optional[str] = None
+    resource_kind: str = "manual"   # vm|service|endpoint|manual
+    resource_id: Optional[str] = None
+
+class VpcPeeringCreate(BaseModel):
+    vpc: str
+    peer_vpc: str
+    proto: str = "tcp"              # tcp|udp|icmp|any
+    port_from: int = 0
+    port_to: int = 65535
+    direction: str = "src_to_dst"   # src_to_dst|bidirectional
+    ttl_hours: Optional[int] = None
+
+@app.get("/vpc")
+def vpc_list(client: dict = Depends(current_client)):
+    conn = _vpc_db()
+    try:
+        rows = vpc_backend.list_vpcs(
+            conn, None if _is_vpc_admin(client) else client["id"])
+        return {"pool": vpc_backend.VPC_POOL, "vpcs": rows}
+    finally:
+        conn.close()
+
+@app.post("/vpc")
+def vpc_create(body: VpcCreate, client: dict = Depends(current_client)):
+    conn = _vpc_db()
+    try:
+        v = vpc_backend.create_vpc(conn, client["id"], body.name, body.cidr)
+        return {"links": {"self": f"/vpc"}, **v}
+    except vpc_backend.VpcError as e:
+        raise HTTPException(400, str(e))
+    finally:
+        conn.close()
+
+@app.delete("/vpc/{vpc_name}")
+def vpc_delete(vpc_name: str, client: dict = Depends(current_client)):
+    conn = _vpc_db()
+    try:
+        v = _resolve_vpc(conn, client, vpc_name)
+        leased = conn.execute(
+            "SELECT COUNT(*) FROM vpc_ips WHERE vpc_id=? AND state!='reserved'",
+            (v["id"],)).fetchone()[0]
+        if leased:
+            raise HTTPException(409, f"la VPC todavía tiene {leased} IP(s) asignadas — liberá primero")
+        vpc_backend.delete_vpc(conn, v["id"])
+        return {"deleted": vpc_name}
+    finally:
+        conn.close()
+
+@app.get("/vpc/ips")
+def vpc_ips_list(vpc: Optional[str] = None, client: dict = Depends(current_client)):
+    conn = _vpc_db()
+    try:
+        if vpc:
+            v = _resolve_vpc(conn, client, vpc)
+            rows = vpc_backend.list_ips(conn, v["id"])
+        elif _is_vpc_admin(client):
+            rows = vpc_backend.list_ips(conn)
+        else:
+            ids = [x["id"] for x in vpc_backend.list_vpcs(conn, client["id"])]
+            rows = [r for i in ids for r in vpc_backend.list_ips(conn, i)]
+        return {"ips": rows}
+    finally:
+        conn.close()
+
+@app.post("/vpc/ips")
+def vpc_ip_reserve(body: VpcIpCreate, client: dict = Depends(current_client)):
+    conn = _vpc_db()
+    try:
+        v = _resolve_vpc(conn, client, body.vpc)
+        if body.resource_kind not in ("vm", "service", "endpoint", "manual"):
+            raise HTTPException(422, "resource_kind inválido (vm|service|endpoint|manual)")
+        try:
+            if body.ip:
+                lease = vpc_backend.reserve_ip(conn, v["id"], body.ip, name=body.name,
+                                               resource_kind=body.resource_kind,
+                                               resource_id=body.resource_id)
+            else:
+                lease = vpc_backend.allocate_ip(conn, v["id"], name=body.name,
+                                                resource_kind=body.resource_kind,
+                                                resource_id=body.resource_id)
+        except vpc_backend.VpcError as e:
+            raise HTTPException(409, str(e))
+        return lease
+    finally:
+        conn.close()
+
+@app.delete("/vpc/ips/{ip_address:path}")
+def vpc_ip_release(ip_address: str, client: dict = Depends(current_client)):
+    conn = _vpc_db()
+    try:
+        row = conn.execute(
+            "SELECT v.client_id FROM vpc_ips i JOIN vpcs v ON v.id=i.vpc_id WHERE i.ip=?",
+            (ip_address,)).fetchone()
+        if not row:
+            raise HTTPException(404, f"la IP {ip_address} no está en ninguna VPC")
+        if not _is_vpc_admin(client) and row["client_id"] != client["id"]:
+            raise HTTPException(403, "esa IP es de otro cliente")
+        try:
+            ok = vpc_backend.release_ip(conn, ip_address)
+        except vpc_backend.VpcError as e:
+            raise HTTPException(409, str(e))
+        return {"released": ip_address, "ok": ok}
+    finally:
+        conn.close()
+
+@app.get("/vpc/peerings")
+def vpc_peerings_list(client: dict = Depends(current_client)):
+    conn = _vpc_db()
+    try:
+        mine = {v["id"] for v in vpc_backend.list_vpcs(conn,
+                None if _is_vpc_admin(client) else client["id"])}
+        rows = conn.execute(
+            "SELECT p.*, a.cidr AS src_cidr, b.cidr AS dst_cidr, "
+            "a.name AS src_name, b.name AS dst_name FROM vpc_peerings p "
+            "JOIN vpcs a ON a.id=p.vpc_src JOIN vpcs b ON b.id=p.vpc_dst "
+            "ORDER BY p.id").fetchall()
+        out = [dict(r) for r in rows]
+        if not _is_vpc_admin(client):
+            out = [r for r in out if r["vpc_src"] in mine or r["vpc_dst"] in mine]
+        return {"peerings": out}
+    finally:
+        conn.close()
+
+@app.post("/vpc/peerings")
+def vpc_peering_create(body: VpcPeeringCreate, client: dict = Depends(current_client)):
+    conn = _vpc_db()
+    try:
+        v_src = _resolve_vpc(conn, client, body.vpc)
+        v_dst = _resolve_vpc(conn, client, body.peer_vpc)
+        p = vpc_backend.add_peering(conn, v_src["id"], v_dst["id"],
+                                    proto=body.proto, port_from=body.port_from,
+                                    port_to=body.port_to, direction=body.direction,
+                                    ttl_hours=body.ttl_hours, creado_por=client["id"])
+        # el renderer es puro: el apply real va detrás de VPC_NFT_APPLY (default 0)
+        ruleset = vpc_backend.render_from_conn(conn)
+        apply_res = vpc_backend.apply_ruleset(ruleset)
+        return {"peering": p, "nft_apply": apply_res}
+    except vpc_backend.VpcError as e:
+        raise HTTPException(400, str(e))
+    finally:
+        conn.close()
+
+@app.delete("/vpc/peerings/{peering_id}")
+def vpc_peering_revoke(peering_id: int, client: dict = Depends(current_client)):
+    conn = _vpc_db()
+    try:
+        row = conn.execute("SELECT * FROM vpc_peerings WHERE id=?", (peering_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, f"peering {peering_id} no existe")
+        if not _is_vpc_admin(client):
+            mine = {v["id"] for v in vpc_backend.list_vpcs(conn, client["id"])}
+            if row["vpc_src"] not in mine and row["vpc_dst"] not in mine:
+                raise HTTPException(403, "ese peering no es tuyo")
+        vpc_backend.revoke_peering(conn, peering_id)
+        ruleset = vpc_backend.render_from_conn(conn)
+        apply_res = vpc_backend.apply_ruleset(ruleset)
+        return {"revoked": peering_id, "nft_apply": apply_res}
+    finally:
+        conn.close()
+
+@app.get("/vpc/ruleset")
+def vpc_ruleset_preview(client: dict = Depends(current_client)):
+    """Preview del ruleset nftables que se generaría con el estado actual."""
+    conn = _vpc_db()
+    try:
+        return {"ruleset": vpc_backend.render_from_conn(conn),
+                "nft_apply_enabled": vpc_backend.nft_apply_enabled()}
+    finally:
+        conn.close()
 
 @app.on_event("startup")
 async def _start_background_loops():

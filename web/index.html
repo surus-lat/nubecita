@@ -607,7 +607,7 @@ const okT=(m)=>toast(m,"ok"); const errT=(m)=>toast(m,"err",7000);
 function tokenCopyToast(title,token){const box=$("#toasts");const el=document.createElement("div");el.className="toast ok";el.innerHTML=`<span class="ticon">✔</span><span class="tx">${esc(title)} — <b>cópialo ahora, no se puede volver a leer</b></span>`;const cp=document.createElement("button");cp.className="tc"; cp.style.cssText="background:var(--acc-dim);color:var(--txt);border:0;border-radius:6px;padding:2px 9px;font-size:12px;cursor:pointer";cp.textContent="📋 copiar";cp.onclick=async()=>{try{await navigator.clipboard.writeText(token);cp.textContent="✔ copiado";okT("Token copiado");}catch(e){prompt("Copiá manualmente:",token);}};el.appendChild(cp);box.appendChild(el);while(box.children.length>4)box.firstChild.remove();let done=false;function dismiss(){if(done)return;done=true;el.classList.add("bye");setTimeout(()=>el.remove(),260);}
 const closeBtn=el.querySelector(".tc");el.addEventListener("dblclick",dismiss);setTimeout(dismiss,30000);}
 
-let cfResolve=null;function askConfirm(title,text,yesLabel="Borrar"){$("#cfTitle").textContent=title;$("#cfText").textContent=text;const y=$("#cfYes");y.textContent=yesLabel;y.className="danger";$("#confirmModal").classList.add("show");return new Promise(res=>{cfResolve=res;});}
+let cfResolve=null;function askConfirm(title,text,yesLabel="Borrar",danger=true){$("#cfTitle").textContent=title;$("#cfText").textContent=text;const y=$("#cfYes");y.textContent=yesLabel;y.className=danger?"danger":"";$("#confirmModal").classList.add("show");return new Promise(res=>{cfResolve=res;});}
 function closeConfirm(v){$("#confirmModal").classList.remove("show");if(cfResolve){const r=cfResolve;cfResolve=null;r(v);}}
 function closeAdmDrawer(){$("#admDrawer").classList.remove("open");}
 function closeClDrawer(){$("#clDrawer").classList.remove("open");$("#clDrawerOv").classList.remove("show");}
@@ -1428,7 +1428,9 @@ async function aiToggleVisibility(id,next,name,btn){
     makingPublic?`Hacer público «${name}»`:`Hacer privado «${name}»`,
     makingPublic
       ?"Cualquier usuario de la org va a poder verlo y usarlo. Vos seguís siendo el único que puede administrarlo."
-      :"Los demás usuarios de la org van a dejar de verlo y de poder usarlo. Puede que sus llamadas dejen de funcionar."
+      :"Los demás usuarios de la org van a dejar de verlo y de poder usarlo. Puede que sus llamadas dejen de funcionar.",
+    makingPublic?"Hacer público":"Hacer privado",
+    false
   );
   if(!ok)return;
   if(btn)busy(btn,makingPublic?"Publicando…":"Haciendo privado…");

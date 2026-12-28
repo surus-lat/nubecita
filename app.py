@@ -6282,10 +6282,14 @@ async def delete_service(job_id: str, client: dict = Depends(current_client)):
                 raise HTTPException(502, f"no se pudo purgar el job {job_id} de Nomad")
     with db() as c:
         lifecycle.container_set(c, client_id=client["id"], ref_id=job_id, status="deleted")
-        # liberar el lease VPC para que la IP vuelva al pool del tenant (best-effort)
+    # liberar el lease VPC para que la IP vuelva al pool del tenant (best-effort).
+    # Va en su propia transacción: release_ip maneja BEGIN IMMEDIATE propio y
+    # compartir la transacción con container_set provoca "cannot start a
+    # transaction within a transaction" (y el rollback descartaba el UPDATE).
+    if r["vpc_ip"]:
         try:
-            if r["vpc_ip"]:
-                vpc_backend.release_ip(c, r["vpc_ip"])
+            with db() as c2:
+                vpc_backend.release_ip(c2, r["vpc_ip"])
         except Exception as e:
             log.warning(f"No se pudo liberar la VPC IP {r['vpc_ip']} al borrar {job_id}: {e}")
     try:

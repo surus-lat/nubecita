@@ -2496,6 +2496,9 @@ WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
 LANDING_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "website", "public")
 LANDING_FILES = {
     "support.js": "application/javascript",
+    "background-integration.js": "application/javascript",
+    "device-graph.js": "application/javascript",
+    "nubecita-story.js": "application/javascript",
     "assets/favicon.svg": "image/svg+xml",
     "assets/og.png": "image/png",
     "assets/consola.png": "image/png",
@@ -2531,6 +2534,18 @@ def _landing_file(rel):
 @app.get("/support.js", include_in_schema=False)
 def landing_support_js():
     return _landing_file("support.js")
+
+@app.get("/background-integration.js", include_in_schema=False)
+def landing_background_integration_js():
+    return _landing_file("background-integration.js")
+
+@app.get("/device-graph.js", include_in_schema=False)
+def landing_device_graph_js():
+    return _landing_file("device-graph.js")
+
+@app.get("/nubecita-story.js", include_in_schema=False)
+def landing_nubecita_story_js():
+    return _landing_file("nubecita-story.js")
 
 @app.get("/assets/{name}", include_in_schema=False)
 def landing_asset(name: str):

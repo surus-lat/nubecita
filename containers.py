@@ -102,6 +102,7 @@ class DockerContainerDriver:
         command: list = None,
         healthcheck_path: str = None,
         registry_auth: dict = None,
+        volumes: dict = None,   # NUBECITA-VPC: host-path -> container-path
     ) -> dict:
         created: list[str] = []
         ports: list[int] = []
@@ -109,6 +110,9 @@ class DockerContainerDriver:
             for idx in range(replicas):
                 cname = f"nb-{job_id}-{idx}"
                 argv = self._run_argv(cname, cpu, ram_mb, job_id, client_id, image, port)
+                if volumes:
+                    for _h, _d in volumes.items():
+                        argv.extend(["-v", f"{_h}:{_d}"])
                 if env:
                     for k, v in env.items():
                         argv.extend(["-e", f"{k}={v}"])

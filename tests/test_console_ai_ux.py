@@ -149,6 +149,41 @@ class AIEndpointUXTest(unittest.TestCase):
             assert.match(form, /solo vos podés detenerlo/i);
         """)
 
+    def test_visibility_confirmation_uses_action_label_and_neutral_button(self):
+        ask_match = re.search(r"^let cfResolve=null;function askConfirm.*$", HTML, re.M)
+        self.assertIsNotNone(ask_match)
+        start = HTML.index("async function aiToggleVisibility")
+        toggle_src = HTML[start:HTML.index("\n}\n", start) + 3]
+        script = (
+            "const assert=require('node:assert/strict');\n"
+            "const els={cfTitle:{textContent:''},cfText:{textContent:''},cfYes:{textContent:'',className:''}};\n"
+            "const modal={classList:{add(){this.shown=true;}}};\n"
+            "function $(sel){return sel==='#confirmModal'?modal:els[sel.slice(1)];}\n"
+            f"eval({json.dumps(ask_match.group(0))});\n"
+            "askConfirm('Borrar VM','x');\n"
+            "assert.equal(els.cfYes.textContent,'Borrar');\n"
+            "assert.equal(els.cfYes.className,'danger');\n"
+            "askConfirm('Hacer público «demo»','x','Hacer público',false);\n"
+            "assert.equal(els.cfYes.textContent,'Hacer público');\n"
+            "assert.equal(els.cfYes.className,'');\n"
+            "assert.equal(modal.classList.shown,true);\n"
+            f"eval({json.dumps(toggle_src)});\n"
+            "let captured;\n"
+            "askConfirm=async (...args)=>{captured=args;return false;};\n"
+            "(async()=>{\n"
+            "  await aiToggleVisibility('ep1','public','demo',null);\n"
+            "  assert.equal(captured[2],'Hacer público');\n"
+            "  assert.equal(captured[3],false);\n"
+            "  assert.doesNotMatch(captured[2],/borrar/i);\n"
+            "  await aiToggleVisibility('ep1','private','demo',null);\n"
+            "  assert.equal(captured[2],'Hacer privado');\n"
+            "  assert.equal(captured[3],false);\n"
+            "})().catch(e=>{console.error(e);process.exit(1);});\n"
+        )
+        proc = subprocess.run([NODE, "-e", script], text=True, capture_output=True, cwd=ROOT)
+        if proc.returncode:
+            raise AssertionError((proc.stderr or proc.stdout).strip())
+
     def test_endpoint_card_marks_public_and_private_with_owner_control(self):
         run_js(r"""
             const base = {id: 'ep1', name: 'qwen-prod', image_id: 'qwen', model: 'Qwen',

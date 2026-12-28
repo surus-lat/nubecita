@@ -246,5 +246,14 @@ class TestDefaultVPC(unittest.TestCase):
         self.assertNotEqual(i1["ip"], d["gateway_ip"])
 
 
+    def test_release_ip_devuelve_la_lease_al_pool(self):
+        # NUBECITA-VPC: al borrar un service la lease se libera y la IP se reasigna
+        vpc = v.ensure_default_vpc(self.conn, "c1")
+        lease = v.allocate_ip(self.conn, vpc["id"], "svc-1", "service", "svc-1")
+        self.assertTrue(v.release_ip(self.conn, lease["ip"]))
+        lease2 = v.allocate_ip(self.conn, vpc["id"], "svc-2", "service", "svc-2")
+        self.assertEqual(lease2["ip"], lease["ip"])  # la IP liberada vuelve al pool
+
+
 if __name__ == "__main__":
     unittest.main()

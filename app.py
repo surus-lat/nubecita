@@ -6282,6 +6282,12 @@ async def delete_service(job_id: str, client: dict = Depends(current_client)):
                 raise HTTPException(502, f"no se pudo purgar el job {job_id} de Nomad")
     with db() as c:
         lifecycle.container_set(c, client_id=client["id"], ref_id=job_id, status="deleted")
+        # liberar el lease VPC para que la IP vuelva al pool del tenant (best-effort)
+        try:
+            if r["vpc_ip"]:
+                vpc_backend.release_ip(c, r["vpc_ip"])
+        except Exception as e:
+            log.warning(f"No se pudo liberar la VPC IP {r['vpc_ip']} al borrar {job_id}: {e}")
     try:
         await proxy.remove_service_from_proxy(job_id)
     except Exception as e:

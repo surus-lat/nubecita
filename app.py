@@ -953,6 +953,31 @@ def _init_vpc_db():
 
 _init_vpc_db()
 
+
+def _backfill_default_vpcs():
+    """NUBECITA-VPC: cada usuario existente recibe su VPC 'default' (idempotente).
+    Best-effort por usuario: un fallo de IPAM no bloquea el startup."""
+    try:
+        conn = sqlite3.connect(DB)
+    except Exception:
+        return
+    try:
+        try:
+            usernames = [r[0] for r in conn.execute("SELECT username FROM users").fetchall()]
+        except sqlite3.OperationalError:
+            usernames = []
+        for u in usernames:
+            try:
+                vpc_backend.ensure_default_vpc(conn, u)
+            except Exception:
+                pass
+        conn.commit()
+    except Exception:
+        pass
+    finally:
+        conn.close()
+
+
 def _init_users():
     conn = sqlite3.connect(DB)
     conn.executescript("""
@@ -980,6 +1005,7 @@ def _init_users():
     conn.close()
 
 _init_users()
+_backfill_default_vpcs()
 
 def _migrate_user_tokens():
     conn = sqlite3.connect(DB)
@@ -3237,6 +3263,12 @@ def admin_create_user(body: UserCreate):
         with db() as c:
             c.execute("INSERT INTO user_tokens (username, token_hash, label) VALUES (?,?,?)",
                       (body.username, _hash(token), "creado por admin"))
+    # NUBECITA-VPC: el usuario nace con su VPC 'default' (best-effort: nunca bloquea el alta)
+    try:
+        with db() as c:
+            vpc_backend.ensure_default_vpc(c, body.username)
+    except Exception:
+        pass
     return {"username": body.username, "role": body.role,
             **({} if not token else {"token": token, "note": "guardá este token: no se puede volver a leer"})}
 
@@ -3256,6 +3288,12 @@ def legacy_create_client(body: AdminCreateClient):
                  body.cpu_quota, body.ram_quota_mb, body.disk_quota_gb, body.max_vms, body.max_containers, body.ssh_key))
     except sqlite3.IntegrityError:
         raise HTTPException(409, "client ya existe")
+    # NUBECITA-VPC: el client nace con su VPC 'default' (best-effort)
+    try:
+        with db() as c:
+            vpc_backend.ensure_default_vpc(c, body.id)
+    except Exception:
+        pass
     return {"client_id": body.id, "token": token, "password": pw,
             "note": "guardá este token y esta contraseña: no se pueden volver a leer"}
 
@@ -6035,8 +6073,9 @@ async def create_service(body: ServiceCreate, client: dict = Depends(current_cli
     total_ram = body.ram_mb * body.replicas
     _check_container_quota(client, total_cpu, total_ram)
     name = _sanitename(f"{client['id']}-{body.name}", f"{client['id']}-svc")
-    # NUBECITA-VPC: si pide VPC, asigna IP estable del tenant (404 si no existe)
-    vpc_ip = _vpc_bind_service(client, body.vpc, name) if body.vpc else None
+    # NUBECITA-VPC: si pide VPC, asigna IP estable del tenant (404 si no existe).
+    # Sin pedir: auto-join best-effort a su VPC 'default' (como una VM que nace en una red).
+    vpc_ip = _vpc_bind_service(client, body.vpc, name) if body.vpc else _vpc_bind_default_vpc(client, name)
 
     try:
         with db() as c:
@@ -8904,6 +8943,29 @@ def _vpc_bind_service(client: dict, vpc_name: str, service_name: str) -> str:
         return lease["ip"]
     finally:
         conn.close()
+
+
+def _vpc_bind_default_vpc(client: dict, service_name: str):
+    """NUBECITA-VPC: auto-join best-effort a la VPC 'default' del cliente.
+    Devuelve la IP asignada o None (sin VPC default / IPAM lleno): el alta de
+    services nunca depende de la VPC (preserva el comportamiento histórico)."""
+    try:
+        conn = _vpc_db()
+    except Exception:
+        return None
+    try:
+        row = conn.execute("SELECT id FROM vpcs WHERE client_id=? AND name='default'",
+                           (client.get("id"),)).fetchone()
+        if not row:
+            return None
+        lease = vpc_backend.allocate_ip(conn, row["id"], name=service_name,
+                                        resource_kind="service", resource_id=service_name)
+        return lease["ip"]
+    except Exception:
+        return None
+    finally:
+        conn.close()
+
 
 class VpcCreate(BaseModel):
     name: str

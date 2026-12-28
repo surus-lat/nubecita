@@ -192,6 +192,23 @@ def create_vpc(conn: sqlite3.Connection, client_id: str, name: str,
     return dict(id=row[0], client_id=row[1], name=row[2], cidr=row[3], gateway_ip=row[4])
 
 
+DEFAULT_VPC_NAME = "default"
+
+
+def ensure_default_vpc(conn: sqlite3.Connection, client_id: str) -> Optional[dict]:
+    """NUBECITA-VPC: VPC 'default' por tenant, idempotente (como una VM que nace en una red).
+    Devuelve la VPC; None si el IPAM se agotó (best-effort: no bloquea el flujo de alta)."""
+    row = conn.execute(
+        "SELECT id, client_id, name, cidr, gateway_ip FROM vpcs WHERE client_id=? AND name=?",
+        (client_id, DEFAULT_VPC_NAME)).fetchone()
+    if row:
+        return dict(id=row[0], client_id=row[1], name=row[2], cidr=row[3], gateway_ip=row[4])
+    try:
+        return create_vpc(conn, client_id, DEFAULT_VPC_NAME)
+    except VpcError:
+        return None
+
+
 def delete_vpc(conn: sqlite3.Connection, vpc_id: int) -> bool:
     with conn:
         conn.execute("BEGIN IMMEDIATE")

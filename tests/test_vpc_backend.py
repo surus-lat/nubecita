@@ -212,5 +212,39 @@ class TestServiceCreateBackwardsCompat(unittest.TestCase):
         self.assertTrue(m.stateful)
 
 
+class TestDefaultVPC(unittest.TestCase):
+    """NUBECITA-VPC: VPC default por tenant (creación idempotente + pool + gateway)."""
+
+    def setUp(self):
+        self.conn = _db()
+
+    def test_ensure_default_vpc_crea_y_es_idempotente(self):
+        a = v.ensure_default_vpc(self.conn, "c1")
+        b = v.ensure_default_vpc(self.conn, "c1")
+        self.assertIsNotNone(a)
+        self.assertEqual(a["name"], "default")
+        self.assertEqual(a["id"], b["id"])
+        self.assertEqual(a["cidr"], b["cidr"])
+        n = self.conn.execute("SELECT COUNT(*) FROM vpcs WHERE client_id='c1'").fetchone()[0]
+        self.assertEqual(n, 1)
+
+    def test_ensure_default_vpc_saltifica_subnets_ocupadas(self):
+        v.create_vpc(self.conn, "c1", "tenant-a", cidr="10.21.1.0/24")
+        d = v.ensure_default_vpc(self.conn, "c2")
+        self.assertEqual(d["cidr"], "10.21.2.0/24")
+
+    def test_default_vpc_reserva_gateway(self):
+        d = v.ensure_default_vpc(self.conn, "c1")
+        st = self.conn.execute("SELECT state FROM vpc_ips WHERE vpc_id=? AND name='gateway'",
+                               (d["id"],)).fetchone()[0]
+        self.assertEqual(st, "reserved")
+
+    def test_default_vpc_asigna_ips_a_services(self):
+        d = v.ensure_default_vpc(self.conn, "c1")
+        i1 = v.allocate_ip(self.conn, d["id"], name="svc-a")
+        self.assertTrue(i1["ip"].startswith("10.21."))
+        self.assertNotEqual(i1["ip"], d["gateway_ip"])
+
+
 if __name__ == "__main__":
     unittest.main()

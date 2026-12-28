@@ -3,172 +3,251 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Acceder - nubecita</title>
+  <title>Nubecita — Capacidad propia de IA · Ingresar</title>
+  <meta name="theme-color" content="#f6efe4">
   <link rel="icon" href="/assets/favicon.svg">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Archivo:wght@600;800&family=IBM+Plex+Sans:wght@400;500&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Archivo:wght@600;700;800&family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
   <style>
-    * { box-sizing: border-box; margin: 0; padding: 0; }
-    body { 
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    @keyframes mkSweep { from { clip-path: inset(0 100% 0 0); } to { clip-path: inset(0 0 0 0); } }
+    .mk-1, .mk-2, .mk-3 { animation: mkSweep .6s cubic-bezier(.22,.8,.3,1) both; }
+    .mk-3 { animation-delay: .1s; } .mk-2 { animation-delay: .4s; } .mk-1 { animation-delay: .7s; }
+    body {
       font-family: "IBM Plex Sans", system-ui, sans-serif;
-      background: #f6efe4; 
+      background-color: #f6efe4;
+      background-image: radial-gradient(rgba(36,26,58,.10) 1px, transparent 1px);
+      background-size: 24px 24px;
+      background-position: -1px -1px;
       color: #241a3a;
-      min-height: 100vh;
+      min-height: 100dvh;
       display: flex;
+      flex-direction: column;
       align-items: center;
       justify-content: center;
-      padding: 20px;
+      padding: 24px 16px;
+      -webkit-font-smoothing: antialiased;
     }
+    :focus-visible { outline: 2px solid #a62868; outline-offset: 2px; }
     .card {
-      background: #fbf6ec;
+      background: #fffdfa;
       border-radius: 16px;
-      padding: 44px 40px;
-      max-width: 400px;
+      padding: 38px 34px 30px;
+      max-width: 420px;
       width: 100%;
       box-shadow: 0 1px 2px rgba(36,26,58,.04), 0 12px 28px -12px rgba(36,26,58,.16);
       border: 1px solid #e6ddd0;
       text-align: center;
     }
+    @media (max-width: 480px) { .card { padding: 30px 22px 24px; } }
     .logo {
-      width: 56px;
-      height: 56px;
-      margin: 0 auto 16px;
+      width: 52px;
+      height: 52px;
+      margin: 0 auto 14px;
+      display: block;
     }
-    h1 { 
-      font-family: "Archivo", sans-serif;
-      font-size: 28px; 
+    h1 {
+      font-family: "Archivo", system-ui, sans-serif;
+      font-size: 24px;
       font-weight: 800;
-      margin-bottom: 8px; 
-      letter-spacing: -0.02em;
+      letter-spacing: 0.02em;
+      line-height: 1;
     }
-    .subtitle { 
-      color: #5e544a; 
-      margin-bottom: 32px; 
+    .subtitle {
+      color: #5e544a;
+      margin: 12px 0 24px;
       font-size: 15px;
       line-height: 1.5;
     }
-    label { 
-      display: block; 
-      text-align: left; 
-      font-weight: 500; 
-      margin-bottom: 8px;
+    label {
+      display: block;
+      text-align: left;
+      font-weight: 500;
+      margin-bottom: 6px;
       font-size: 14px;
       color: #241a3a;
     }
     input {
       width: 100%;
-      padding: 13px 16px;
+      min-height: 46px;
+      padding: 12px 15px;
       border: 1px solid #e0d6c6;
       border-radius: 10px;
-      font-size: 15px;
+      font-size: 16px;
       font-family: inherit;
       background: #fff;
       color: #241a3a;
       box-shadow: inset 0 1px 2px rgba(36,26,58,.05);
-      transition: border-color 0.2s, box-shadow 0.2s;
+      transition: border-color 0.18s ease, box-shadow 0.18s ease;
     }
-    input:focus { 
-      outline: none; 
+    input:focus {
+      outline: none;
       border-color: #a62868;
       box-shadow: inset 0 1px 2px rgba(36,26,58,.05), 0 0 0 3px rgba(166,40,104,.12);
     }
     input::placeholder { color: #9a8b78; }
+    .dest-hint {
+      min-height: 18px;
+      margin-top: 8px;
+      text-align: left;
+      font: 400 12px/1.4 "IBM Plex Mono", monospace;
+      color: #7a6a5a;
+    }
+    .dest-hint b { color: #241a3a; font-weight: 500; }
     button {
       background: #241a3a;
       color: #f6efe4;
       border: none;
-      padding: 13px 28px;
+      min-height: 46px;
+      padding: 12px 28px;
       border-radius: 999px;
       font-size: 16px;
       font-weight: 500;
       font-family: inherit;
       cursor: pointer;
       width: 100%;
-      margin-top: 20px;
+      margin-top: 14px;
       box-shadow: 0 8px 20px -8px rgba(36,26,58,.45);
-      transition: background 0.2s;
+      transition: background-color 0.18s ease, opacity 0.15s ease;
     }
-    button:hover { background: #a62868; }
-    button:disabled { background: #ccc; cursor: not-allowed; box-shadow: none; }
-    .error { 
+    @media (hover: hover) and (pointer: fine) {
+      button:hover:not(:disabled) { background: #a62868; }
+    }
+    button:disabled { background: #b9afa2; cursor: not-allowed; box-shadow: none; }
+    .error {
       background: rgba(214,63,134,.12);
       color: #921b54;
-      padding: 12px 14px; 
-      border-radius: 8px; 
-      margin-top: 16px;
+      padding: 12px 14px;
+      border-radius: 8px;
+      margin-top: 14px;
       font-size: 13px;
       line-height: 1.45;
       text-align: left;
     }
     .back {
-      display: block;
-      margin-top: 28px;
+      display: inline-block;
+      margin-top: 22px;
       font-size: 14px;
       color: #241a3a;
       text-decoration: underline;
       text-underline-offset: 3px;
     }
     .back:hover { color: #a62868; }
+    @media (prefers-reduced-motion: reduce) {
+      .mk-1, .mk-2, .mk-3 { animation: none; }
+      input, button { transition: none; }
+    }
   </style>
 </head>
 <body>
-  <div class="card">
-    <svg class="logo" viewBox="0 0 100 100">
-      <polygon points="0,30 33.3,6 66.7,30 100,6 100,24 66.7,48 33.3,24 0,48" fill="#d63f86"/>
-      <polygon points="0,56 33.3,32 66.7,56 100,32 100,50 66.7,74 33.3,50 0,74" fill="#2aa39a"/>
-      <polygon points="0,82 33.3,58 66.7,82 100,58 100,76 66.7,100 33.3,76 0,100" fill="#e2a73a"/>
+  <main class="card">
+    <svg class="logo" viewBox="0 0 100 100" aria-hidden="true">
+      <polygon class="mk-1" points="0,30 33.3,6 66.7,30 100,6 100,24 66.7,48 33.3,24 0,48" fill="#d63f86"/>
+      <polygon class="mk-2" points="0,56 33.3,32 66.7,56 100,32 100,50 66.7,74 33.3,50 0,74" fill="#2aa39a"/>
+      <polygon class="mk-3" points="0,82 33.3,58 66.7,82 100,58 100,76 66.7,100 33.3,76 0,100" fill="#e2a73a"/>
     </svg>
-    <h1>nubecita</h1>
-    <p class="subtitle">Ingresá tu email institucional para continuar</p>
-    
+    <h1>NUBECITA</h1>
+    <p class="subtitle">Ingresá tu email institucional para ir a la consola de tu organización</p>
+
     <form id="emailForm" onsubmit="return handleSubmit(event)">
-      <label for="email">Email</label>
-      <input type="email" id="email" placeholder="tu@organizacion.edu" required autofocus>
+      <label for="email">Email institucional</label>
+      <input type="email" id="email" placeholder="nombre@organizacion.com.ar" required autofocus autocomplete="email" oninput="updateDestHint()">
+      <div id="destHint" class="dest-hint" aria-live="polite"></div>
       <button type="submit" id="btn">Continuar</button>
     </form>
-    
-    <div id="error" class="error" style="display:none"></div>
-    
+
+    <div id="error" class="error" style="display:none" role="alert"></div>
+
     <a href="/" class="back">← Volver al inicio</a>
-  </div>
+  </main>
 
   <script>
-    const FEDERATION = {
+    const FEDERATION_OVERRIDES = {
       "unrn.edu.ar": "https://unrn.nubecita.lat"
     };
-    
-    const DEFAULT_INSTANCE = null;
-    
+
+    const PUBLIC_WEBMAIL = new Set([
+      "gmail.com", "googlemail.com", "hotmail.com", "hotmail.com.ar",
+      "outlook.com", "outlook.com.ar", "live.com", "live.com.ar",
+      "yahoo.com", "yahoo.com.ar", "icloud.com", "me.com",
+      "proton.me", "protonmail.com"
+    ]);
+
+    const MULTI_PART_TLDS = [
+      ".com.ar", ".edu.ar", ".gob.ar", ".gov.ar", ".org.ar", ".net.ar",
+      ".mil.ar", ".tur.ar", ".int.ar", ".musica.ar",
+      ".com.uy", ".edu.uy", ".gub.uy", ".org.uy",
+      ".com.br", ".edu.br", ".gov.br", ".org.br",
+      ".com.cl", ".gob.cl", ".com.mx", ".gob.mx", ".edu.mx",
+      ".ac.uk", ".co.uk"
+    ];
+
+    function resolveOrgInstance(email) {
+      const clean = String(email || "").trim().toLowerCase();
+      const parts = clean.split("@");
+      if (parts.length !== 2 || !parts[0] || !parts[1] || !parts[1].includes(".")) {
+        return { error: "Ingresá un email institucional válido." };
+      }
+      const domain = parts[1];
+      if (FEDERATION_OVERRIDES[domain]) {
+        return { url: FEDERATION_OVERRIDES[domain], domain };
+      }
+      if (PUBLIC_WEBMAIL.has(domain)) {
+        return { error: "Usá el email de tu organización (por ejemplo, nombre@organizacion.com.ar)." };
+      }
+      let stem = domain;
+      const multi = MULTI_PART_TLDS.find(sfx => domain.endsWith(sfx) && domain.length > sfx.length);
+      if (multi) {
+        stem = domain.slice(0, -multi.length);
+      } else {
+        const lastDot = domain.lastIndexOf(".");
+        if (lastDot <= 0) return { error: "Dominio institucional inválido." };
+        stem = domain.slice(0, lastDot);
+      }
+      const labels = stem.split(".").filter(Boolean);
+      const org = labels[labels.length - 1] || "";
+      if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(org)) {
+        return { error: "No pudimos identificar el subdominio de la organización." };
+      }
+      return { url: "https://" + org + ".nubecita.lat", org, domain };
+    }
+
+    function updateDestHint() {
+      const hint = document.getElementById("destHint");
+      const error = document.getElementById("error");
+      const val = document.getElementById("email").value;
+      error.style.display = "none";
+      if (!val || !val.includes("@")) {
+        hint.textContent = "";
+        return;
+      }
+      const res = resolveOrgInstance(val);
+      if (res.url) {
+        const host = res.url.replace(/^https?:\/\//, "");
+        hint.innerHTML = "Nodo destino: <b>" + host + "</b>";
+      } else {
+        hint.textContent = "";
+      }
+    }
+
     function handleSubmit(e) {
       e.preventDefault();
       const email = document.getElementById("email").value.trim().toLowerCase();
       const btn = document.getElementById("btn");
       const error = document.getElementById("error");
-      
+
       error.style.display = "none";
-      
-      const parts = email.split("@");
-      if (parts.length !== 2 || !parts[1].includes(".")) {
-        error.textContent = "Email inválido";
+      const res = resolveOrgInstance(email);
+      if (!res.url) {
+        error.textContent = res.error || "Email inválido.";
         error.style.display = "block";
         return false;
       }
-      
-      const domain = parts[1];
-      const instance = FEDERATION[domain] || DEFAULT_INSTANCE;
-      
-      if (!instance) {
-        error.innerHTML = "El dominio <b>" + domain + "</b> no está registrado.<br>Contactá a tu administrador.";
-        error.style.display = "block";
-        return false;
-      }
-      
+
       btn.disabled = true;
       btn.textContent = "Redirigiendo...";
-      
-      window.location.href = instance + "/consola#email=" + encodeURIComponent(email);
-      
+      window.location.href = res.url + "/consola#email=" + encodeURIComponent(email);
       return false;
     }
   </script>

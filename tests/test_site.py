@@ -31,10 +31,52 @@ class SiteRoutes(unittest.TestCase):
             self.assertIn('id="login"', r.text, p)
 
     def test_landing_assets(self):
-        for p, ct in (("/support.js", "javascript"), ("/assets/favicon.svg", "svg"), ("/assets/og.png", "png"), ("/assets/consola.png", "png")):
+        for p, ct in (
+            ("/support.js", "javascript"),
+            ("/background-integration.js", "javascript"),
+            ("/device-graph.js", "javascript"),
+            ("/nubecita-story.js", "javascript"),
+            ("/assets/favicon.svg", "svg"),
+            ("/assets/og.png", "png"),
+            ("/assets/consola.png", "png"),
+        ):
             r = self.c.get(p)
             self.assertEqual(r.status_code, 200, p)
             self.assertIn(ct, r.headers["content-type"], p)
+
+    def test_landing_identical_and_org_subdomain_routing(self):
+        import re, shutil, subprocess
+        from pathlib import Path
+        landing_disk = Path(HERE, "website", "public", "index.html").read_text(encoding="utf-8")
+        root_html = self.c.get("/").text
+        self.assertEqual(root_html, landing_disk)
+        self.assertIn("Activar la central de la institución", root_html)
+        self.assertIn("Vincular otros equipos de cómputo", root_html)
+        self.assertIn("Catálogo de modelos", root_html)
+        self.assertIn("Servicios elásticos", root_html)
+        self.assertIn("Clústeres Slurm", root_html)
+
+        spa_html = self.c.get("/consola").text
+        self.assertIn("Capacidad propia de IA", spa_html)
+        self.assertIn("NUBECITA", spa_html)
+        self.assertNotIn("Consola nubeCITA", spa_html)
+        self.assertNotIn("Servicio de cómputo CITA", spa_html)
+
+        node = shutil.which("node")
+        if node:
+            gw_html = Path(HERE, "website", "public", "consola", "index.html").read_text(encoding="utf-8")
+            script = re.search(r"<script>(.*?)</script>", gw_html, re.S).group(1)
+            probe = script + """
+const assert = require('node:assert/strict');
+assert.equal(resolveOrgInstance('ana@acme.com.ar').url, 'https://acme.nubecita.lat');
+assert.equal(resolveOrgInstance('docente@unrn.edu.ar').url, 'https://unrn.nubecita.lat');
+assert.equal(resolveOrgInstance('it@sede.hospital.gob.ar').url, 'https://hospital.nubecita.lat');
+assert.equal(resolveOrgInstance('marian@surus.lat').url, 'https://surus.nubecita.lat');
+assert.equal(resolveOrgInstance('user@uba.ar').url, 'https://uba.nubecita.lat');
+assert.ok(resolveOrgInstance('juan@gmail.com').error);
+"""
+            r = subprocess.run([node, "-e", probe], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_no_arbitrary_files(self):
         for p in ("/assets/..%2F..%2Fapp.py", "/assets/index.html", "/assets/nope.png"):
